@@ -26,6 +26,11 @@ Prefer the native tools in a BB thread:
   BB search is not project-filtered.
 - `aks_skills` — list or search active AKS skills shared across agents, read
   one skill, or create a draft skill after a repeatable multi-step procedure.
+- `aks_tdd_status` — read TDD/DoD status for a task: `failing_test_exists`,
+  `tests_pass`, `mutation_score`, `repair_attempts`, coverage and verifier.
+- `aks_task_done` — close a task only after TDD/DoR/DoD gates pass. A failing
+  gate returns an error listing unmet checks; retries are idempotent with
+  `operationId` and guarded by `expectedRevision`.
 
 ## Shared skills (global and project)
 
@@ -75,6 +80,8 @@ bb aks recall [query] [--brief] [--limit N] [--json]
 bb aks history [query] [--brief] [--json]
 bb aks get <id> [--json]
 bb aks forget <id> --expected-revision N [--json]
+bb aks tdd-status <ID> [--json]
+bb aks task done <ID> [--score N] [--report] [--expected-revision N] [--operation-id ID] [--json]
 bb aks skills list [--all] [--json]
 bb aks skills search <query> [--online] [--json]
 bb aks skills get <name> [--json]

@@ -42,8 +42,8 @@ AKS is not only memory. It is also the documentation and environment layer for a
 - **Automatic AKS installation.** The verified AKS core and its pure-JS dependency are vendored into the plugin and materialized on the selected memory host when the plugin loads. No global npm, sudo or network is required.
 - **One memory system without conflicts.** Known conflicting memory plugins (`memory`, `bb--memory`, `claude-mem`) and configured extra IDs are disabled only after the AKS runtime is ready. Their data is preserved. If a conflict remains, memory writes are blocked and a clear diagnostic is shown.
 - **Explicit project binding.** BB server/project IDs are mapped to AKS projects. Different chats and worktrees of one BB project share knowledge; different projects stay isolated.
-- **Native agent tools.** `aks_recall`, `aks_remember`, `aks_get`, `aks_history`, and `aks_skills` (global skill listing, search, reading and draft creation) with bounded output and trusted project context. Model arguments cannot supply another project ID.
-- **CLI.** `bb aks status|remember|recall|history|get|forget|skills`.
+- **Native agent tools.** `aks_recall`, `aks_remember`, `aks_get`, `aks_history`, `aks_skills` (global skill listing, search, reading and draft creation), `aks_tdd_status` (TDD/DoD fields for a task) and gated `aks_task_done` with bounded output and trusted project context. Model arguments cannot supply another project ID.
+- **CLI.** `bb aks status|remember|recall|history|get|forget|tdd-status|task|skills`.
 - **Skills management.** Global skills are synced from configured Git sources and exposed to agents; project skills are linked into the project checkout. Agents can create drafts for repeatable procedures, but drafts stay hidden until a person promotes them in the Skills tab or via CLI.
 - **Reliable writes.** `operationId` makes retries idempotent; `replace` requires `expectedRevision`, so stale writes are rejected instead of silently overwriting newer knowledge.
 - **History that tells the truth.** `aks_history` combines AKS external history with BB conversation search filtered to the current project, and notes when BB returned a partial page.
@@ -104,6 +104,8 @@ groups:
 ```
 
 `pass` is the pass threshold (default `5`, score range `0..10`), `groups` and their `levels` describe your own evaluation criteria, and `quality_level` versions those criteria. A task scored below `pass` closes as `not_done`; the report template shows your configured `pass` and `max`. The Task tab in AKS Memory displays task statuses, scores and project links.
+
+For code tasks, `.ai/quality.yml` can also define executable TDD/DoR/DoD gates (`tdd`, `test`, `dor`, `dod`, `quality_gates`, `review.human_required`). A task tagged `code` needs DoR fields and a recorded failing test before start, passing tests and coverage before done, a filled report with RED/GREEN confirmation, independent verifier approval and human approval for sensitive categories. The BB plugin exposes the status and gates closing through `aks_tdd_status` and `aks_task_done` (or `bb aks tdd-status` / `bb aks task done`): when criteria are unmet the tool returns a clear error listing every failed check. Task operations are idempotent with `operationId` and guarded by `expectedRevision`, so retries do not create duplicate events or test records.
 
 ## One project, many agents — shared memory, skills and docs
 
@@ -196,6 +198,8 @@ Requirements:
 | `aks_get` | Read one memory record by id (`m_12`) |
 | `aks_history` | Search AKS external history and BB conversations for the current project |
 | `aks_skills` | List/search/read active AKS skills or create a draft skill after a repeatable procedure |
+| `aks_tdd_status` | Return `failing_test_exists`, `tests_pass`, `mutation_score`, `repair_attempts`, coverage, verifier and issues for a task |
+| `aks_task_done` | Close a task through TDD/DoD gates; blocks incomplete work; idempotent with `operationId` and `expectedRevision` |
 
 The bundled `aks-memory` skill gives agents one short protocol: recall before asking, save only durable confirmed knowledge, use stable keys, default to project scope, reuse `operationId` on retries, and re-read a record before replacing it with a new revision.
 
@@ -208,6 +212,8 @@ bb aks recall [query] [--brief] [--limit N] [--max-tokens N] [--json]
 bb aks history [query] [--brief] [--json]
 bb aks get <id> [--json]
 bb aks forget <id> --expected-revision N [--json]
+bb aks tdd-status <ID> [--json]
+bb aks task done <ID> [--score N] [--report] [--expected-revision N] [--operation-id ID] [--json]
 bb aks skills list [--all] [--json]
 bb aks skills search <query> [--online] [--json]
 bb aks skills get <name> [--json]
@@ -233,7 +239,7 @@ bb plugin config aks set autoDisableConflicts true
 
 ## Context overhead
 
-AKS does not load all memory into the prompt. The always-on cost is the `aks-memory` skill description plus short instructions for five tools. The full skill text and memory records are loaded on demand through bounded tools. The **Context** tab shows exact numbers for your installation and the `recall` / `history` token limits from AKS config.
+AKS does not load all memory into the prompt. The always-on cost is the `aks-memory` skill description plus short instructions for seven tools. The full skill text and memory records are loaded on demand through bounded tools. The **Context** tab shows exact numbers for your installation and the `recall` / `history` token limits from AKS config.
 
 ## Data and security
 
