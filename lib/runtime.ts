@@ -19,7 +19,20 @@ export interface KnowledgeRuntimeConfig {
 }
 
 export interface KnowledgeRequest {
-  operation: "status" | "dashboard" | "remember" | "recall" | "get" | "forget" | "history";
+  operation:
+    | "status"
+    | "dashboard"
+    | "remember"
+    | "recall"
+    | "get"
+    | "forget"
+    | "history"
+    | "skills_list"
+    | "skills_search"
+    | "skills_get"
+    | "skills_draft"
+    | "skills_sync"
+    | "skills_transition";
   input?: Record<string, unknown>;
   serverId?: string;
   externalProjectId?: string;

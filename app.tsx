@@ -738,8 +738,23 @@ function MemoryTab({ data }: { data: DashboardData }) {
   );
 }
 
-function SkillsTab({ data }: { data: DashboardData }) {
+function SkillsTab({
+  data,
+  onChanged,
+}: {
+  data: DashboardData;
+  onChanged: () => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
   const [query, setQuery] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [draftOpen, setDraftOpen] = useState(false);
+  const [draftName, setDraftName] = useState("");
+  const [draftDescription, setDraftDescription] = useState("");
+  const [draftBody, setDraftBody] = useState("");
+
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
     if (!needle) return data.skills;
@@ -749,36 +764,165 @@ function SkillsTab({ data }: { data: DashboardData }) {
       || skill.origin.toLowerCase().includes(needle));
   }, [data.skills, query]);
 
+  const runAction = (key: string, action: Promise<{ ok: boolean; message: string }>, onDone?: () => void) => {
+    setBusy(key);
+    setMessage(null);
+    setError(null);
+    action.then((result) => {
+      if (result.ok) {
+        setMessage(result.message);
+        onDone?.();
+        onChanged();
+      } else {
+        setError(result.message);
+      }
+    }, (cause: unknown) => {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }).finally(() => setBusy(null));
+  };
+
+  const syncSkills = () => {
+    runAction("sync", rpc.call("skills_sync", {}));
+  };
+
+  const transition = (name: string, action: "promote" | "archive") => {
+    runAction(`${action}:${name}`, rpc.call("skills_transition", { name, action }));
+  };
+
+  const createDraft = () => {
+    runAction("draft", rpc.call("skills_draft", {
+      name: draftName.trim(),
+      description: draftDescription.trim(),
+      body: draftBody.trim(),
+    }), () => {
+      setDraftOpen(false);
+      setDraftName("");
+      setDraftDescription("");
+      setDraftBody("");
+    });
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <SearchInput value={query} onChange={setQuery} placeholder="Поиск по навыкам" />
-        <div className="flex flex-wrap gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
           <Badge tone="success">активных: {data.counts.skillsActive}</Badge>
           <Badge tone="warn">черновиков: {data.counts.skillsDraft}</Badge>
           <Badge tone="neutral">всего: {data.counts.skills}</Badge>
         </div>
       </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button variant="outline" size="sm" onClick={syncSkills} disabled={busy !== null}>
+          <Icon name={busy === "sync" ? "Spinner" : "RotateCcw"} className={cn("mr-1.5 size-4", busy === "sync" && "animate-spin")} aria-hidden />
+          Синхронизировать источники
+        </Button>
+        <Button variant="outline" size="sm" onClick={() => setDraftOpen((open) => !open)}>
+          <Icon name="Sparkles" className="mr-1.5 size-4" aria-hidden />
+          Новый черновик
+        </Button>
+        {message ? <span className="text-xs text-emerald-600 dark:text-emerald-400">{message}</span> : null}
+        {error ? <span role="alert" className="text-xs text-destructive">{error}</span> : null}
+      </div>
+      {draftOpen ? (
+        <section className="rounded-xl border border-border/80 bg-background/40 p-4">
+          <h3 className="text-sm font-semibold">Черновик навыка</h3>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            Черновик не виден агентам, пока вы не активируете его. Описание должно начинаться с «Use when …» или «Используй …».
+          </p>
+          <div className="mt-3 grid gap-3 md:grid-cols-2">
+            <div>
+              <label htmlFor="aks-skill-name" className="text-xs font-medium">Имя (slug)</label>
+              <Input
+                id="aks-skill-name"
+                className="mt-1 font-mono text-xs"
+                value={draftName}
+                onChange={(event) => setDraftName(event.target.value)}
+                placeholder="release-check"
+              />
+            </div>
+            <div>
+              <label htmlFor="aks-skill-description" className="text-xs font-medium">Когда использовать</label>
+              <Input
+                id="aks-skill-description"
+                className="mt-1 text-xs"
+                value={draftDescription}
+                onChange={(event) => setDraftDescription(event.target.value)}
+                placeholder="Use when preparing a project release."
+              />
+            </div>
+          </div>
+          <div className="mt-3">
+            <label htmlFor="aks-skill-body" className="text-xs font-medium">Процедура</label>
+            <textarea
+              id="aks-skill-body"
+              value={draftBody}
+              onChange={(event) => setDraftBody(event.target.value)}
+              rows={5}
+              placeholder="1. Run tests…&#10;2. Update changelog…&#10;3. Tag release…"
+              className="mt-1 w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            />
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              onClick={createDraft}
+              disabled={busy !== null || !draftName.trim() || !draftDescription.trim() || !draftBody.trim()}
+            >
+              {busy === "draft" ? "Создание…" : "Создать черновик"}
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => setDraftOpen(false)} disabled={busy !== null}>
+              Отмена
+            </Button>
+          </div>
+        </section>
+      ) : null}
       {visible.length === 0 ? <EmptyState>Навыки не найдены.</EmptyState> : (
         <ul className="space-y-2">
           {visible.map((skill) => (
             <li key={skill.name} className="rounded-xl border border-border/70 bg-background/40 p-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-mono text-sm font-medium">{skill.name}</span>
-                <Badge tone={skill.status === "active" ? "success" : skill.status === "draft" ? "warn" : "neutral"}>
-                  {skill.status}
-                </Badge>
-                <Badge tone="neutral">{skill.scope}</Badge>
-                <Badge tone="info">{skill.origin}</Badge>
-              </div>
-              {skill.description && skill.description !== ">-" ? (
-                <p className="mt-1.5 break-words text-sm text-muted-foreground">{skill.description}</p>
-              ) : null}
-              <div className="mt-1.5 flex flex-wrap gap-x-3 text-[11px] text-muted-foreground">
-                <span>использований: {skill.usageCount}</span>
-                <span>успешно: {skill.successCount}</span>
-                <span>ошибок: {skill.failureCount}</span>
-                <span>обновлён {formatDate(skill.updatedAt)}</span>
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-sm font-medium">{skill.name}</span>
+                    <Badge tone={skill.status === "active" ? "success" : skill.status === "draft" ? "warn" : "neutral"}>
+                      {skill.status}
+                    </Badge>
+                    <Badge tone="neutral">{skill.scope}</Badge>
+                    <Badge tone="info">{skill.origin}</Badge>
+                  </div>
+                  {skill.description && skill.description !== ">-" ? (
+                    <p className="mt-1.5 break-words text-sm text-muted-foreground">{skill.description}</p>
+                  ) : null}
+                  <div className="mt-1.5 flex flex-wrap gap-x-3 text-[11px] text-muted-foreground">
+                    <span>использований: {skill.usageCount}</span>
+                    <span>успешно: {skill.successCount}</span>
+                    <span>ошибок: {skill.failureCount}</span>
+                    <span>обновлён {formatDate(skill.updatedAt)}</span>
+                  </div>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-1">
+                  {skill.status === "draft" ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => transition(skill.name, "promote")}
+                      disabled={busy !== null}
+                    >
+                      {busy === `promote:${skill.name}` ? "Активация…" : "Активировать"}
+                    </Button>
+                  ) : null}
+                  {(skill.status === "draft" || skill.origin === "agent") && skill.status !== "archived" ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => transition(skill.name, "archive")}
+                      disabled={busy !== null}
+                    >
+                      В архив
+                    </Button>
+                  ) : null}
+                </div>
               </div>
             </li>
           ))}
@@ -819,7 +963,7 @@ function ContextTab({ data }: { data: DashboardData }) {
         <div className="grid gap-4 md:grid-cols-2">
           <dl className="grid grid-cols-[180px_minmax(0,1fr)] gap-x-3 gap-y-2 text-sm">
             <dt className="text-muted-foreground">Инструментов</dt>
-            <dd>{context.toolCount}: aks_recall, aks_remember, aks_get, aks_history</dd>
+            <dd>{context.toolCount}: aks_recall, aks_remember, aks_get, aks_history, aks_skills</dd>
             <dt className="text-muted-foreground">Инструкции инструментов</dt>
             <dd>{formatNumber(context.toolInstructionsChars)} симв. ≈ {formatNumber(context.toolInstructionsTokens)} токенов</dd>
             <dt className="text-muted-foreground">Каталог навыков</dt>
@@ -1195,7 +1339,9 @@ function AKSApp() {
               {tab === "tasks" ? <TasksTab data={data} initialProjectId={taskProjectId} /> : null}
               {tab === "prompts" ? <PromptsTab data={data} /> : null}
               {tab === "memory" ? <MemoryTab data={data} /> : null}
-              {tab === "skills" ? <SkillsTab data={data} /> : null}
+              {tab === "skills" ? (
+                <SkillsTab data={data} onChanged={() => { void load({ silent: true }); }} />
+              ) : null}
               {tab === "context" ? <ContextTab data={data} /> : null}
               {tab === "settings" ? (
                 <SettingsTab

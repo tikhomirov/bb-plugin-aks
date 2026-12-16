@@ -142,7 +142,7 @@ function dashboard(overrides: Record<string, unknown> = {}) {
       skillTokens: 500,
       skillSummaryChars: 120,
       skillSummaryTokens: 30,
-      toolCount: 4,
+      toolCount: 5,
       toolInstructionsChars: 400,
       toolInstructionsTokens: 100,
       alwaysOnTokens: 130,
@@ -161,11 +161,17 @@ describe("AKS Memory page", () => {
       settings: { ...dashboard().settings, autoDisableConflicts: false },
       activation: dashboard().activation,
     }));
+    const skillsSync = vi.fn(() => ({ ok: true, message: "Синхронизация навыков: установлено 0, обновлено 0, актуально 0" }));
     const slot = renderSlot(
       loaded.navPanels[0]!,
       { subPath: "" },
       {
-        rpc: { dashboard: dashboardCall, settings_update: settingsUpdate, activation_refresh: () => dashboard().activation },
+        rpc: {
+          dashboard: dashboardCall,
+          settings_update: settingsUpdate,
+          activation_refresh: () => dashboard().activation,
+          skills_sync: skillsSync,
+        },
         context: { projectId: null, threadId: null },
         realtimeConnectionState: "connected",
       },
@@ -182,6 +188,12 @@ describe("AKS Memory page", () => {
     fireEvent.click(slot.getByRole("tab", { name: /Промпты/ }));
     await slot.findByText("Fix the build");
     expect(slot.getByText("×2")).toBeTruthy();
+
+    fireEvent.click(slot.getByRole("tab", { name: /Навыки/ }));
+    const syncButton = await slot.findByRole("button", { name: "Синхронизировать источники" });
+    fireEvent.click(syncButton);
+    await vi.waitFor(() => expect(skillsSync).toHaveBeenCalledTimes(1));
+    await slot.findByText(/Синхронизация навыков/);
 
     fireEvent.click(slot.getByRole("tab", { name: /Настройки/ }));
     await slot.findByText("Параметры AKS Memory");

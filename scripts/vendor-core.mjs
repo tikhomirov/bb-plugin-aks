@@ -16,6 +16,7 @@ async function collect(dir) {
 }
 await collect(join(root, "src"));
 await collect(join(root, "bin"));
+await collect(join(root, "skills"));
 for (const name of ["package.json", "LICENSE"]) files[name] = await readFile(join(root, name), "utf8");
 const adapter = fileURLToPath(new URL("../host/aks-adapter.mjs", import.meta.url));
 files["aks-adapter.mjs"] = await readFile(adapter, "utf8");

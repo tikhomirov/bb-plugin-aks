@@ -2,7 +2,10 @@ import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 const knowledgeRequest = z.object({
-  operation: z.enum(["status", "dashboard", "remember", "recall", "get", "forget", "history"]),
+  operation: z.enum([
+    "status", "dashboard", "remember", "recall", "get", "forget", "history",
+    "skills_list", "skills_search", "skills_get", "skills_draft", "skills_sync", "skills_transition",
+  ]),
   input: z.record(z.string(), z.unknown()).optional(),
   serverId: z.string().min(1).max(512).optional(),
   externalProjectId: z.string().min(1).max(512).optional(),

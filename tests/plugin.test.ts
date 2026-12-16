@@ -201,6 +201,24 @@ describe("AKS dashboard", () => {
     expect(ctx.harness.inspection.realtimeSignals.length).toBe(signals);
   });
 
+  it("routes all memory and skill host calls through configured memoryHostId", async () => {
+    const ctx = await setup({ settings: { memoryHostId: "host_memory" } });
+    const status = await ctx.harness.behavior.callRpc("activation_status", null);
+    expect(status).toMatchObject({ ready: true, hostId: "host_memory" });
+    await ctx.harness.behavior.callAgentTool(
+      "aks_remember",
+      { text: "Central memory host routing", key: "memory.host" },
+      { projectId: "proj_memory", threadId: "thr_memory" },
+    );
+    await ctx.harness.behavior.callAgentTool(
+      "aks_skills",
+      { action: "list" },
+      { projectId: "proj_memory", threadId: "thr_memory" },
+    );
+    expect(ctx.hostCalls.length).toBeGreaterThan(0);
+    expect(ctx.hostCalls.every((call) => call.hostId === "host_memory")).toBe(true);
+  });
+
   it("returns storage, project, task, prompt, context stats and updates settings", async () => {
     const ctx = await setup({
       bbProjects: [
@@ -335,6 +353,64 @@ describe("AKS agent tools and CLI", () => {
     );
     expect(String(history)).toContain("thr_hist");
     expect(String(history)).not.toContain("thr_other");
+  });
+
+  it("creates skill drafts, keeps them inactive, promotes and reads them through tools and CLI", async () => {
+    const ctx = await setup();
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    const drafted = await ctx.harness.behavior.callAgentTool(
+      "aks_skills",
+      {
+        action: "draft",
+        name: "release-check",
+        description: "Use when preparing a project release.",
+        body: "1. Run the full test suite.\n2. Update the changelog.\n3. Tag the release.",
+      },
+      { projectId: "proj_skills", threadId: "thr_skills" },
+    );
+    expect(String(drafted)).toMatch(/draft.*created/i);
+
+    const all = await ctx.harness.behavior.runCli(["skills", "list", "--all", "--json"]);
+    expect(all.exitCode).toBe(0);
+    expect(JSON.parse(all.stdout).skills).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "release-check", status: "draft" }),
+    ]));
+    const active = await ctx.harness.behavior.runCli(["skills", "list", "--json"]);
+    expect(JSON.parse(active.stdout).skills.some((skill: { name: string }) => skill.name === "release-check")).toBe(false);
+    const hidden = await ctx.harness.behavior.callAgentTool(
+      "aks_skills",
+      { action: "search", query: "release" },
+      { projectId: "proj_skills", threadId: "thr_skills" },
+    );
+    expect(String(hidden)).not.toContain("release-check");
+    const getDraft = await ctx.harness.behavior.runCli(["skills", "get", "release-check"]);
+    expect(getDraft.exitCode).toBe(1);
+
+    const promoted = await ctx.harness.behavior.runCli(["skills", "promote", "release-check", "--json"]);
+    expect(promoted.exitCode).toBe(0);
+    const read = await ctx.harness.behavior.callAgentTool(
+      "aks_skills",
+      { action: "get", name: "release-check" },
+      { projectId: "proj_skills", threadId: "thr_skills" },
+    );
+    expect(String(read)).toContain("Run the full test suite");
+    const found = await ctx.harness.behavior.callAgentTool(
+      "aks_skills",
+      { action: "search", query: "release" },
+      { projectId: "proj_skills", threadId: "thr_skills" },
+    );
+    expect(String(found)).toContain("release-check");
+
+    const synced = await ctx.harness.behavior.runCli(["skills", "sync", "--dry-run", "--offline", "--json"]);
+    expect(synced.exitCode).toBe(0);
+    expect(JSON.parse(synced.stdout).sources.some((source: { name: string }) => source.name === "aks")).toBe(true);
+
+    const invalid = await ctx.harness.behavior.callAgentTool(
+      "aks_skills",
+      { action: "draft", name: "bad-skill", description: "no trigger", body: "too short" },
+      { projectId: "proj_skills", threadId: "thr_skills" },
+    );
+    expect(String(invalid)).toMatch(/Draft not created/);
   });
 
   it("exposes the same operations via bb aks CLI with a trusted project context", async () => {

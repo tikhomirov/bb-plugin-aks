@@ -1,8 +1,12 @@
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { createKnowledgeStore } from './src/aks/api.mjs';
-import { loadConfig } from './src/aks/db.mjs';
+import { loadConfig, openMemory } from './src/aks/db.mjs';
 import { paths } from './src/aks/paths.mjs';
+import { agentDefinitions } from './src/aks/agents.mjs';
+import { learnSkill, linkSkillsToAgents, moveSkill, officialSkillsSearch, parseSkillFile } from './src/aks/skills.mjs';
+import { syncSkills } from './src/aks/sources.mjs';
+import { slugify } from './src/aks/util.mjs';
 
 async function readStdin() {
   const chunks = [];
@@ -243,6 +247,108 @@ function readDashboard(home) {
   }
 }
 
+function skillView(row) {
+  return {
+    name: row.name,
+    status: row.status,
+    scope: row.scope,
+    origin: row.origin,
+    description: row.description ?? '',
+    version: row.version ?? null,
+    sourceUrl: row.source_url ?? null,
+    usageCount: Number(row.usage_count) || 0,
+    successCount: Number(row.success_count) || 0,
+    failureCount: Number(row.failure_count) || 0,
+    lastUsedAt: timestamp(row.last_used),
+    updatedAt: timestamp(row.updated_at) ?? 0,
+    locked: Boolean(row.locked),
+    path: row.path ?? null,
+  };
+}
+
+function handleSkills(request) {
+  const p = paths({ home: request.home || undefined });
+  const input = request.input ?? {};
+  const writable = ['skills_draft', 'skills_transition', 'skills_sync'].includes(request.operation);
+  const db = openMemory({ p, readOnly: !writable });
+  const linkToConfiguredAgents = () => {
+    const config = loadConfig(p);
+    const defs = agentDefinitions();
+    const targets = (config.agents ?? [])
+      .map((agent) => defs[agent])
+      .filter(Boolean)
+      .flatMap((agent) => agent.skills);
+    if (!targets.length) return [];
+    return linkSkillsToAgents(db, p, targets.map((dir) => ({ path: dir })), { dryRun: false });
+  };
+  try {
+    switch (request.operation) {
+      case 'skills_list': {
+        const rows = db.prepare('SELECT * FROM skills ORDER BY status, name').all();
+        const visible = input.all === true ? rows : rows.filter((row) => row.status === 'active');
+        return { skills: visible.map(skillView) };
+      }
+      case 'skills_search': {
+        const query = String(input.query ?? '').trim().toLowerCase();
+        const rows = db.prepare("SELECT * FROM skills WHERE status = 'active' ORDER BY name").all();
+        const local = rows
+          .filter((row) => !query || `${row.name} ${row.description ?? ''}`.toLowerCase().includes(query))
+          .map(skillView);
+        let online = null;
+        if (input.online === true) {
+          online = officialSkillsSearch(String(input.query ?? ''), { offline: false });
+        }
+        return { query: String(input.query ?? ''), local, online };
+      }
+      case 'skills_get': {
+        const name = slugify(input.name);
+        if (!name) throw new Error('Skill name is required');
+        const row = db.prepare("SELECT * FROM skills WHERE name = ? AND status = 'active'").get(name);
+        if (!row) return null;
+        const content = fs.readFileSync(row.path, 'utf8');
+        const parsed = parseSkillFile(row.path);
+        return { skill: skillView(row), content: parsed?.raw ?? content };
+      }
+      case 'skills_draft': {
+        const result = learnSkill(db, p, {
+          name: input.name,
+          description: input.description,
+          body: input.body,
+          draft: true,
+          source: input.source ?? 'bb',
+        });
+        return result;
+      }
+      case 'skills_sync': {
+        const report = syncSkills(db, p, {
+          dryRun: Boolean(input.dryRun),
+          offline: Boolean(input.offline),
+          update: Boolean(input.update),
+        });
+        if (!input.dryRun && !input.offline) {
+          report.linked = linkToConfiguredAgents();
+        }
+        return report;
+      }
+      case 'skills_transition': {
+        const name = slugify(input.name);
+        if (!name) throw new Error('Skill name is required');
+        const action = input.action;
+        const target = action === 'promote' ? 'active' : action === 'archive' ? 'archived' : null;
+        if (!target) throw new Error('action must be promote or archive');
+        const moved = moveSkill(db, p, name, target, { dryRun: Boolean(input.dryRun) });
+        if (moved.error) throw new Error(`${name}: ${moved.error}`);
+        if (target === 'active' && !input.dryRun) moved.linked = linkToConfiguredAgents();
+        return moved;
+      }
+      default:
+        throw new Error(`Unsupported skills operation: ${request.operation}`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
 let store;
 try {
   const request = JSON.parse(await readStdin());
@@ -258,6 +364,8 @@ try {
     result = { apiVersion: store.version };
   } else if (request.operation === 'dashboard') {
     result = readDashboard(request.home || undefined);
+  } else if (String(request.operation).startsWith('skills_')) {
+    result = handleSkills(request);
   } else {
     if (!request.serverId || !request.externalProjectId || !request.projectName) {
       throw new Error('Trusted project context is required');

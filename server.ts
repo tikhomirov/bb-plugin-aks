@@ -29,6 +29,7 @@ const TOOL_INSTRUCTIONS = {
   recall: "AKS is this BB installation's single durable memory. Use aks_recall before asking the user to repeat a known project decision, rule, or preference; use aks_remember for confirmed durable facts, decisions, rules, feedback, and preferences. Do not duplicate memory in another store. Scope project is the default; global requires explicit scope=\"global\".",
   remember: "Store only durable knowledge the user confirmed or a verified project decision. Keep one fact per memory with a stable key. Replace an existing memory only with its current expectedRevision; read it with aks_get first.",
   history: "Use aks_history for past discussions outside current context. BB results are filtered to the current project, and the response notes when BB search returned a partial page.",
+  skills: "Use aks_skills to inspect active AKS skills shared by agents before inventing a new procedure. After a repeatable multi-step procedure not covered by an active skill, create a draft with action=\"draft\"; drafts are inactive until a person promotes them. Online search results are suggestions only — ask the user before installing external skills or sources.",
 } as const;
 
 export const activationStatusSchema = z.object({
@@ -223,6 +224,25 @@ export const rpcContract = defineRpcContract({
       settings: settingsSchema,
       activation: activationStatusSchema,
     }),
+  },
+  skills_sync: {
+    input: z.object({ dryRun: z.boolean().optional(), offline: z.boolean().optional(), update: z.boolean().optional() }).strict(),
+    output: z.object({ ok: z.boolean(), message: z.string() }),
+  },
+  skills_transition: {
+    input: z.object({
+      name: z.string().trim().min(1).max(80),
+      action: z.enum(["promote", "archive"]),
+    }).strict(),
+    output: z.object({ ok: z.boolean(), message: z.string() }),
+  },
+  skills_draft: {
+    input: z.object({
+      name: z.string().trim().min(1).max(80),
+      description: z.string().trim().min(1).max(180),
+      body: z.string().trim().min(40).max(8000),
+    }).strict(),
+    output: z.object({ ok: z.boolean(), message: z.string() }),
   },
 });
 
@@ -649,7 +669,7 @@ export default async function plugin(bb: BbPluginApi) {
       skillTokens: Math.ceil(skillText.length / 4),
       skillSummaryChars: summary.length,
       skillSummaryTokens,
-      toolCount: 4,
+      toolCount: 5,
       toolInstructionsChars,
       toolInstructionsTokens,
       alwaysOnTokens: skillSummaryTokens + toolInstructionsTokens,
@@ -833,6 +853,26 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
+  async function globalKnowledge(
+    request: Record<string, unknown> & { operation: string },
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    await requireReady();
+    const target = await hostTarget();
+    const response = await host.call(
+      "knowledge",
+      {
+        home: target.home,
+        request: omitUndefined(request),
+      } as never,
+      {
+        hostId: target.hostId,
+        ...(signal ? { signal } : {}),
+      },
+    );
+    return response.result;
+  }
+
   async function knowledge(
     request: Record<string, unknown> & { operation: string },
     context: {
@@ -948,6 +988,67 @@ export default async function plugin(bb: BbPluginApi) {
         settings: settingsPublic(next),
         activation: publicStatus(activation),
       };
+    },
+    skills_sync: async (input, context) => {
+      try {
+        const report = await globalKnowledge(
+          { operation: "skills_sync", input },
+          context?.experimental_signal,
+        ) as {
+          ok?: boolean;
+          installed?: Array<{ name?: string }>;
+          updated?: Array<{ name?: string }>;
+          kept?: unknown[];
+          conflicts?: unknown[];
+          errors?: string[];
+        };
+        const parts = [
+          `установлено ${report.installed?.length ?? 0}`,
+          `обновлено ${report.updated?.length ?? 0}`,
+          `актуально ${report.kept?.length ?? 0}`,
+        ];
+        if (report.conflicts?.length) parts.push(`конфликтов ${report.conflicts.length}`);
+        if (report.errors?.length) parts.push(`ошибок ${report.errors.length}`);
+        return {
+          ok: report.ok !== false,
+          message: `Синхронизация навыков: ${parts.join(", ")}${report.errors?.length ? ` — ${report.errors.join("; ")}` : ""}`,
+        };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
+    skills_transition: async (input, context) => {
+      try {
+        await globalKnowledge(
+          { operation: "skills_transition", input },
+          context?.experimental_signal,
+        );
+        return {
+          ok: true,
+          message: input.action === "promote"
+            ? `Навык ${input.name} активирован`
+            : `Навык ${input.name} перемещён в архив`,
+        };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
+    skills_draft: async (input, context) => {
+      try {
+        const result = await globalKnowledge(
+          { operation: "skills_draft", input: { ...input, source: "bb-ui" } },
+          context?.experimental_signal,
+        ) as { errors?: string[]; name?: string; existed?: boolean };
+        if (result.errors?.length) {
+          return { ok: false, message: result.errors.join("; ") };
+        }
+        return {
+          ok: true,
+          message: `Черновик навыка ${result.name} ${result.existed ? "обновлён" : "создан"}`,
+        };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
     },
   });
 
@@ -1068,6 +1169,73 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  bb.agents.registerTool({
+    name: "aks_skills",
+    description: "Work with AKS skills shared across agents: list or search active skills, read one skill, or create a draft skill after a repeatable multi-step procedure. Drafts stay inactive until a person promotes them.",
+    instructions: TOOL_INSTRUCTIONS.skills,
+    presentation: {
+      label: { pending: "Reading AKS skills", completed: "Read AKS skills" },
+    },
+    parameters: z.object({
+      action: z.enum(["list", "search", "get", "draft"]),
+      query: z.string().trim().max(500).optional(),
+      online: z.boolean().optional(),
+      name: z.string().trim().min(1).max(80).optional(),
+      description: z.string().trim().min(1).max(180).optional(),
+      body: z.string().trim().min(1).max(8000).optional(),
+    }),
+    async execute(input, ctx) {
+      if (input.action === "list" || input.action === "search") {
+        const result = await globalKnowledge({
+          operation: input.action === "list" ? "skills_list" : "skills_search",
+          input: omitUndefined({
+            query: input.query,
+            online: input.action === "search" ? input.online : undefined,
+          }),
+        }, ctx.signal) as {
+          skills?: Array<{ name: string; description?: string; status?: string }>;
+          local?: Array<{ name: string; description?: string }>;
+          online?: { output?: string; error?: string; skipped?: boolean } | null;
+        };
+        const rows = input.action === "list" ? result.skills ?? [] : result.local ?? [];
+        const lines = rows.length
+          ? rows.map((skill) => `${skill.name} — ${skill.description ?? ""}`.trim())
+          : ["No active skills found."];
+        if (input.action === "search" && input.online === true && result.online) {
+          if (result.online.output) {
+            lines.push("", "Online suggestions (ask the user before installing):", result.online.output);
+          } else if (result.online.error) {
+            lines.push("", `Online search unavailable: ${result.online.error}`);
+          }
+        }
+        return bounded(lines.join("\n"));
+      }
+      if (input.action === "get") {
+        if (!input.name) return "Skill name is required. Use action=\"list\" or \"search\" first.";
+        const result = await globalKnowledge({
+          operation: "skills_get",
+          input: { name: input.name },
+        }, ctx.signal) as { content?: string } | null;
+        if (!result) return `Active skill not found: ${input.name}`;
+        return bounded(result.content ?? "");
+      }
+      if (!input.name || !input.description || !input.body) {
+        return "Draft requires name, description (\"Use when …\") and body.";
+      }
+      const result = await globalKnowledge({
+        operation: "skills_draft",
+        input: {
+          name: input.name,
+          description: input.description,
+          body: input.body,
+          source: "bb-agent",
+        },
+      }, ctx.signal) as { errors?: string[]; name?: string; existed?: boolean };
+      if (result.errors?.length) return `Draft not created: ${result.errors.join("; ")}`;
+      return `Draft skill ${result.name} ${result.existed ? "updated" : "created"}. A person must review and promote it before it becomes active.`;
+    },
+  });
+
   // --- CLI: bb aks ... ---
 
   const usage = [
@@ -1079,14 +1247,22 @@ export default async function plugin(bb: BbPluginApi) {
     "  bb aks history [query] [--brief] [--limit N] [--max-tokens N] [--days N] [--project ID] [--json]",
     "  bb aks get <id> [--project ID] [--json]",
     "  bb aks forget <id> --expected-revision N [--project ID] [--json]",
+    "  bb aks skills list [--all] [--json]",
+    "  bb aks skills search <query> [--online] [--json]",
+    "  bb aks skills get <name> [--json]",
+    "  bb aks skills draft --name <slug> --description \"Use when ...\" --body <text> [--json]",
+    "  bb aks skills promote|archive <name> [--json]",
+    "  bb aks skills sync [--dry-run] [--offline] [--update] [--json]",
   ].join("\n");
 
   const valueOptions = new Set([
     "key", "title", "scope", "type", "domain", "operation-id", "expected-revision",
     "confidence", "limit", "max-tokens", "days", "project", "thread", "id",
+    "description", "body", "name",
   ]);
   const booleanOptions = new Set([
     "json", "brief", "replace", "include-proposed", "help",
+    "all", "online", "dry-run", "offline", "update",
   ]);
 
   function parseCli(argv: string[]): {
@@ -1156,6 +1332,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "history", summary: "Search project history in AKS and BB", usage: "bb aks history [query] [options]" },
       { name: "get", summary: "Read one memory by id", usage: "bb aks get <id> [--json]" },
       { name: "forget", summary: "Soft-delete one memory", usage: "bb aks forget <id> --expected-revision N [--json]" },
+      { name: "skills", summary: "List, search, read, draft, promote, archive and sync AKS skills", usage: "bb aks skills <list|search|get|draft|promote|archive|sync> [options]" },
     ],
     async run(argv, ctx): Promise<PluginCliResult> {
       const jsonOutput = argv.includes("--json");
@@ -1265,6 +1442,117 @@ export default async function plugin(bb: BbPluginApi) {
               input: { id: positionals[0], expectedRevision },
             }, context);
             return { exitCode: 0, stdout: jsonOutput ? json(result) : `Forgot ${positionals[0]}` };
+          }
+          case "skills": {
+            const action = positionals[0] ?? "list";
+            const rest = positionals.slice(1);
+            if (action === "list") {
+              const result = await globalKnowledge(
+                { operation: "skills_list", input: { all: flags.has("all") } },
+                context.signal,
+              ) as { skills?: Array<Record<string, unknown>> };
+              const rows = result.skills ?? [];
+              return {
+                exitCode: 0,
+                stdout: jsonOutput
+                  ? json(result)
+                  : rows.length
+                    ? rows.map((skill) => `${String(skill.name)} [${String(skill.status)}/${String(skill.origin)}] — ${String(skill.description ?? "")}`).join("\n")
+                    : "No skills.",
+              };
+            }
+            if (action === "search") {
+              const query = rest.join(" ").trim();
+              if (!query) throw new Error("skills search requires a query");
+              const result = await globalKnowledge(
+                { operation: "skills_search", input: { query, online: flags.has("online") } },
+                context.signal,
+              ) as {
+                local?: Array<Record<string, unknown>>;
+                online?: { output?: string; error?: string } | null;
+              };
+              if (jsonOutput) return { exitCode: 0, stdout: json(result) };
+              const lines = (result.local ?? []).map((skill) => `[active] ${String(skill.name)} — ${String(skill.description ?? "")}`);
+              if (result.online?.output) {
+                lines.push("", "Online suggestions (ask before installing):", result.online.output);
+              } else if (result.online?.error) {
+                lines.push("", `Online search unavailable: ${result.online.error}`);
+              }
+              return { exitCode: 0, stdout: lines.length ? lines.join("\n") : "Nothing found." };
+            }
+            if (action === "get") {
+              const name = values.name ?? rest[0];
+              if (!name) throw new Error("skills get requires a skill name");
+              const result = await globalKnowledge(
+                { operation: "skills_get", input: { name } },
+                context.signal,
+              ) as { content?: string } | null;
+              if (!result) return { exitCode: 1, stderr: `Active skill not found: ${name}` };
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : String(result.content ?? "") };
+            }
+            if (action === "draft") {
+              const name = values.name ?? rest[0];
+              const description = values.description;
+              const body = values.body;
+              if (!name || !description || !body) {
+                throw new Error("skills draft requires --name, --description and --body");
+              }
+              const result = await globalKnowledge(
+                { operation: "skills_draft", input: { name, description, body, source: "bb-cli" } },
+                context.signal,
+              ) as { errors?: string[]; name?: string; existed?: boolean };
+              if (result.errors?.length) {
+                return { exitCode: 1, stderr: `Draft not created: ${result.errors.join("; ")}` };
+              }
+              return {
+                exitCode: 0,
+                stdout: jsonOutput
+                  ? json(result)
+                  : `Draft skill ${result.name} ${result.existed ? "updated" : "created"}. A person must review and promote it.`,
+              };
+            }
+            if (action === "promote" || action === "archive") {
+              const name = values.name ?? rest[0];
+              if (!name) throw new Error(`skills ${action} requires a skill name`);
+              const result = await globalKnowledge(
+                { operation: "skills_transition", input: { name, action } },
+                context.signal,
+              );
+              return {
+                exitCode: 0,
+                stdout: jsonOutput
+                  ? json(result)
+                  : `Skill ${name}: ${action === "promote" ? "activated" : "archived"}`,
+              };
+            }
+            if (action === "sync") {
+              const result = await globalKnowledge(
+                {
+                  operation: "skills_sync",
+                  input: {
+                    dryRun: flags.has("dry-run"),
+                    offline: flags.has("offline"),
+                    update: flags.has("update"),
+                  },
+                },
+                context.signal,
+              ) as {
+                ok?: boolean;
+                installed?: unknown[];
+                updated?: unknown[];
+                kept?: unknown[];
+                errors?: string[];
+              };
+              if (jsonOutput) return { exitCode: result.ok === false ? 1 : 0, stdout: json(result) };
+              const lines = [
+                `Installed: ${result.installed?.length ?? 0}`,
+                `Updated: ${result.updated?.length ?? 0}`,
+                `Actual: ${result.kept?.length ?? 0}`,
+                ...(result.errors?.length ? [`Errors: ${result.errors.join("; ")}`] : []),
+              ];
+              return { exitCode: result.ok === false ? 1 : 0, stdout: lines.join("\n") };
+            }
+            throw new Error(`Unknown skills action: ${action}`);
           }
           default:
             throw new Error(`Unknown command: ${command}`);
