@@ -30,6 +30,7 @@ const TOOL_INSTRUCTIONS = {
   remember: "Store only durable knowledge the user confirmed or a verified project decision. Keep one fact per memory with a stable key. Replace an existing memory only with its current expectedRevision; read it with aks_get first.",
   history: "Use aks_history for past discussions outside current context. BB results are filtered to the current project, and the response notes when BB search returned a partial page.",
   skills: "Use aks_skills to inspect active AKS skills shared by agents before inventing a new procedure. After a repeatable multi-step procedure not covered by an active skill, create a draft with action=\"draft\"; drafts are inactive until a person promotes them. Online search results are suggestions only — ask the user before installing external skills or sources.",
+  tdd: "Use aks_tdd_status to inspect failing_test_exists, tests_pass, mutation_score and repair_attempts for an AKS task before claiming it is ready. Use aks_task_done only after TDD, DoD, verifier and human review gates pass; it rejects incomplete work and is idempotent with operationId.",
 } as const;
 
 export const activationStatusSchema = z.object({
@@ -304,6 +305,23 @@ function formatRememberResult(result: Record<string, unknown>): string {
   const memory = result.memory as Record<string, unknown> | undefined;
   if (!memory) return bounded(JSON.stringify(result));
   return `${String(result.action ?? "saved")} m_${String(memory.id)} rev ${String(memory.revision)} key=${String(memory.key)} scope=${String(memory.scope)}`;
+}
+
+function formatTddStatus(result: Record<string, unknown>): string {
+  const lines = [
+    `TDD status ${String(result.task_id ?? "unknown")}${result.required ? " (required)" : ""}`,
+    `failing_test_exists: ${String(result.failing_test_exists)}`,
+    `tests_pass: ${String(result.tests_pass)}`,
+    `mutation_score: ${result.mutation_score === null || result.mutation_score === undefined ? "null" : String(result.mutation_score)}`,
+    `repair_attempts: ${String(result.repair_attempts ?? 0)}`,
+    `coverage_percent: ${result.coverage_percent === null || result.coverage_percent === undefined ? "null" : String(result.coverage_percent)}`,
+    `verifier: ${(result.verifier as { status?: string } | null)?.status ?? "none"}`,
+    `score_penalty: ${String(result.score_penalty ?? 0)}`,
+    `adjusted_score: ${String(result.adjusted_score ?? 10)}`,
+  ];
+  const issues = Array.isArray(result.issues) ? result.issues : [];
+  lines.push(`issues: ${issues.length ? issues.join("; ") : "none"}`);
+  return bounded(lines.join("\n"));
 }
 
 function normalizePath(value: unknown): string | null {
@@ -1236,6 +1254,57 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  bb.agents.registerTool({
+    name: "aks_tdd_status",
+    description: "Show TDD/DoD status for an AKS task: failing_test_exists, tests_pass, mutation_score, repair_attempts, coverage, verifier and issues.",
+    instructions: TOOL_INSTRUCTIONS.tdd,
+    presentation: {
+      label: { pending: "Reading AKS TDD status", completed: "Read AKS TDD status" },
+    },
+    parameters: z.object({
+      taskId: z.string().trim().min(1).max(100),
+    }),
+    async execute({ taskId }, ctx) {
+      const result = await knowledge(
+        { operation: "tdd_status", input: { taskId } },
+        ctx,
+      ) as Record<string, unknown>;
+      return formatTddStatus(result);
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "aks_task_done",
+    description: "Close an AKS task after TDD/DoD gates pass. Rejects work without a failing test red phase, passing tests, report, verifier or required human approval. Idempotent with operationId; expectedRevision guards stale writes.",
+    instructions: TOOL_INSTRUCTIONS.tdd,
+    presentation: {
+      label: { pending: "Closing AKS task", completed: "Closed AKS task" },
+    },
+    parameters: z.object({
+      taskId: z.string().trim().min(1).max(100),
+      score: z.number().int().min(0).max(10).optional(),
+      report: z.boolean().optional(),
+      breakdown: z.record(z.string(), z.number()).optional(),
+      expectedRevision: z.number().int().min(1).optional(),
+      operationId: z.string().trim().min(1).max(200).optional(),
+    }),
+    async execute(input, ctx) {
+      const { operationId, ...rest } = input;
+      const result = await knowledge(
+        {
+          operation: "task_done",
+          input: omitUndefined({ ...rest, operationId: operationId ?? ctx.callId }),
+        },
+        ctx,
+      ) as { task?: { id?: string; status?: string; score?: number | null } };
+      const task = result.task;
+      return bounded(
+        `Task ${task?.id ?? input.taskId}: ${task?.status ?? "done"}`
+        + (task?.score === null || task?.score === undefined ? "" : `, score ${task.score}/10`),
+      );
+    },
+  });
+
   // --- CLI: bb aks ... ---
 
   const usage = [
@@ -1247,6 +1316,8 @@ export default async function plugin(bb: BbPluginApi) {
     "  bb aks history [query] [--brief] [--limit N] [--max-tokens N] [--days N] [--project ID] [--json]",
     "  bb aks get <id> [--project ID] [--json]",
     "  bb aks forget <id> --expected-revision N [--project ID] [--json]",
+    "  bb aks tdd-status <ID> [--project ID] [--json]",
+    "  bb aks task done <ID> [--score N] [--report] [--expected-revision N] [--operation-id ID] [--project ID] [--json]",
     "  bb aks skills list [--all] [--json]",
     "  bb aks skills search <query> [--online] [--json]",
     "  bb aks skills get <name> [--json]",
@@ -1258,11 +1329,11 @@ export default async function plugin(bb: BbPluginApi) {
   const valueOptions = new Set([
     "key", "title", "scope", "type", "domain", "operation-id", "expected-revision",
     "confidence", "limit", "max-tokens", "days", "project", "thread", "id",
-    "description", "body", "name",
+    "description", "body", "name", "score", "task",
   ]);
   const booleanOptions = new Set([
     "json", "brief", "replace", "include-proposed", "help",
-    "all", "online", "dry-run", "offline", "update",
+    "all", "online", "dry-run", "offline", "update", "report",
   ]);
 
   function parseCli(argv: string[]): {
@@ -1332,6 +1403,8 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "history", summary: "Search project history in AKS and BB", usage: "bb aks history [query] [options]" },
       { name: "get", summary: "Read one memory by id", usage: "bb aks get <id> [--json]" },
       { name: "forget", summary: "Soft-delete one memory", usage: "bb aks forget <id> --expected-revision N [--json]" },
+      { name: "tdd-status", summary: "Show TDD/DoD status for a task", usage: "bb aks tdd-status <ID> [--json]" },
+      { name: "task", summary: "Close a task through TDD/DoD gates", usage: "bb aks task done <ID> [options]" },
       { name: "skills", summary: "List, search, read, draft, promote, archive and sync AKS skills", usage: "bb aks skills <list|search|get|draft|promote|archive|sync> [options]" },
     ],
     async run(argv, ctx): Promise<PluginCliResult> {
@@ -1442,6 +1515,42 @@ export default async function plugin(bb: BbPluginApi) {
               input: { id: positionals[0], expectedRevision },
             }, context);
             return { exitCode: 0, stdout: jsonOutput ? json(result) : `Forgot ${positionals[0]}` };
+          }
+          case "tdd-status": {
+            const taskId = positionals[0] ?? values.task;
+            if (!taskId) throw new Error("tdd-status requires a task id");
+            const result = await knowledge({
+              operation: "tdd_status",
+              input: { taskId },
+            }, context) as Record<string, unknown>;
+            return {
+              exitCode: 0,
+              stdout: jsonOutput ? json(result) : formatTddStatus(result),
+            };
+          }
+          case "task": {
+            const action = positionals[0];
+            if (action !== "done") throw new Error("task supports only: done <ID> [options]");
+            const taskId = positionals[1] ?? values.task;
+            if (!taskId) throw new Error("task done requires a task id");
+            const score = parseIntOption(values, "score", 0, 10);
+            if (values.score !== undefined && score === undefined) throw new Error("--score must be an integer in 0..10");
+            const expectedRevision = parseIntOption(values, "expected-revision", 1, 1_000_000);
+            const input = omitUndefined({
+              taskId,
+              score,
+              report: flags.has("report") || undefined,
+              operationId: values["operation-id"] ?? randomUUID(),
+              expectedRevision,
+            });
+            const result = await knowledge({ operation: "task_done", input }, context) as { task?: { id?: string; status?: string; score?: number | null } };
+            const task = result.task;
+            return {
+              exitCode: 0,
+              stdout: jsonOutput
+                ? json(result)
+                : `Task ${task?.id ?? taskId}: ${task?.status ?? "done"}${task?.score === null || task?.score === undefined ? "" : `, score ${task.score}/10`}`,
+            };
           }
           case "skills": {
             const action = positionals[0] ?? "list";

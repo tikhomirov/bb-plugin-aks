@@ -393,6 +393,27 @@ try {
       case 'history':
         result = store.history(context, request.input ?? {});
         break;
+      case 'tdd_status':
+        result = store.tddStatus(context, request.input ?? {});
+        break;
+      case 'task_done':
+        result = store.taskDone(context, request.input ?? {});
+        break;
+      case 'task_record_test':
+        result = store.taskRecordTest(context, request.input ?? {});
+        break;
+      case 'task_repair':
+        result = store.taskRepair(context, request.input ?? {});
+        break;
+      case 'task_verify':
+        result = store.taskVerify(context, request.input ?? {});
+        break;
+      case 'task_coverage':
+        result = store.taskCoverage(context, request.input ?? {});
+        break;
+      case 'task_mutation':
+        result = store.taskMutation(context, request.input ?? {});
+        break;
       default:
         throw new Error(`Unsupported operation: ${request.operation}`);
     }

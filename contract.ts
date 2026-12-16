@@ -4,6 +4,7 @@ import { z } from "zod";
 const knowledgeRequest = z.object({
   operation: z.enum([
     "status", "dashboard", "remember", "recall", "get", "forget", "history",
+    "tdd_status", "task_done", "task_record_test", "task_repair", "task_verify", "task_coverage", "task_mutation",
     "skills_list", "skills_search", "skills_get", "skills_draft", "skills_sync", "skills_transition",
   ]),
   input: z.record(z.string(), z.unknown()).optional(),

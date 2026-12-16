@@ -437,4 +437,108 @@ describe("AKS agent tools and CLI", () => {
     expect(missingContext.exitCode).toBe(1);
     expect(missingContext.stderr).toContain("project context");
   });
+
+  it("exposes TDD status, blocks done without passing tests and deduplicates task operations", async () => {
+    const ctx = await setup();
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    await ctx.harness.behavior.callAgentTool(
+      "aks_recall",
+      { query: "bind project" },
+      { projectId: "proj_tdd", threadId: "thr_tdd" },
+    );
+    const db = new DatabaseSync(join(ctx.root, "aks-home", "data", "aks.db"));
+    const binding = db.prepare(
+      "SELECT project_id FROM integration_projects WHERE external_project_id = 'proj_tdd'",
+    ).get() as { project_id: string };
+    const now = Date.now();
+    db.prepare(`INSERT INTO tasks(id, project_id, number, description, status, tags, tdd_required, dor, created_at, updated_at, revision)
+      VALUES('TDD-1', ?, 1, 'Plugin TDD task', 'in_progress', '["code"]', 1, '{}', ?, ?, 1)`)
+      .run(binding.project_id, now, now);
+    db.prepare(`INSERT INTO task_tests(task_id, name, status, ever_failed, created_at, updated_at)
+      VALUES('TDD-1', 'plugin.test', 'failing', 1, ?, ?)`).run(now, now);
+    db.prepare(`INSERT INTO tasks(id, project_id, number, description, status, tags, tdd_required, dor, created_at, updated_at, revision)
+      VALUES('TDD-2', ?, 2, 'Plugin blocked task', 'in_progress', '["code"]', 1, '{}', ?, ?, 1)`)
+      .run(binding.project_id, now, now);
+    db.prepare(`INSERT INTO task_tests(task_id, name, status, ever_failed, created_at, updated_at)
+      VALUES('TDD-2', 'blocked.test', 'failing', 1, ?, ?)`).run(now, now);
+    db.close();
+
+    const statusText = await ctx.harness.behavior.callAgentTool(
+      "aks_tdd_status",
+      { taskId: "TDD-1" },
+      { projectId: "proj_tdd", threadId: "thr_tdd" },
+    );
+    expect(String(statusText)).toContain("failing_test_exists: true");
+    expect(String(statusText)).toContain("tests_pass: false");
+    expect(String(statusText)).toContain("mutation_score: null");
+    expect(String(statusText)).toContain("repair_attempts: 0");
+
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_task_done",
+      { taskId: "TDD-1", operationId: "done-op-1" },
+      { projectId: "proj_tdd", threadId: "thr_tdd" },
+    )).rejects.toThrow(/tests_pass|failing_test_exists/);
+
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_task_done",
+      { taskId: "TDD-2", operationId: "done-op-2" },
+      { projectId: "proj_tdd", threadId: "thr_tdd" },
+    )).rejects.toThrow(/tests_pass/);
+
+    const cliBlocked = await ctx.harness.behavior.runCli(
+      ["task", "done", "TDD-2", "--json"],
+      { projectId: "proj_tdd", threadId: "thr_tdd" },
+    );
+    expect(cliBlocked.exitCode).toBe(1);
+    expect(cliBlocked.stderr).toMatch(/tests_pass/);
+    const cliStatus = await ctx.harness.behavior.runCli(
+      ["tdd-status", "TDD-1", "--json"],
+      { projectId: "proj_tdd", threadId: "thr_tdd" },
+    );
+    expect(cliStatus.exitCode).toBe(0);
+    expect(JSON.parse(cliStatus.stdout)).toMatchObject({
+      failing_test_exists: true,
+      tests_pass: false,
+      mutation_score: null,
+      repair_attempts: 0,
+    });
+
+    const db2 = new DatabaseSync(join(ctx.root, "aks-home", "data", "aks.db"));
+    db2.prepare("UPDATE task_tests SET status = 'passing', updated_at = ? WHERE task_id = 'TDD-1'").run(Date.now());
+    db2.close();
+    const green = await ctx.harness.behavior.callAgentTool(
+      "aks_tdd_status",
+      { taskId: "TDD-1" },
+      { projectId: "proj_tdd", threadId: "thr_tdd" },
+    );
+    expect(String(green)).toContain("tests_pass: true");
+
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_task_done",
+      { taskId: "TDD-1", expectedRevision: 999, operationId: "done-op-1" },
+      { projectId: "proj_tdd", threadId: "thr_tdd" },
+    )).rejects.toThrow(/revision/i);
+
+    const first = await ctx.harness.behavior.callAgentTool(
+      "aks_task_done",
+      { taskId: "TDD-1", expectedRevision: 1, operationId: "done-op-1" },
+      { projectId: "proj_tdd", threadId: "thr_tdd" },
+    );
+    expect(String(first)).toContain("TDD-1: done");
+    const retried = await ctx.harness.behavior.callAgentTool(
+      "aks_task_done",
+      { taskId: "TDD-1", expectedRevision: 1, operationId: "done-op-1" },
+      { projectId: "proj_tdd", threadId: "thr_tdd" },
+    );
+    expect(retried).toBe(first);
+
+    const db3 = new DatabaseSync(join(ctx.root, "aks-home", "data", "aks.db"));
+    const doneEvents = db3.prepare(
+      "SELECT COUNT(*) AS count FROM task_events WHERE task_id = 'TDD-1' AND action = 'status:done'",
+    ).get() as { count: number };
+    const opCount = db3.prepare("SELECT COUNT(*) AS count FROM task_operations").get() as { count: number };
+    db3.close();
+    expect(doneEvents.count).toBe(1);
+    expect(opCount.count).toBe(1);
+  });
 });
