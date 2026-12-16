@@ -1,8 +1,8 @@
 {
   "name": "bb-plugin-aks",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
-  "description": "Единая долговременная память для агентов BB: локальный AKS, автоустановка, защита от конфликтов памяти, статистика и настройки.",
+  "description": "AKS (Agent Knowledge System) для BB: память, задачи, история, навыки, дашборд и автоустановка без конфликтов.",
   "author": "Aleksei Tikhomirov",
   "homepage": "https://github.com/tikhomirov/bb-plugin-aks",
   "bugs": {
@@ -20,7 +20,10 @@
     "agents",
     "local-first",
     "conflicts",
-    "dashboard"
+    "dashboard",
+    "tasks",
+    "history",
+    "skills"
   ],
   "license": "MIT",
   "engines": {
@@ -29,7 +32,7 @@
   },
   "bb": {
     "name": "AKS Memory",
-    "description": "Единая долговременная память для агентов BB: локальный AKS, автоустановка, защита от конфликтов памяти, статистика и настройки.",
+    "description": "AKS (Agent Knowledge System) для BB: память, задачи, история, навыки, дашборд и автоустановка без конфликтов.",
     "branding": {
       "icon": "./assets/icon.svg"
     },
