@@ -1,0 +1,39 @@
+// Refresh from an explicitly selected, tested AKS checkout; never run at activation.
+import { readFile, readdir, writeFile, mkdir } from "node:fs/promises";
+import { resolve, relative, join } from "node:path";
+import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
+
+const root = resolve(process.argv[2] ?? "");
+if (!process.argv[2]) throw Error("Usage: node scripts/vendor-core.mjs /path/to/aks");
+const files = {};
+async function collect(dir) {
+  for (const entry of (await readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) await collect(path);
+    else if (entry.isFile()) files[relative(root, path).replaceAll("\\", "/")] = await readFile(path, "utf8");
+  }
+}
+await collect(join(root, "src"));
+await collect(join(root, "bin"));
+for (const name of ["package.json", "LICENSE"]) files[name] = await readFile(join(root, name), "utf8");
+const adapter = fileURLToPath(new URL("../host/aks-adapter.mjs", import.meta.url));
+files["aks-adapter.mjs"] = await readFile(adapter, "utf8");
+// AKS core imports yaml for skill frontmatter; vendor that pure-JS runtime dependency.
+async function collectYaml(dir) {
+  for (const entry of (await readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) await collectYaml(path);
+    else if (entry.isFile() && entry.name.endsWith(".js")) {
+      files[`node_modules/yaml/${relative(join(root, "node_modules/yaml"), path).replaceAll("\\", "/")}`] = await readFile(path, "utf8");
+    }
+  }
+}
+await collectYaml(join(root, "node_modules/yaml/dist"));
+for (const name of ["package.json", "LICENSE"]) {
+  files[`node_modules/yaml/${name}`] = await readFile(join(root, "node_modules/yaml", name), "utf8");
+}
+const digest = createHash("sha256").update(JSON.stringify(files)).digest("hex");
+await mkdir("vendor", { recursive: true });
+await writeFile("vendor/aks-core.json", JSON.stringify({ digest, files }));
+console.log(`Vendored AKS: ${Object.keys(files).length} files, sha256 ${digest}`);

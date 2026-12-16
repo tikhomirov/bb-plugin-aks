@@ -1,0 +1,20 @@
+# dependencies & build
+node_modules/
+dist/
+coverage/
+
+# local AKS project management
+.ai/
+AGENTS.md
+Reports/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+*.log
+*.swp
+.idea/
+.vscode/
+.env
+.env.*
+!.env.example
