@@ -1,4 +1,4 @@
-![AKS — Agent Knowledge System: память, задачи, история, навыки и знания для AI-агентов в BB](docs/images/banner.ru.png)
+![AKS — Agent Knowledge System: память, система заданий, история диалогов, навыки и ИИ-документация для ИИ-агентов](docs/images/banner.ru.png)
 
 # AKS Memory для BB
 
