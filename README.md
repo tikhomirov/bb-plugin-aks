@@ -42,9 +42,10 @@ AKS is not only memory. It is also the documentation and environment layer for a
 - **Automatic AKS installation.** The verified AKS core and its pure-JS dependency are vendored into the plugin and materialized on the selected memory host when the plugin loads. No global npm, sudo or network is required.
 - **One memory system without conflicts.** Known conflicting memory plugins (`memory`, `bb--memory`, `claude-mem`) and configured extra IDs are disabled only after the AKS runtime is ready. Their data is preserved. If a conflict remains, memory writes are blocked and a clear diagnostic is shown.
 - **Explicit project binding.** BB server/project IDs are mapped to AKS projects. Different chats and worktrees of one BB project share knowledge; different projects stay isolated.
-- **Native agent tools.** `aks_recall`, `aks_remember`, `aks_get`, `aks_history`, `aks_skills` (global skill listing, search, reading and draft creation), `aks_tdd_status` (TDD/DoD fields for a task) and gated `aks_task_done` with bounded output and trusted project context. Model arguments cannot supply another project ID.
-- **CLI.** `bb aks status|remember|recall|history|get|forget|tdd-status|task|skills`.
-- **Skills management.** Global skills are synced from configured Git sources and exposed to agents; project skills are linked into the project checkout. Agents can create drafts for repeatable procedures, but drafts stay hidden until a person promotes them in the Skills tab or via CLI.
+- **Native agent tools with thread modes.** By default a thread is a normal BB agent with AKS memory tools only. The **AKS** button in the composer (or «используй AKS» / `/aks`) switches the thread to **orchestrator** mode: full task lifecycle, DoR/TDD gates, project skills, retro and worker orchestration become available. Orchestrator spawns **worker** threads (`test-writer`, `implementer`, `verifier`, `researcher`) with restricted tool sets and role-specific instructions. Model arguments cannot supply another project ID.
+- **BB-native orchestration.** `aks_spawn_worker` uses BB `threads.spawn`: parent-child links, worktree/environment reuse, provider/model/reasoning selection from the composer AKS panel (`aks_worker_execution`), worker metadata (`aksMode`, `aksRole`, `aksTaskId`) and `parentNotifications: auto`. Workers are handled via `aks_worker_wait`, `aks_worker_output`, `aks_worker_send` and `aks_worker_list`; no provider subagents, background processes or shell `bb thread spawn`.
+- **CLI.** `bb aks status|remember|recall|history|get|forget|tdd-status|task|skills`, including `task start --role/--assignee/--kind`, `task assign`, `skills project list|draft|promote|archive|sync`.
+- **Skills management.** Global skills are synced from configured Git sources and managed by humans (agents have read-only access). Project skills live as real files in `<project>/.agents/skills` and a project registry; agents create/promote/archive only project skills, and drafts stay inactive until reviewed. The Skills tab shows global/project scope and project name.
 - **Reliable writes.** `operationId` makes retries idempotent; `replace` requires `expectedRevision`, so stale writes are rejected instead of silently overwriting newer knowledge.
 - **History that tells the truth.** `aks_history` combines AKS external history with BB conversation search filtered to the current project, and notes when BB returned a partial page.
 - **Dashboard and live settings.** AKS Memory page in BB with tabs for overview, projects, tasks, prompts, memory, skills, context usage and settings; project repository links; database size; prompt frequency; context overhead; live settings with validation.
@@ -128,10 +129,22 @@ AKS turns a project into a shared working environment for different agents and p
 AKS works with skills at two levels:
 
 - **Global skills** live in `~/.config/aks/skills/{active,drafts,archive}`. They are synced from configured sources in `skills/sources.json` — the AKS internal skills and your own Git repository (by default `tikhomirov/skills`) — and linked into configured agent skill directories. `bb aks skills sync` updates them; `bb aks skills list/search/get` inspects them; `aks_skills` exposes the same operations to BB agents.
-- **Project skills** are linked into `<project>/.agents/skills` as symlinks to active global skills. `aks project init` detects the stack and links relevant skills automatically; `aks project skills link <name...>` adds or removes them for one project.
+- **Project skills** live in `<project>/.agents/skills/<name>/SKILL.md` as real files (not symlinks to global skills) and are tracked per project. Agents can draft, promote and archive only project skills through `aks_skills`; global skills are managed by the human and an agent attempt to change one returns `Global skills are managed by the human`. `project_skills_sync` / `bb aks skills project sync` removes old symlinks pointing at global active skills, registers real project directories and drops missing entries.
 - **Online search is deliberate.** `bb aks skills search "<topic>" --online` (or `aks skills search`) can query skills.sh and show suggestions, but AKS never silently installs arbitrary internet skills. To add an internet skill, add its trusted Git source to the skill sources or your own skills repo, then run sync. Ask the user before installing external skills.
-- **Drafts, never auto-promoted.** After a repeatable multi-step procedure that no active skill covers, an agent can create a draft through `aks_skills` (`action: "draft"`), `bb aks skills draft --name ... --description "Use when ..." --body ...`, MCP `skills_learn`, or `aks skills learn --name ... --description ... --file -`. Drafts are hidden from agents until a person reviews and promotes them in the **Навыки** tab of AKS Memory or with `bb aks skills promote <name>`. Drafts and agent-created skills can be archived; managed system/external skills are updated from their source.
-- **Context budget** — active skills are limited (30 by default), each has a short description with a `Use when…` trigger, and only relevant skills are linked into a project.
+- **Drafts, never auto-promoted.** After a repeatable multi-step procedure that no active skill covers, an agent can create a project draft through `aks_skills` (`action: "draft"`), `bb aks skills project draft --name ... --description "Use when ..." --body ...` or MCP `skills_learn`. Project drafts can be promoted/archived by the orchestrator or a human in the **Навыки** tab; global drafts and global transitions remain human operations (`bb aks skills draft|promote|archive`). Drafts are hidden from agents' active list until promoted; managed system/external skills are updated from their source.
+- **Context budget** — active skills are limited (60 by default), each has a short description with a `Use when…` trigger; project skills are scoped to one project.
+
+## AKS button, thread modes and roles
+
+- **off (default).** An ordinary BB thread. AKS adds only memory tools (`aks_recall`, `aks_remember`, `aks_get`, `aks_history`, `aks_skills` read-only/global+project read) and a short hint; it does not create tasks, roles, quality gates, worker threads or workflow instructions. Composer UI, dashboard, CLI and `aks_mode_enter` remain available.
+- **orchestrator.** Enabled by the **AKS** button in the chat composer (toggle in the AKS panel), by a user message starting with `/aks` or containing «используй AKS» (a `message.dispatch` hook), or by the fallback tool `aks_mode_enter`. The orchestrator first clarifies the task with the `grill-me` skill when available (simple task — at most 3–5 questions, medium — 5–8, complex — split; offer a recommended default and look up facts itself), then runs `aks_project_status` → `aks_task_start` → DoR → RED/GREEN via worker threads → report → independent verifier → `aks_task_done` → `aks_retro`. It must not start provider-native subagents or background processes; workers are BB threads spawned only through `aks_spawn_worker`.
+- **worker.** A child BB thread created by `aks_spawn_worker` with plugin metadata `aksMode: "worker"`, `aksRole` (`test-writer`, `implementer`, `verifier`, `researcher`) and `aksTaskId`. `configure()` gives each role only its tool set and instructions: test-writer writes and records the failing RED test, implementer turns it GREEN and records metrics/report, verifier independently calls `aks_task_verify` (never `aks_task_done` or code edits), researcher reads project state/memory/skills. Self-verification is rejected because the AKS agent identity is the BB thread id and task assignee tracks the implementer thread.
+
+The composer AKS panel shows project binding/quality/gates/warnings, current mode/role/task, active tasks, child worker threads, quick navigation to AKS Memory tasks/retro, and the host-owned provider/model/reasoning picker for worker defaults. With no explicit selection, worker execution is left to BB (no invented model). Full workflow details: [docs/aks-workflow.md](https://github.com/tikhomirov/aks/blob/main/docs/aks-workflow.md).
+
+## Behavior without AKS
+
+AKS mode is opt-in: a normal BB chat in a project without AKS mode enabled behaves as before, with memory tools available on demand. If AKS is not ready, conflicting memory plugins remain untouched, and memory/task writes return a clear diagnostic instead of writing elsewhere. The composer button and popup only read thread state; they never block sending messages or modify the draft.
 
 ## How an agent works with AKS in BB
 
@@ -197,11 +210,19 @@ Requirements:
 | `aks_remember` | Save a confirmed fact, decision, rule, preference, feedback or lesson |
 | `aks_get` | Read one memory record by id (`m_12`) |
 | `aks_history` | Search AKS external history and BB conversations for the current project |
-| `aks_skills` | List/search/read active AKS skills or create a draft skill after a repeatable procedure |
+| `aks_skills` | List/search/read global+project skills; create project drafts; promote/archive project skills (global is human-only). Off mode is read-only |
+| `aks_mode_enter` | Fallback tool to enable orchestrator mode when the user explicitly asks to use AKS |
 | `aks_tdd_status` | Return `failing_test_exists`, `tests_pass`, `mutation_score`, `repair_attempts`, coverage, verifier and issues for a task |
+| `aks_task_start`, `aks_task_set_dor`, `aks_task_record_test` | Start a task, fill DoR fields and record RED/GREEN tests (orchestrator + roles as allowed) |
+| `aks_task_metrics`, `aks_task_report` | Record coverage/mutation metrics and create `Reports/<ID>.md` (implementer/orchestrator) |
+| `aks_task_verify` | Independent verifier approval/rejection (`verifier` role only; agents never grant human approval) |
 | `aks_task_done` | Close a task through TDD/DoD gates; blocks incomplete work; idempotent with `operationId` and `expectedRevision` |
+| `aks_task_get`, `aks_task_list`, `aks_task_assign`, `aks_retro`, `aks_project_status` | Inspect tasks/project health, assign roles/threads, view quality retrospective |
+| `aks_project_skills_sync` | Sync project skills directory and registry |
+| `aks_spawn_worker` | Spawn a child BB worker thread with role, task and execution settings via `bb.sdk.threads.spawn` |
+| `aks_worker_wait`, `aks_worker_output`, `aks_worker_send`, `aks_worker_list` | Wait for, read, message and list worker threads (orchestrator only) |
 
-The bundled `aks-memory` skill gives agents one short protocol: recall before asking, save only durable confirmed knowledge, use stable keys, default to project scope, reuse `operationId` on retries, and re-read a record before replacing it with a new revision.
+Tool availability is dynamic per thread via `bb.agents.configure`: off mode receives memory tools only, each worker role receives its minimal set, and orchestration tools refuse non-orchestrator threads. The bundled `aks-memory` skill gives agents the short protocol: recall before asking, save only durable confirmed knowledge, use stable keys, default to project scope, reuse `operationId` on retries, re-read a record before replacing it, use `grill-me` before starting tasks, and never use provider subagents or background processes instead of BB worker threads.
 
 ## CLI
 
@@ -213,6 +234,8 @@ bb aks history [query] [--brief] [--json]
 bb aks get <id> [--json]
 bb aks forget <id> --expected-revision N [--json]
 bb aks tdd-status <ID> [--json]
+bb aks task start "<description>" [--tags code] [--kind code] [--role R] [--assignee ID] [--task ID] [--json]
+bb aks task assign <ID> --role R [--assignee ID] [--json]
 bb aks task done <ID> [--score N] [--report] [--expected-revision N] [--operation-id ID] [--json]
 bb aks skills list [--all] [--json]
 bb aks skills search <query> [--online] [--json]
@@ -220,6 +243,10 @@ bb aks skills get <name> [--json]
 bb aks skills draft --name <slug> --description "Use when ..." --body "<steps>" [--json]
 bb aks skills promote <name> | archive <name> [--json]
 bb aks skills sync [--dry-run] [--offline] [--update] [--json]
+bb aks skills project list [--all] [--json]
+bb aks skills project draft --name <slug> --description "Use when ..." --body "<text>" [--json]
+bb aks skills project promote|archive <name> [--json]
+bb aks skills project sync [--dry-run] [--json]
 ```
 
 ## Settings
@@ -239,7 +266,7 @@ bb plugin config aks set autoDisableConflicts true
 
 ## Context overhead
 
-AKS does not load all memory into the prompt. The always-on cost is the `aks-memory` skill description plus short instructions for seven tools. The full skill text and memory records are loaded on demand through bounded tools. The **Context** tab shows exact numbers for your installation and the `recall` / `history` token limits from AKS config.
+AKS does not load all memory into the prompt. The always-on cost is the `aks-memory` skill description plus short instructions for the tools of the thread's current mode/role (off mode has only memory tools). The full skill text and memory records are loaded on demand through bounded tools. The **Context** tab shows exact numbers for your installation, tool sets per mode/role, and the `recall` / `history` token limits from AKS config.
 
 ## Data and security
 
@@ -253,7 +280,7 @@ AKS does not load all memory into the prompt. The always-on cost is the `aks-mem
 
 ```sh
 npm install
-npm test            # 19 tests: core, runtime, plugin harness, UI
+npm test            # core, runtime, plugin harness, UI (modes, roles, orchestration, project skills)
 npm run typecheck
 npm run build
 bb plugin doctor
@@ -266,13 +293,13 @@ Repository layout:
 - `host.ts`, `contract.ts`, `host/aks-adapter.mjs` — host RPC and adapter to the public AKS API.
 - `lib/activation.ts` — single memory owner and conflict-disabling order.
 - `lib/runtime.ts` — integrity check, atomic runtime materialization and bounded execution.
-- `app.tsx` — AKS Memory page.
+- `app.tsx` — AKS Memory page plus composer AKS button/panel (mode toggle, project status, workers, execution picker).
 - `vendor/aks-core.json` — vendored AKS core, internal skill sources and pure-JS `yaml`. Refresh with `node scripts/vendor-core.mjs /path/to/aks`.
 - `tests/` — unit, runtime, plugin harness and UI tests.
 
 ## Limitations and next steps
 
-The plugin covers the core flow: project → thread → confirmed knowledge → tools and CLI, plus global/project skill visibility and draft review. Integration with BB Tasks and quality evaluation, deeper skill source authoring from the UI, and importing old AKS tasks into BB Tasks remain separate next steps.
+The plugin covers the unified flow: canonical project binding → thread modes/roles → memory/history/skills → full DoR/TDD/verify/DoD task lifecycle → BB worker orchestration → retro, plus project/global skill separation and composer UI. Remaining separate steps: authoring global skill sources from the UI and syncing AKS tasks into a separate BB Tasks system. The vendored AKS core is refreshed separately after the parallel AKS core changes (project skills, task roles, claude-mem migration) land.
 
 ## License
 

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -19,9 +19,28 @@ async function setup(options: {
   failPrepare?: () => Error | null;
   bbProjects?: unknown[];
   prompts?: unknown[];
+  threadProjectId?: string;
+  threadEnvironmentId?: string | null;
+  threadMetadata?: Record<string, Record<string, unknown>>;
+  threads?: {
+    get?: (args: any) => unknown;
+    list?: (args: any) => unknown;
+    wait?: (args: any) => unknown;
+    output?: (args: any) => unknown;
+    send?: (args: any) => unknown;
+    spawn?: (args: any) => unknown;
+    defaultExecutionOptions?: (args: any) => unknown;
+  };
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "bb-aks-plugin-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const bbHome = join(root, "bb-home");
+  const previousBbHome = process.env.AKS_BB_HOME;
+  process.env.AKS_BB_HOME = bbHome;
+  cleanups.push(async () => {
+    if (previousBbHome === undefined) delete process.env.AKS_BB_HOME;
+    else process.env.AKS_BB_HOME = previousBbHome;
+  });
   const hostHarness = experimental_createHostEntryHarness(hostEntry, {
     experimental_paths: {
       dataDir: join(root, "host-data"),
@@ -40,8 +59,14 @@ async function setup(options: {
   });
   const prepared: unknown[] = [];
   const hostCalls: Array<{ method: string; input: unknown; hostId: string }> = [];
+  const threadMetadata = new Map<string, Record<string, unknown>>(
+    Object.entries(options.threadMetadata ?? {}).map(([id, meta]) => [id, { ...meta }]),
+  );
+  const spawnedThreads: Array<Record<string, unknown>> = [];
+  let spawnSequence = 0;
   const { bb, harness } = createFakePluginHost({
     pluginId: "aks",
+    agentSkillIds: ["aks-memory"],
     settings: { aksHome: join(root, "aks-home"), ...options.settings },
     sdk: {
       system: {
@@ -55,10 +80,15 @@ async function setup(options: {
         disable,
       },
       projects: {
-        get: async ({ projectId }: { projectId: string }) => ({
-          id: projectId,
-          name: `Project ${projectId}`,
-        }),
+        get: async ({ projectId }: { projectId: string }) => {
+          const found = (options.bbProjects ?? []).find((item) => (
+            item && typeof item === "object" && (item as { id?: unknown }).id === projectId
+          ));
+          return found ?? {
+            id: projectId,
+            name: `Project ${projectId}`,
+          };
+        },
         list: async () => options.bbProjects ?? [],
       },
       experimental_promptHistory: {
@@ -68,6 +98,75 @@ async function setup(options: {
         }),
       },
       threads: {
+        get: async ({ threadId }: { threadId: string }) => {
+          if (options.threads?.get) return options.threads.get({ threadId });
+          return {
+            id: threadId,
+            projectId: options.threadProjectId ?? "proj_default",
+            environmentId: options.threadEnvironmentId ?? null,
+            providerId: "provider_default",
+            title: `Thread ${threadId}`,
+            status: "idle",
+            parentThreadId: null,
+          };
+        },
+        getPluginMetadata: async ({ threadId }: { threadId: string }) => ({
+          ...(threadMetadata.get(threadId) ?? {}),
+        }),
+        updatePluginMetadata: async ({
+          threadId,
+          set,
+          remove,
+        }: { threadId: string; set?: Record<string, unknown>; remove?: string[] }) => {
+          const next = { ...(threadMetadata.get(threadId) ?? {}) };
+          if (set) Object.assign(next, set);
+          for (const key of remove ?? []) delete next[key];
+          threadMetadata.set(threadId, next);
+          return { ...next };
+        },
+        experimental_listPluginMetadata: async ({ threadIds }: { threadIds: string[] }) => ({
+          threads: threadIds.map((threadId) => ({
+            threadId,
+            metadata: { ...(threadMetadata.get(threadId) ?? {}) },
+          })),
+        }),
+        list: async (args: any) => {
+          if (options.threads?.list) return options.threads.list(args);
+          return [];
+        },
+        defaultExecutionOptions: async (args: any) => {
+          if (options.threads?.defaultExecutionOptions) return options.threads.defaultExecutionOptions(args);
+          return null;
+        },
+        spawn: async (args: any) => {
+          spawnSequence += 1;
+          const threadId = `thr_worker_${spawnSequence}`;
+          spawnedThreads.push({ ...args, threadId });
+          if (options.threads?.spawn) return options.threads.spawn({ ...args, threadId });
+          return {
+            id: threadId,
+            ...args,
+            status: "idle",
+            title: args.title ?? `Worker ${threadId}`,
+          };
+        },
+        wait: async (args: any) => {
+          if (options.threads?.wait) return options.threads.wait(args);
+          return {
+            matched: true,
+            target: { kind: "status", status: "idle" },
+            thread: { id: args.threadId, status: "idle", title: `Thread ${args.threadId}` },
+            threadId: args.threadId,
+          };
+        },
+        output: async (args: any) => {
+          if (options.threads?.output) return options.threads.output(args);
+          return { output: `Output from ${args.threadId}` };
+        },
+        send: async (args: any) => {
+          if (options.threads?.send) return options.threads.send(args);
+          return { delivery: "sent" };
+        },
         search: async ({ query }: { query: string }) => ({
           active: {
             total: 1,
@@ -102,7 +201,37 @@ async function setup(options: {
   });
   await server(bb);
   cleanups.push(() => harness.lifecycle.dispose());
-  return { root, plugins, disabled, disable, hostHarness, hostCalls, bb, harness };
+  const setThreadMetadata = (threadId: string, patch: Record<string, unknown>) => {
+    const next = { ...(threadMetadata.get(threadId) ?? {}), ...patch };
+    threadMetadata.set(threadId, next);
+    return next;
+  };
+  const setThreadMode = (threadId: string, mode: string, extra: Record<string, unknown> = {}) => {
+    const next: Record<string, unknown> = { ...(threadMetadata.get(threadId) ?? {}), aksMode: mode, ...extra };
+    if (mode === "off") delete next.aksRole;
+    threadMetadata.set(threadId, next);
+    return next;
+  };
+  return {
+    root, bbHome, plugins, disabled, disable, hostHarness, hostCalls, bb, harness,
+    threadMetadata, spawnedThreads, setThreadMetadata, setThreadMode,
+  };
+}
+
+function agentConfigContext(pluginMetadata: Record<string, unknown> = {}) {
+  return {
+    pluginMetadata,
+    thread: { id: "thr_mode", title: null, parentThreadId: null, sourceThreadId: null },
+    project: { id: "proj_mode", kind: "standard", name: "Mode", gitRemoteUrl: null },
+    environment: null,
+    host: null,
+    provider: {
+      id: "claude",
+      model: "sonnet",
+      capabilities: { supportsNativeUserQuestion: false },
+    },
+    origin: { kind: null, pluginId: null },
+  } as never;
 }
 
 describe("AKS plugin activation", () => {
@@ -274,7 +403,8 @@ describe("AKS dashboard", () => {
     expect(data.counts.tasks).toBe(1);
     expect(data.counts.memories).toBe(1);
     expect(data.tasks[0]).toMatchObject({ id: "DEM-1", status: "done", score: 8 });
-    expect(data.skills[0]).toMatchObject({ name: "demo-skill", status: "active" });
+    expect(data.skills.find((skill: { name: string }) => skill.name === "demo-skill")).toMatchObject({ status: "active" });
+    expect(data.skills.find((skill: { name: string }) => skill.name === "tdd-protocol")).toMatchObject({ status: "active" });
     const demo = data.projects.find((p: { name: string }) => p.name === "Demo");
     expect(demo).toMatchObject({
       code: "DEM",
@@ -355,9 +485,17 @@ describe("AKS agent tools and CLI", () => {
     expect(String(history)).not.toContain("thr_other");
   });
 
-  it("creates skill drafts, keeps them inactive, promotes and reads them through tools and CLI", async () => {
-    const ctx = await setup();
+  it("manages project skills through agent tools and CLI while keeping global skills human-only", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-skills-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_skills", name: "Skills BB", sources: [{ path: workspace }] }],
+    });
+    ctx.setThreadMode("thr_skills", "orchestrator");
     expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    const context = { projectId: "proj_skills", threadId: "thr_skills" };
+
     const drafted = await ctx.harness.behavior.callAgentTool(
       "aks_skills",
       {
@@ -366,51 +504,97 @@ describe("AKS agent tools and CLI", () => {
         description: "Use when preparing a project release.",
         body: "1. Run the full test suite.\n2. Update the changelog.\n3. Tag the release.",
       },
-      { projectId: "proj_skills", threadId: "thr_skills" },
+      context,
     );
-    expect(String(drafted)).toMatch(/draft.*created/i);
+    expect(String(drafted)).toMatch(/Draft project skill release-check created/);
+    const file = join(workspace, ".agents", "skills", "release-check", "SKILL.md");
+    expect(await readFile(file, "utf8")).toContain("Run the full test suite");
+    const dashboard = await ctx.harness.behavior.callRpc("dashboard", null) as Record<string, any>;
+    expect(dashboard.skills.find((skill: { name: string }) => skill.name === "release-check")).toMatchObject({
+      scope: "project",
+      projectName: "Skills BB",
+      status: "draft",
+    });
+    const allGlobal = await ctx.harness.behavior.runCli(["skills", "list", "--all", "--json"]);
+    expect(allGlobal.exitCode).toBe(0);
+    expect(JSON.parse(allGlobal.stdout).skills.some((skill: { name: string }) => skill.name === "release-check")).toBe(false);
 
-    const all = await ctx.harness.behavior.runCli(["skills", "list", "--all", "--json"]);
-    expect(all.exitCode).toBe(0);
-    expect(JSON.parse(all.stdout).skills).toEqual(expect.arrayContaining([
-      expect.objectContaining({ name: "release-check", status: "draft" }),
-    ]));
-    const active = await ctx.harness.behavior.runCli(["skills", "list", "--json"]);
-    expect(JSON.parse(active.stdout).skills.some((skill: { name: string }) => skill.name === "release-check")).toBe(false);
     const hidden = await ctx.harness.behavior.callAgentTool(
       "aks_skills",
       { action: "search", query: "release" },
-      { projectId: "proj_skills", threadId: "thr_skills" },
+      context,
     );
     expect(String(hidden)).not.toContain("release-check");
-    const getDraft = await ctx.harness.behavior.runCli(["skills", "get", "release-check"]);
-    expect(getDraft.exitCode).toBe(1);
+    const projectList = await ctx.harness.behavior.runCli(
+      ["skills", "project", "list", "--all", "--json"],
+      context,
+    );
+    expect(projectList.exitCode).toBe(0);
+    expect(JSON.parse(projectList.stdout).project).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "release-check", status: "draft", scope: "project" }),
+    ]));
 
-    const promoted = await ctx.harness.behavior.runCli(["skills", "promote", "release-check", "--json"]);
+    const promoted = await ctx.harness.behavior.runCli(
+      ["skills", "project", "promote", "release-check", "--json"],
+      context,
+    );
     expect(promoted.exitCode).toBe(0);
     const read = await ctx.harness.behavior.callAgentTool(
       "aks_skills",
       { action: "get", name: "release-check" },
-      { projectId: "proj_skills", threadId: "thr_skills" },
+      context,
     );
+    expect(String(read)).toContain("[project] release-check");
     expect(String(read)).toContain("Run the full test suite");
     const found = await ctx.harness.behavior.callAgentTool(
       "aks_skills",
       { action: "search", query: "release" },
-      { projectId: "proj_skills", threadId: "thr_skills" },
+      context,
     );
-    expect(String(found)).toContain("release-check");
+    expect(String(found)).toContain("[project] release-check");
+    const listed = await ctx.harness.behavior.callAgentTool("aks_skills", { action: "list" }, context);
+    expect(String(listed)).toContain("[global] tdd-protocol");
+    expect(String(listed)).toContain("[project] release-check");
 
-    const synced = await ctx.harness.behavior.runCli(["skills", "sync", "--dry-run", "--offline", "--json"]);
-    expect(synced.exitCode).toBe(0);
-    expect(JSON.parse(synced.stdout).sources.some((source: { name: string }) => source.name === "aks")).toBe(true);
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_skills",
+      { action: "archive", name: "tdd-protocol" },
+      context,
+    )).rejects.toThrow(/Global skills are managed by the human/);
 
     const invalid = await ctx.harness.behavior.callAgentTool(
       "aks_skills",
       { action: "draft", name: "bad-skill", description: "no trigger", body: "too short" },
-      { projectId: "proj_skills", threadId: "thr_skills" },
+      context,
     );
     expect(String(invalid)).toMatch(/Draft not created/);
+
+    // Project sync removes old links to global active skills and keeps real project dirs.
+    const globalActive = join(ctx.root, "aks-home", "config", "skills", "active", "tdd-protocol");
+    const linked = join(workspace, ".agents", "skills", "linked-global");
+    await symlink(globalActive, linked);
+    const synced = await ctx.harness.behavior.callAgentTool("aks_project_skills_sync", {}, context);
+    expect(String(synced)).toContain("removed symlinks: 1");
+    await expect(lstat(linked)).rejects.toThrow();
+    const syncedRpc = await ctx.harness.behavior.callRpc("project_skills_sync", { projectId: "proj_skills" }) as Record<string, any>;
+    expect(syncedRpc.ok).toBe(true);
+    expect(syncedRpc.message).toContain("Навыки проекта синхронизированы");
+    const registered = await ctx.harness.behavior.callAgentTool(
+      "aks_skills",
+      { action: "list", query: "release-check" },
+      context,
+    );
+    expect(String(registered)).toContain("release-check");
+
+    // Global skills stay manageable by humans through the existing CLI.
+    const globalDraft = await ctx.harness.behavior.runCli([
+      "skills", "draft", "--name", "global-check",
+      "--description", "Use when checking global skills.",
+      "--body", "1. Verify the global skill draft is listed.\n2. Promote and archive it as a human.",
+      "--json",
+    ]);
+    expect(globalDraft.exitCode).toBe(0);
+    expect(JSON.parse(globalDraft.stdout).name).toBe("global-check");
   });
 
   it("exposes the same operations via bb aks CLI with a trusted project context", async () => {
@@ -440,6 +624,7 @@ describe("AKS agent tools and CLI", () => {
 
   it("exposes TDD status, blocks done without passing tests and deduplicates task operations", async () => {
     const ctx = await setup();
+    ctx.setThreadMode("thr_tdd", "orchestrator");
     expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
     await ctx.harness.behavior.callAgentTool(
       "aks_recall",
@@ -540,5 +725,766 @@ describe("AKS agent tools and CLI", () => {
     db3.close();
     expect(doneEvents.count).toBe(1);
     expect(opCount.count).toBe(1);
+  });
+});
+
+async function createWorkspace(root: string, name = "workspace") {
+  const workspace = await mkdtemp(join(root, `${name}-`));
+  await mkdir(join(workspace, ".ai"), { recursive: true });
+  await writeFile(join(workspace, ".ai", "quality.yml"), [
+    "quality_level: 1",
+    "pass: 5",
+    "tdd:",
+    "  enabled: true",
+    "  required: true",
+    "  applies_to: [code]",
+    "dor:",
+    "  enabled: true",
+    "  applies_to: [code]",
+    "  required:",
+    "    - acceptance_criteria",
+    "    - test_plan",
+    "dod:",
+    "  enabled: true",
+    "  applies_to: [code]",
+    "  require_tests: true",
+    "  coverage_min: 80",
+    "  require_report: true",
+    "  require_verifier: true",
+    "human_review_required_for: []",
+    "",
+  ].join("\n"));
+  return realpath(workspace);
+}
+
+function insertProject(root: string, project: {
+  id: string;
+  name: string;
+  path: string | null;
+  code?: string | null;
+  remote?: string | null;
+}) {
+  const db = new DatabaseSync(join(root, "aks-home", "data", "aks.db"));
+  const now = Date.now();
+  try {
+    db.prepare(`INSERT INTO projects(id, name, code, path, remote, domains, created_at, last_seen)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(project.id, project.name, project.code ?? null, project.path, project.remote ?? null, "[]", now, now);
+  } finally {
+    db.close();
+  }
+}
+
+function bindingFor(root: string, externalProjectId: string) {
+  const db = new DatabaseSync(join(root, "aks-home", "data", "aks.db"));
+  try {
+    return db.prepare(
+      "SELECT project_id FROM integration_projects WHERE server_id = 'srv_test' AND external_project_id = ?",
+    ).get(externalProjectId) as { project_id: string } | undefined;
+  } finally {
+    db.close();
+  }
+}
+
+describe("AKS project context, lifecycle tools and skills sync", () => {
+  it("binds a BB project with a source path to the canonical AKS project and shows health", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-workspace-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    const ctx = await setup({
+      bbProjects: [
+        {
+          id: "proj_canon",
+          name: "Canonical BB",
+          gitRemoteUrl: "https://github.com/acme/canon.git",
+          sources: [{ path: workspace }],
+        },
+      ],
+    });
+    ctx.setThreadMode("thr_canon", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, {
+      id: "p_canon",
+      name: "Canonical",
+      path: workspace,
+      code: "CAN",
+      remote: "https://github.com/acme/canon.git",
+    });
+
+    await ctx.harness.behavior.callAgentTool(
+      "aks_remember",
+      { text: "Canonical binding fact", key: "binding.canonical" },
+      { projectId: "proj_canon", threadId: "thr_canon" },
+    );
+
+    expect(bindingFor(ctx.root, "proj_canon")?.project_id).toBe("p_canon");
+    const db = new DatabaseSync(join(ctx.root, "aks-home", "data", "aks.db"));
+    const ids = (db.prepare("SELECT id FROM projects ORDER BY id").all() as Array<{ id: string }>).map((row) => row.id);
+    db.close();
+    expect(ids).toEqual(["p_canon"]);
+
+    const dashboard = await ctx.harness.behavior.callRpc("dashboard", null) as Record<string, any>;
+    const project = dashboard.projects.find((item: { id: string }) => item.id === "p_canon");
+    expect(project).toMatchObject({
+      code: "CAN",
+      path: workspace,
+      bound: true,
+      bbProjectId: "proj_canon",
+      bbProjectName: "Canonical BB",
+      health: {
+        hasPath: true,
+        hasCode: true,
+        hasQualityFile: true,
+        duplicate: false,
+        gates: { tdd: true, dor: true, dod: true },
+      },
+    });
+    expect(project.health.warnings).toEqual([]);
+
+    const status = await ctx.harness.behavior.callAgentTool(
+      "aks_project_status",
+      {},
+      { projectId: "proj_canon", threadId: "thr_canon" },
+    );
+    expect(String(status)).toContain("Project Canonical (p_canon)");
+    expect(String(status)).toContain("code: CAN");
+    expect(String(status)).toContain("quality.yml: found");
+  });
+
+  it("reports a pathless binding clearly and refuses gated task operations", async () => {
+    const ctx = await setup();
+    ctx.setThreadMode("thr_pathless", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    const context = { projectId: "proj_pathless", threadId: "thr_pathless" };
+    const status = await ctx.harness.behavior.callAgentTool("aks_project_status", {}, context);
+    expect(String(status)).toContain("has no path");
+    expect(String(status)).toContain("quality.yml: missing");
+
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Task without project path" },
+      context,
+    )).rejects.toThrow(/has no path.*Bind BB project source path/i);
+  });
+
+  it("runs the full task lifecycle through BB tools on a temp AKS home", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-lifecycle-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    const ctx = await setup({
+      bbProjects: [
+        {
+          id: "proj_life",
+          name: "Lifecycle BB",
+          sources: [{ path: workspace }],
+        },
+      ],
+    });
+    ctx.setThreadMode("thr_life", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, {
+      id: "p_life",
+      name: "Lifecycle",
+      path: workspace,
+      code: "LIF",
+    });
+    let callSequence = 0;
+    const context = {
+      projectId: "proj_life",
+      threadId: "thr_life",
+      get callId() {
+        callSequence += 1;
+        return `life-call-${callSequence}`;
+      },
+    };
+
+    let taskId = "";
+    try {
+      await ctx.harness.behavior.callAgentTool(
+        "aks_task_start",
+        { description: "Lifecycle task", operationId: "life-start-blocked" },
+        context,
+      );
+      throw new Error("expected task_start to block");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      expect(message).toContain("DoR incomplete");
+      expect(message).toContain("TDD violation");
+      const match = message.match(/\b[A-Z]{3}-\d+\b/);
+      expect(match).toBeTruthy();
+      taskId = match![0];
+    }
+    expect(taskId).toBe("LIF-1");
+
+    const dorOne = await ctx.harness.behavior.callAgentTool(
+      "aks_task_set_dor",
+      { taskId, field: "acceptance_criteria", value: "Task closes only after all gates pass" },
+      context,
+    );
+    expect(String(dorOne)).toContain("acceptance_criteria=");
+    await ctx.harness.behavior.callAgentTool(
+      "aks_task_set_dor",
+      { taskId, field: "test_plan", value: "RED then GREEN unit test" },
+      context,
+    );
+
+    const red = await ctx.harness.behavior.callAgentTool(
+      "aks_task_record_test",
+      { taskId, name: "lifecycle.test", status: "failing", operationId: "life-red" },
+      context,
+    );
+    expect(String(red)).toContain("Recorded test lifecycle.test: failing");
+
+    const started = await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Lifecycle task", taskId, operationId: "life-start" },
+      context,
+    );
+    expect(String(started)).toContain(`${taskId} in_progress`);
+
+    const green = await ctx.harness.behavior.callAgentTool(
+      "aks_task_record_test",
+      { taskId, name: "lifecycle.test", status: "passing", operationId: "life-green" },
+      context,
+    );
+    expect(String(green)).toContain("tests_pass=true");
+
+    const metrics = await ctx.harness.behavior.callAgentTool(
+      "aks_task_metrics",
+      { taskId, coveragePercent: 85, mutationScore: 70, operationId: "life-metrics" },
+      context,
+    );
+    expect(String(metrics)).toContain("coverage: 85%");
+    expect(String(metrics)).toContain("mutation: 70");
+
+    const report = await ctx.harness.behavior.callAgentTool(
+      "aks_task_report",
+      { taskId },
+      context,
+    );
+    expect(String(report)).toContain("Reports/LIF-1.md");
+    const reportFile = join(workspace, "Reports", "LIF-1.md");
+    expect(await readFile(reportFile, "utf8")).toContain("# LIF-1");
+    await writeFile(reportFile, [
+      "# LIF-1. Lifecycle task",
+      "",
+      "## What we did",
+      "RED: lifecycle.test failed before implementation.",
+      "GREEN: lifecycle.test passes after implementation.",
+      "",
+      "## Result",
+      "All checks pass.",
+      "",
+    ].join("\n"));
+
+    const verified = await ctx.harness.behavior.callAgentTool(
+      "aks_task_verify",
+      { taskId, note: "independent verification", operationId: "life-verify" },
+      context,
+    );
+    expect(String(verified)).toContain("verification: pass (verifier)");
+
+    const done = await ctx.harness.behavior.callAgentTool(
+      "aks_task_done",
+      { taskId, operationId: "life-done" },
+      context,
+    );
+    expect(String(done)).toContain(`${taskId}: done`);
+
+    const tdd = await ctx.harness.behavior.callAgentTool("aks_tdd_status", { taskId }, context);
+    expect(String(tdd)).toContain("failing_test_exists: true");
+    expect(String(tdd)).toContain("tests_pass: true");
+    expect(String(tdd)).toContain("mutation_score: 70");
+    expect(String(tdd)).toContain("coverage_percent: 85");
+    expect(String(tdd)).toContain("verifier: pass");
+
+    const retro = await ctx.harness.behavior.callAgentTool("aks_retro", {}, context);
+    expect(String(retro)).toContain("Retro project LIF");
+    expect(String(retro)).toContain("tdd_required: 1, adherent: 1");
+
+    const list = await ctx.harness.behavior.callAgentTool("aks_task_list", {}, context);
+    expect(String(list)).toContain(`${taskId} done Lifecycle task`);
+
+    const cliList = await ctx.harness.behavior.runCli(
+      ["task", "list", "--json"],
+      { projectId: "proj_life", threadId: "thr_life" },
+    );
+    expect(cliList.exitCode).toBe(0);
+    expect(JSON.parse(cliList.stdout)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: taskId, status: "done" }),
+    ]));
+    const cliShow = await ctx.harness.behavior.runCli(
+      ["task", "show", taskId, "--json"],
+      { projectId: "proj_life", threadId: "thr_life" },
+    );
+    expect(cliShow.exitCode).toBe(0);
+    expect(JSON.parse(cliShow.stdout)).toMatchObject({ id: taskId, status: "done" });
+    const cliRetro = await ctx.harness.behavior.runCli(
+      ["retro", "--json"],
+      { projectId: "proj_life", threadId: "thr_life" },
+    );
+    expect(cliRetro.exitCode).toBe(0);
+    expect(JSON.parse(cliRetro.stdout)).toMatchObject({ project: "LIF", tasks: 1 });
+  });
+
+  it("syncs internal skills during activation and links them into the BB skills catalog", async () => {
+    const ctx = await setup();
+    const status = await ctx.harness.behavior.callRpc("activation_status", null) as Record<string, any>;
+    expect(status).toMatchObject({ state: "ready", ready: true, skillsSyncError: null });
+    expect(typeof status.skillsSyncedAt).toBe("string");
+
+    const skillsDir = join(ctx.bbHome, ".bb", "skills");
+    for (const name of ["tdd-protocol", "tdd-test-writer", "tdd-implementer", "verifier", "quality-gate"]) {
+      const link = join(skillsDir, name);
+      expect((await lstat(link)).isSymbolicLink()).toBe(true);
+      expect(await readlink(link)).toContain(join("aks-home", "config", "skills", "active", name));
+    }
+
+    const synced = await ctx.harness.behavior.callRpc("skills_sync", { offline: true, update: false }) as Record<string, any>;
+    expect(synced.ok).toBe(true);
+    expect(Array.isArray(synced.installed)).toBe(true);
+    expect(Array.isArray(synced.updated)).toBe(true);
+    expect(Array.isArray(synced.kept)).toBe(true);
+    expect(Array.isArray(synced.errors)).toBe(true);
+    expect(synced.errors).toEqual([]);
+    expect(synced.kept).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "tdd-protocol" }),
+    ]));
+  });
+
+  it("supports projects_binding list/rebind and moves duplicate project data to the canonical project", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-rebind-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    const ctx = await setup({
+      bbProjects: [
+        { id: "proj_move", name: "Moving BB" },
+        { id: "proj_bind", name: "Bind by path", sources: [{ path: workspace }] },
+      ],
+    });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    await ctx.harness.behavior.callAgentTool(
+      "aks_remember",
+      { text: "Memory to move on rebind", key: "rebind.move" },
+      { projectId: "proj_move", threadId: "thr_move" },
+    );
+    const oldProject = bindingFor(ctx.root, "proj_move")?.project_id;
+    expect(oldProject).toMatch(/^bb_/);
+    insertProject(ctx.root, {
+      id: "p_target",
+      name: "Target",
+      path: workspace,
+      code: "TGT",
+    });
+
+    const listed = await ctx.harness.behavior.callRpc("projects_binding", { action: "list" }) as Record<string, any>;
+    expect(listed.ok).toBe(true);
+    expect(listed.projects.some((project: { id: string }) => project.id === "p_target")).toBe(true);
+    expect(listed.bbProjects).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "proj_move", name: "Moving BB" }),
+    ]));
+
+    const dry = await ctx.harness.behavior.callRpc("projects_binding", {
+      action: "rebind",
+      projectId: "proj_move",
+      aksProjectId: "p_target",
+      dryRun: true,
+    }) as Record<string, any>;
+    expect(dry.ok).toBe(true);
+    expect(dry.result).toMatchObject({
+      dryRun: true,
+      from: oldProject,
+      to: "p_target",
+      counts: { memories: 1, tasks: 0 },
+    });
+    expect(bindingFor(ctx.root, "proj_move")?.project_id).toBe(oldProject);
+
+    const applied = await ctx.harness.behavior.callRpc("projects_binding", {
+      action: "rebind",
+      projectId: "proj_move",
+      aksProjectId: "p_target",
+    }) as Record<string, any>;
+    expect(applied.ok).toBe(true);
+    expect(applied.result).toMatchObject({
+      from: oldProject,
+      to: "p_target",
+      moved: { memories: 1, tasks: 0 },
+    });
+    expect(bindingFor(ctx.root, "proj_move")?.project_id).toBe("p_target");
+
+    const db = new DatabaseSync(join(ctx.root, "aks-home", "data", "aks.db"));
+    const memory = db.prepare("SELECT project_id FROM memories WHERE key = 'rebind.move'").get() as { project_id: string };
+    db.close();
+    expect(memory.project_id).toBe("p_target");
+    const recalled = await ctx.harness.behavior.callAgentTool(
+      "aks_recall",
+      { query: "Memory to move", brief: true },
+      { projectId: "proj_move", threadId: "thr_move" },
+    );
+    expect(String(recalled)).toContain("rebind.move");
+
+    const boundByPath = await ctx.harness.behavior.callRpc("projects_binding", {
+      action: "bind",
+      projectId: "proj_bind",
+      dryRun: true,
+    }) as Record<string, any>;
+    expect(boundByPath.ok).toBe(true);
+    expect(boundByPath.result).toMatchObject({ to: "p_target" });
+  });
+});
+
+
+describe("AKS modes, roles and BB thread orchestration", () => {
+  it("filters tools and instructions per mode/role and switches mode by RPC and message hook", async () => {
+    const ctx = await setup();
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+
+    const off = await ctx.harness.behavior.resolveAgentConfiguration(agentConfigContext({}));
+    const offTools = off.tools.map((tool) => tool.name);
+    expect(offTools).toEqual(expect.arrayContaining([
+      "aks_recall", "aks_remember", "aks_get", "aks_history", "aks_skills", "aks_mode_enter",
+    ]));
+    expect(offTools).not.toContain("aks_task_start");
+    expect(offTools).not.toContain("aks_spawn_worker");
+    expect(off.instructions).toMatch(/AKS mode: off/);
+    expect(off.instructions).not.toMatch(/grill-me/);
+
+    const orchestrator = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "orchestrator" }),
+    );
+    const orchestrationTools = orchestrator.tools.map((tool) => tool.name);
+    expect(orchestrationTools).toEqual(expect.arrayContaining([
+      "aks_task_start", "aks_task_done", "aks_task_verify", "aks_task_assign",
+      "aks_project_skills_sync", "aks_spawn_worker", "aks_worker_wait",
+      "aks_worker_output", "aks_worker_send", "aks_worker_list", "aks_retro",
+    ]));
+    expect(orchestrationTools).not.toContain("aks_mode_enter");
+    expect(orchestrator.instructions).toMatch(/grill-me/);
+    expect(orchestrator.instructions).toMatch(/aks_spawn_worker/);
+    expect(orchestrator.instructions).toMatch(/субагент|subagent/i);
+
+    const testWriter = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "worker", aksRole: "test-writer", aksTaskId: "MOD-1" }),
+    );
+    const writerTools = testWriter.tools.map((tool) => tool.name);
+    expect(writerTools).toEqual(expect.arrayContaining([
+      "aks_recall", "aks_task_get", "aks_task_list", "aks_project_status",
+      "aks_task_record_test", "aks_skills",
+    ]));
+    expect(writerTools).not.toContain("aks_task_start");
+    expect(writerTools).not.toContain("aks_task_done");
+    expect(writerTools).not.toContain("aks_task_metrics");
+    expect(writerTools).not.toContain("aks_spawn_worker");
+    expect(testWriter.instructions).toContain("MOD-1");
+    expect(testWriter.instructions).toMatch(/RED/);
+    expect(testWriter.instructions).toMatch(/не пиши production|never write production/i);
+
+    const implementer = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "worker", aksRole: "implementer", aksTaskId: "MOD-1" }),
+    );
+    const implementerTools = implementer.tools.map((tool) => tool.name);
+    expect(implementerTools).toEqual(expect.arrayContaining([
+      "aks_task_get", "aks_tdd_status", "aks_task_record_test", "aks_task_metrics", "aks_task_report",
+    ]));
+    expect(implementerTools).not.toContain("aks_task_verify");
+    expect(implementerTools).not.toContain("aks_task_done");
+    expect(implementer.instructions).toMatch(/verifier/i);
+
+    const verifier = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "worker", aksRole: "verifier", aksTaskId: "MOD-1" }),
+    );
+    const verifierTools = verifier.tools.map((tool) => tool.name);
+    expect(verifierTools).toEqual(expect.arrayContaining([
+      "aks_task_get", "aks_tdd_status", "aks_task_verify", "aks_project_status",
+    ]));
+    expect(verifierTools).not.toContain("aks_task_done");
+    expect(verifierTools).not.toContain("aks_task_record_test");
+    expect(verifierTools).not.toContain("aks_task_start");
+    expect(verifier.instructions).toMatch(/fail=true/);
+
+    const researcher = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "worker", aksRole: "researcher" }),
+    );
+    const researcherTools = researcher.tools.map((tool) => tool.name);
+    expect(researcherTools).toEqual(expect.arrayContaining(["aks_recall", "aks_skills", "aks_project_status"]));
+    expect(researcherTools).not.toContain("aks_task_start");
+    expect(researcherTools).not.toContain("aks_task_verify");
+
+    // RPC toggles mode and persists metadata.
+    const on = await ctx.harness.behavior.callRpc("aks_thread_mode", {
+      threadId: "thr_rpc",
+      mode: "orchestrator",
+    }) as Record<string, any>;
+    expect(on.ok).toBe(true);
+    expect(on.state).toMatchObject({ threadId: "thr_rpc", mode: "orchestrator", role: null });
+    expect(ctx.threadMetadata.get("thr_rpc")?.aksMode).toBe("orchestrator");
+    const offAgain = await ctx.harness.behavior.callRpc("aks_thread_mode", {
+      threadId: "thr_rpc",
+      mode: "off",
+    }) as Record<string, any>;
+    expect(offAgain.ok).toBe(true);
+    expect(offAgain.state).toMatchObject({ threadId: "thr_rpc", mode: "off", role: null });
+    expect(ctx.threadMetadata.get("thr_rpc")?.aksMode).toBe("off");
+
+    // message.dispatch hook switches the thread for an explicit user request.
+    const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
+    expect(hook).toBeTruthy();
+    const hookContext = (text: string, initiator = "user", threadId = "thr_hook") => ({
+      initiator,
+      input: { text, blocks: [] },
+      thread: { id: threadId },
+    } as never);
+    expect(await hook!(hookContext("/aks почини сборку"))).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.get("thr_hook")?.aksMode).toBe("orchestrator");
+    expect(await hook!(hookContext("используй AKS и покажи задачи", "user", "thr_hook_ru"))).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.get("thr_hook_ru")?.aksMode).toBe("orchestrator");
+    expect(await hook!(hookContext("/aks", "agent", "thr_agent"))).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.has("thr_agent")).toBe(false);
+
+    // aks_mode_enter is an always-available fallback tool.
+    const entered = await ctx.harness.behavior.callAgentTool(
+      "aks_mode_enter",
+      {},
+      { projectId: "proj_mode", threadId: "thr_fallback" },
+    );
+    expect(String(entered)).toMatch(/orchestrator mode enabled/i);
+    expect(ctx.threadMetadata.get("thr_fallback")?.aksMode).toBe("orchestrator");
+  });
+
+  it("spawns workers through BB threads.spawn, assigns task roles, waits and messages them", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-orchestrate-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_orch", name: "Orchestrate BB", sources: [{ path: workspace }] }],
+      threadEnvironmentId: "env_orch",
+      threads: {
+        list: async ({ parentThreadId }: { parentThreadId?: string }) =>
+          parentThreadId === "thr_orch"
+            ? [{ id: "thr_worker_1", title: "Implement task", status: "idle", parentThreadId: "thr_orch" }]
+            : [],
+        defaultExecutionOptions: async () => ({
+          providerId: "current-provider",
+          model: "current-model",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+          permissionMode: "auto",
+          source: "project-default",
+        }),
+      },
+    });
+    ctx.setThreadMode("thr_orch", "orchestrator");
+    ctx.setThreadMetadata("thr_worker_1", {
+      aksMode: "worker",
+      aksRole: "implementer",
+      aksTaskId: "ORC-1",
+    });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_orch", name: "Orchestrate", path: workspace, code: "ORC" });
+    const context = { projectId: "proj_orch", threadId: "thr_orch" };
+
+    const started = await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Orchestrate worker threads", kind: "docs", role: "orchestrator", operationId: "orch-start" },
+      context,
+    );
+    expect(String(started)).toContain("ORC-1");
+    expect(String(started)).toContain("role=orchestrator");
+
+    const spawnedText = await ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      {
+        taskId: "ORC-1",
+        role: "implementer",
+        providerId: "claude",
+        model: "sonnet",
+        reasoningLevel: "high",
+        title: "Implement ORC-1",
+        prompt: "Keep RED/GREEN evidence.",
+      },
+      context,
+    );
+    const spawned = JSON.parse(String(spawnedText)) as Record<string, any>;
+    expect(spawned).toMatchObject({
+      threadId: "thr_worker_1",
+      role: "implementer",
+      taskId: "ORC-1",
+      parentThreadId: "thr_orch",
+      providerId: "claude",
+      model: "sonnet",
+      reasoningLevel: "high",
+      executionSource: "selected",
+    });
+    const spawnCalls = ctx.harness.inspection.sdk.callsTo("threads.spawn");
+    expect(spawnCalls).toHaveLength(1);
+    const spawnArgs = spawnCalls[0]![0] as Record<string, any>;
+    expect(spawnArgs).toMatchObject({
+      projectId: "proj_orch",
+      environment: { type: "reuse", environmentId: "env_orch" },
+      parentThreadId: "thr_orch",
+      providerId: "claude",
+      model: "sonnet",
+      reasoningLevel: "high",
+      title: "Implement ORC-1",
+      parentNotifications: "auto",
+      pluginMetadata: { aksMode: "worker", aksRole: "implementer", aksTaskId: "ORC-1" },
+      origin: "plugin",
+      originPluginId: "aks",
+    });
+    expect(spawnArgs.prompt).toContain("ORC-1");
+    expect(spawnArgs.prompt).toContain("Orchestrate worker threads");
+    expect(spawnArgs.prompt).toContain("aks_task_record_test");
+    expect(spawnArgs.prompt).toContain("Проектные навыки");
+    expect(spawnArgs.prompt).toMatch(/субагент/);
+
+    const taskAfterAssign = await ctx.harness.behavior.callAgentTool("aks_task_get", { taskId: "ORC-1" }, context);
+    expect(String(taskAfterAssign)).toContain("role=implementer");
+    expect(String(taskAfterAssign)).toContain("assignee=thr_worker_1");
+
+    // Verifier spawn: no execution override when defaults are unset; assignee stays the implementer.
+    const verifierText = await ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "verifier" },
+      context,
+    );
+    const verifierSpawn = JSON.parse(String(verifierText)) as Record<string, any>;
+    expect(verifierSpawn).toMatchObject({
+      threadId: "thr_worker_2",
+      role: "verifier",
+      providerId: null,
+      model: null,
+      executionSource: "bb-default",
+    });
+    const verifierSpawnArgs = ctx.harness.inspection.sdk.callsTo("threads.spawn")[1]![0] as Record<string, any>;
+    expect(verifierSpawnArgs).not.toHaveProperty("providerId");
+    expect(verifierSpawnArgs).not.toHaveProperty("model");
+    expect(verifierSpawnArgs).not.toHaveProperty("reasoningLevel");
+    const taskAfterVerifyAssign = await ctx.harness.behavior.callAgentTool("aks_task_get", { taskId: "ORC-1" }, context);
+    expect(String(taskAfterVerifyAssign)).toContain("role=verifier");
+    expect(String(taskAfterVerifyAssign)).toContain("assignee=thr_worker_1");
+
+    // Saved execution defaults apply to later worker spawns.
+    const saved = await ctx.harness.behavior.callRpc("aks_worker_execution", {
+      threadId: "thr_orch",
+      providerId: "codex",
+      model: "gpt-5",
+      reasoningLevel: "high",
+      serviceTier: "fast",
+    }) as Record<string, any>;
+    expect(saved.executionDefaults).toMatchObject({
+      providerId: "codex",
+      model: "gpt-5",
+      reasoningLevel: "high",
+      serviceTier: "fast",
+    });
+    expect(saved.currentExecution).toMatchObject({
+      providerId: "current-provider",
+      model: "current-model",
+      reasoningLevel: "medium",
+    });
+    const writerText = await ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "test-writer" },
+      context,
+    );
+    const writerSpawn = JSON.parse(String(writerText)) as Record<string, any>;
+    expect(writerSpawn).toMatchObject({
+      threadId: "thr_worker_3",
+      providerId: "codex",
+      model: "gpt-5",
+      reasoningLevel: "high",
+      serviceTier: "fast",
+      executionSource: "selected",
+    });
+    const writerArgs = ctx.harness.inspection.sdk.callsTo("threads.spawn")[2]![0] as Record<string, any>;
+    expect(writerArgs).toMatchObject({
+      providerId: "codex",
+      model: "gpt-5",
+      reasoningLevel: "high",
+      serviceTier: "fast",
+    });
+
+    const waitedText = await ctx.harness.behavior.callAgentTool(
+      "aks_worker_wait",
+      { threadId: "thr_worker_1", timeoutMs: 5000 },
+      context,
+    );
+    expect(JSON.parse(String(waitedText))).toMatchObject({
+      threadId: "thr_worker_1",
+      status: "idle",
+      matched: true,
+    });
+    expect(ctx.harness.inspection.sdk.callsTo("threads.wait")[0]?.[0]).toMatchObject({
+      threadId: "thr_worker_1",
+      timeoutMs: 5000,
+    });
+
+    const output = await ctx.harness.behavior.callAgentTool(
+      "aks_worker_output",
+      { threadId: "thr_worker_1" },
+      context,
+    );
+    expect(String(output)).toBe("Output from thr_worker_1");
+
+    const sent = await ctx.harness.behavior.callAgentTool(
+      "aks_worker_send",
+      { threadId: "thr_worker_1", message: "Please add RED evidence." },
+      context,
+    );
+    expect(String(sent)).toContain("Message sent to worker thr_worker_1");
+    expect(ctx.harness.inspection.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({
+      threadId: "thr_worker_1",
+      input: [{ type: "text", text: "Please add RED evidence.", mentions: [] }],
+      mode: "auto",
+      senderThreadId: "thr_orch",
+    });
+
+    const listed = await ctx.harness.behavior.callAgentTool("aks_worker_list", {}, context);
+    expect(String(listed)).toContain("thr_worker_1");
+    expect(String(listed)).toContain("role=implementer");
+    expect(String(listed)).toContain("task=ORC-1");
+
+    const state = await ctx.harness.behavior.callRpc("aks_thread_state", { threadId: "thr_orch" }) as Record<string, any>;
+    expect(state).toMatchObject({ threadId: "thr_orch", mode: "orchestrator" });
+    expect(state.workerThreads).toEqual(expect.arrayContaining([
+      expect.objectContaining({ threadId: "thr_worker_1", role: "implementer", taskId: "ORC-1" }),
+    ]));
+    expect(state.executionDefaults).toMatchObject({ providerId: "codex", model: "gpt-5" });
+    expect(state.currentExecution).toMatchObject({ providerId: "current-provider", model: "current-model" });
+
+    // Orchestration tools refuse non-orchestrator threads.
+    ctx.setThreadMode("thr_worker_1", "worker", { aksRole: "verifier", aksTaskId: "ORC-1" });
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "implementer" },
+      { projectId: "proj_orch", threadId: "thr_worker_1" },
+    )).rejects.toThrow(/not available|orchestrator/i);
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_worker_wait",
+      { threadId: "thr_worker_1" },
+      { projectId: "proj_orch", threadId: "thr_worker_1" },
+    )).rejects.toThrow(/not available|orchestrator/i);
+    // Verifier cannot call task_done even if it tries directly.
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_task_done",
+      { taskId: "ORC-1" },
+      { projectId: "proj_orch", threadId: "thr_worker_1" },
+    )).rejects.toThrow(/not available/i);
+  });
+
+  it("reports a clear timeout error from aks_worker_wait", async () => {
+    const ctx = await setup({
+      threads: {
+        wait: async () => {
+          throw new Error("Timed out waiting for thread thr_slow to reach status idle.");
+        },
+      },
+    });
+    ctx.setThreadMode("thr_timeout", "orchestrator");
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_worker_wait",
+      { threadId: "thr_slow", timeoutMs: 100 },
+      { projectId: "proj_default", threadId: "thr_timeout" },
+    )).rejects.toThrow(/did not finish within 100 ms.*aks_worker_output/);
   });
 });

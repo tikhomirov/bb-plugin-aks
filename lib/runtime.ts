@@ -34,12 +34,30 @@ export interface KnowledgeRequest {
     | "task_verify"
     | "task_coverage"
     | "task_mutation"
+    | "task_start"
+    | "task_set_dor"
+    | "task_unblock"
+    | "task_reopen"
+    | "task_report"
+    | "task_get"
+    | "task_list"
+    | "task_assign"
+    | "retro"
+    | "project_status"
+    | "project_bind"
+    | "project_rebind"
+    | "project_resolve"
     | "skills_list"
     | "skills_search"
     | "skills_get"
     | "skills_draft"
     | "skills_sync"
-    | "skills_transition";
+    | "skills_transition"
+    | "project_skills_list"
+    | "project_skill_get"
+    | "project_skill_draft"
+    | "project_skill_transition"
+    | "project_skills_sync";
   input?: Record<string, unknown>;
   serverId?: string;
   externalProjectId?: string;
@@ -48,6 +66,10 @@ export interface KnowledgeRequest {
   threadId?: string;
   taskId?: string;
   agentId?: string;
+  path?: string;
+  remote?: string;
+  code?: string;
+  domains?: string[];
 }
 
 function verifyBundle(): Record<string, string> {

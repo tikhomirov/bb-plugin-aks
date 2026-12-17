@@ -1,12 +1,30 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import nodePath from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createKnowledgeStore } from './src/aks/api.mjs';
-import { loadConfig, openMemory } from './src/aks/db.mjs';
+import { loadConfig, openMemory, transaction } from './src/aks/db.mjs';
 import { paths } from './src/aks/paths.mjs';
 import { agentDefinitions } from './src/aks/agents.mjs';
-import { learnSkill, linkSkillsToAgents, moveSkill, officialSkillsSearch, parseSkillFile } from './src/aks/skills.mjs';
+import { learnSkill, linkSkillsToAgents, moveSkill, officialSkillsSearch, parseSkillFile, renderSkill, validateSkillContent } from './src/aks/skills.mjs';
 import { syncSkills } from './src/aks/sources.mjs';
-import { slugify } from './src/aks/util.mjs';
+import { slugify, hashText, now, sha1 } from './src/aks/util.mjs';
+import { normalizePath, projectById, registerProject } from './src/aks/project.mjs';
+import {
+  createReport,
+  getTask,
+  listTasks,
+  normalizeTags,
+  qualitySettings,
+  reopenTask,
+  retro,
+  setTaskDor,
+  startTask,
+  taskDor,
+  taskTags,
+  tddStatus,
+  unblockTask,
+} from './src/aks/tasks.mjs';
 
 async function readStdin() {
   const chunks = [];
@@ -31,6 +49,100 @@ function timestamp(value) {
   if (value === null || value === undefined) return null;
   const parsed = typeof value === 'number' ? value : Date.parse(String(value));
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+function parseDomains(raw) {
+  if (Array.isArray(raw)) return raw.map(String);
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+function projectBrief(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    code: row.code ?? null,
+    path: row.path ?? null,
+    remote: row.remote ?? null,
+    domains: parseDomains(row.domains),
+  };
+}
+
+function duplicateProjectMap(rows) {
+  const groups = new Map();
+  const add = (key, row) => {
+    if (!key) return;
+    const list = groups.get(key) ?? [];
+    list.push(row);
+    groups.set(key, list);
+  };
+  for (const row of rows) {
+    if (String(row.id ?? '').startsWith('legacy_')) continue;
+    if (row.path) add(`path:${row.path}`, row);
+    const name = String(row.name ?? '').trim().toLowerCase();
+    if (name) add(`name:${name}`, row);
+  }
+  const result = new Map();
+  for (const list of groups.values()) {
+    const unique = [...new Map(list.map((row) => [row.id, row])).values()];
+    if (unique.length < 2) continue;
+    for (const row of unique) {
+      const existing = result.get(row.id) ?? [];
+      for (const other of unique) {
+        if (other.id === row.id) continue;
+        if (!existing.some((entry) => entry.id === other.id)) {
+          existing.push({ id: other.id, name: other.name, path: other.path ?? null });
+        }
+      }
+      result.set(row.id, existing);
+    }
+  }
+  return result;
+}
+
+function projectHealth(row, duplicates = []) {
+  let quality = null;
+  if (row.path) {
+    try { quality = qualitySettings(row.path); } catch { quality = null; }
+  }
+  const warnings = [];
+  if (!row.path) {
+    warnings.push(`AKS project ${row.id} has no path. Bind BB project source path or run aks project init --code ABC in the project directory.`);
+  }
+  if (!row.code) warnings.push(`AKS project ${row.id} has no code; task IDs are unavailable.`);
+  if (!quality?.exists) {
+    warnings.push(row.path ? 'quality.yml not found (.ai/quality.yml)' : 'quality gates unavailable: project has no path');
+  }
+  if (duplicates.length) {
+    warnings.push(`Duplicate AKS project with ${duplicates.map((entry) => entry.id).join(', ')}`);
+  }
+  return {
+    hasPath: Boolean(row.path),
+    hasCode: Boolean(row.code),
+    hasQualityFile: Boolean(quality?.exists),
+    qualityFile: quality?.exists ? quality.file : null,
+    gates: {
+      tdd: Boolean(quality?.tdd?.configured && quality.tdd.enabled !== false && quality.tdd.required !== false),
+      dor: Boolean(quality?.dor?.configured && quality.dor.enabled !== false),
+      dod: Boolean(quality?.dod?.configured && quality.dod.enabled !== false),
+      qualityGates: Array.isArray(quality?.quality_gates) ? quality.quality_gates : [],
+    },
+    duplicate: duplicates.length > 0,
+    duplicates,
+    warnings,
+  };
+}
+
+function pathlessError(project) {
+  return new Error(
+    `AKS project ${project?.id ?? 'unknown'} has no path. Bind BB project source path or run aks project init --code ABC in the project directory.`,
+  );
 }
 
 function readDashboard(home) {
@@ -73,21 +185,29 @@ function readDashboard(home) {
              failure_count, last_used, updated_at
       FROM skills ORDER BY updated_at DESC LIMIT 500
     `).all();
+    let projectSkillRows = [];
+    try {
+      const hasProjectSkills = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_skills'").get();
+      if (hasProjectSkills) {
+        projectSkillRows = db.prepare(`
+          SELECT ps.id, ps.project_id, ps.name, ps.status, ps.origin, ps.description,
+                 ps.path, ps.created_at, ps.updated_at, p.name AS project_name
+          FROM project_skills ps LEFT JOIN projects p ON p.id = ps.project_id
+          ORDER BY ps.updated_at DESC LIMIT 500
+        `).all();
+      }
+    } catch { projectSkillRows = []; }
 
+    const duplicatesById = duplicateProjectMap(projectRows);
     const projectMap = new Map();
     for (const row of projectRows) {
-      let domains = [];
-      try {
-        const parsed = JSON.parse(row.domains || '[]');
-        if (Array.isArray(parsed)) domains = parsed.map(String);
-      } catch { /* keep empty */ }
       const entry = {
         id: row.id,
         name: row.name,
         code: row.code ?? null,
         path: row.path ?? null,
         remote: row.remote ?? null,
-        domains,
+        domains: parseDomains(row.domains),
         memoryCount: 0,
         memoryActive: 0,
         memoryProposed: 0,
@@ -97,6 +217,7 @@ function readDashboard(home) {
         lastTaskAt: null,
         updatedAt: null,
         bindings: [],
+        health: projectHealth(row, duplicatesById.get(row.id) ?? []),
       };
       projectMap.set(row.id, entry);
     }
@@ -136,7 +257,9 @@ function readDashboard(home) {
     const memoryCounts = new Map(memoryStatusRows.map((row) => [row.status, Number(row.count) || 0]));
     const taskCounts = new Map(taskStatusRows.map((row) => [row.status, Number(row.count) || 0]));
     const skillCounts = new Map();
-    for (const row of skillRows) skillCounts.set(row.status, (skillCounts.get(row.status) || 0) + 1);
+    for (const row of [...skillRows, ...projectSkillRows]) {
+      skillCounts.set(row.status, (skillCounts.get(row.status) || 0) + 1);
+    }
     const memoryTotal = [...memoryCounts.values()].reduce((sum, value) => sum + value, 0);
     const taskTotal = [...taskCounts.values()].reduce((sum, value) => sum + value, 0);
 
@@ -193,7 +316,7 @@ function readDashboard(home) {
         memoriesArchived: (memoryCounts.get('archived') || 0) + (memoryCounts.get('superseded') || 0),
         tasks: taskTotal,
         tasksByStatus: Object.fromEntries(taskCounts),
-        skills: skillRows.length,
+        skills: skillRows.length + projectSkillRows.length,
         skillsActive: skillCounts.get('active') || 0,
         skillsDraft: skillCounts.get('draft') || 0,
       },
@@ -229,18 +352,35 @@ function readDashboard(home) {
         source: row.source ?? null,
         updatedAt: timestamp(row.updated_at) ?? 0,
       })),
-      skills: skillRows.map((row) => ({
-        name: row.name,
-        status: row.status,
-        scope: row.scope,
-        origin: row.origin,
-        description: row.description ?? '',
-        usageCount: Number(row.usage_count) || 0,
-        successCount: Number(row.success_count) || 0,
-        failureCount: Number(row.failure_count) || 0,
-        lastUsedAt: timestamp(row.last_used),
-        updatedAt: timestamp(row.updated_at) ?? 0,
-      })),
+      skills: [
+        ...skillRows.map((row) => ({
+          name: row.name,
+          status: row.status,
+          scope: row.scope,
+          origin: row.origin,
+          description: row.description ?? '',
+          usageCount: Number(row.usage_count) || 0,
+          successCount: Number(row.success_count) || 0,
+          failureCount: Number(row.failure_count) || 0,
+          lastUsedAt: timestamp(row.last_used),
+          updatedAt: timestamp(row.updated_at) ?? 0,
+        })),
+        ...projectSkillRows.map((row) => ({
+          name: row.name,
+          status: row.status,
+          scope: 'project',
+          origin: row.origin,
+          description: row.description ?? '',
+          usageCount: 0,
+          successCount: 0,
+          failureCount: 0,
+          lastUsedAt: null,
+          updatedAt: timestamp(row.updated_at) ?? 0,
+          projectId: row.project_id ?? null,
+          projectName: row.project_name ?? projectMap.get(row.project_id)?.name ?? null,
+          path: row.path ?? null,
+        })),
+      ],
     };
   } finally {
     db.close();
@@ -266,6 +406,12 @@ function skillView(row) {
   };
 }
 
+function userHomeFor(request) {
+  const input = request.input ?? {};
+  const explicit = typeof input.bbHome === 'string' && input.bbHome.trim() ? input.bbHome.trim() : null;
+  return explicit || process.env.AKS_BB_HOME || process.env.AKS_USER_HOME || os.homedir();
+}
+
 function handleSkills(request) {
   const p = paths({ home: request.home || undefined });
   const input = request.input ?? {};
@@ -273,13 +419,19 @@ function handleSkills(request) {
   const db = openMemory({ p, readOnly: !writable });
   const linkToConfiguredAgents = () => {
     const config = loadConfig(p);
-    const defs = agentDefinitions();
-    const targets = (config.agents ?? [])
-      .map((agent) => defs[agent])
-      .filter(Boolean)
-      .flatMap((agent) => agent.skills);
-    if (!targets.length) return [];
-    return linkSkillsToAgents(db, p, targets.map((dir) => ({ path: dir })), { dryRun: false });
+    const userHome = userHomeFor(request);
+    const defs = agentDefinitions(userHome);
+    const targetDirs = [];
+    for (const agent of config.agents ?? []) {
+      const def = defs[agent];
+      if (def?.skills) for (const dir of def.skills) targetDirs.push(dir);
+    }
+    // BB reads global skills from its own catalog; keep it in sync even when
+    // config.agents is empty.
+    for (const dir of defs.bb?.skills ?? []) targetDirs.push(dir);
+    const unique = [...new Set(targetDirs)];
+    if (!unique.length) return [];
+    return linkSkillsToAgents(db, p, unique.map((dir) => ({ path: dir })), { dryRun: false });
   };
   try {
     switch (request.operation) {
@@ -325,7 +477,7 @@ function handleSkills(request) {
           offline: Boolean(input.offline),
           update: Boolean(input.update),
         });
-        if (!input.dryRun && !input.offline) {
+        if (!input.dryRun) {
           report.linked = linkToConfiguredAgents();
         }
         return report;
@@ -349,7 +501,948 @@ function handleSkills(request) {
   }
 }
 
+
+function tableExists(db, name) {
+  try {
+    return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+  } catch {
+    return false;
+  }
+}
+
+function ensureProjectSkillsTable(db) {
+  if (tableExists(db, 'project_skills')) return;
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS project_skills (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      description TEXT,
+      status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'active', 'archived')),
+      origin TEXT NOT NULL DEFAULT 'agent' CHECK (origin IN ('agent', 'user')),
+      path TEXT NOT NULL,
+      hash TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      UNIQUE (project_id, name)
+    );
+    CREATE INDEX IF NOT EXISTS project_skills_project_idx ON project_skills(project_id, status);
+    CREATE INDEX IF NOT EXISTS project_skills_name_idx ON project_skills(name);
+  `);
+}
+
+function projectSkillRow(db, project, name) {
+  if (!tableExists(db, 'project_skills')) return null;
+  return db.prepare('SELECT * FROM project_skills WHERE project_id = ? AND name = ?').get(project.id, name) ?? null;
+}
+
+function scopeSkillRow(row, scope) {
+  return row ? { ...row, scope } : null;
+}
+
+function projectSkillsDir(project) {
+  if (!project?.path) {
+    throw new Error(`AKS project ${project?.id ?? '—'} has no path. Bind the project source path or run aks project init --code ${project?.code ?? 'ABC'} in the project directory.`);
+  }
+  return nodePath.join(project.path, '.agents', 'skills');
+}
+
+function findGlobalSkillConflict(db, name, p = null) {
+  const row = db.prepare("SELECT * FROM skills WHERE name = ? AND status IN ('draft', 'active')").get(name);
+  if (row) return row;
+  if (p) {
+    for (const dir of [p.activeSkillsDir, p.draftSkillsDir]) {
+      if (dir && fs.existsSync(nodePath.join(dir, name))) {
+        return { name, path: nodePath.join(dir, name, 'SKILL.md'), status: 'active', origin: 'file' };
+      }
+    }
+  }
+  return null;
+}
+
+function assertNoGlobalSkillConflict(db, name, p = null) {
+  if (findGlobalSkillConflict(db, name, p)) throw new Error('Skill name conflicts with global skill');
+}
+
+function fallbackProjectSkillsList(db, project, input, p) {
+  const all = input?.all === true;
+  const globalRows = all
+    ? db.prepare('SELECT * FROM skills ORDER BY status, name').all()
+    : db.prepare("SELECT * FROM skills WHERE status IN ('draft', 'active') ORDER BY status, name").all();
+  const projectRows = tableExists(db, 'project_skills')
+    ? (all
+      ? db.prepare('SELECT * FROM project_skills WHERE project_id = ? ORDER BY status, name').all(project.id)
+      : db.prepare("SELECT * FROM project_skills WHERE project_id = ? AND status IN ('draft', 'active') ORDER BY status, name").all(project.id))
+    : [];
+  const global = globalRows.map((row) => scopeSkillRow(row, 'global'));
+  const scopedProject = projectRows.map((row) => scopeSkillRow(row, 'project'));
+  const globalByName = new Map(global.filter((row) => ['draft', 'active'].includes(row.status)).map((row) => [row.name, row]));
+  const conflicts = [];
+  for (const row of scopedProject) {
+    if (!['draft', 'active'].includes(row.status)) continue;
+    const fallback = p ? findGlobalSkillConflict(db, row.name, p) : null;
+    const match = globalByName.get(row.name) ?? (fallback ? scopeSkillRow({ ...fallback, id: null, description: null, updated_at: null, created_at: null }, 'global') : null);
+    if (match) {
+      conflicts.push({
+        name: row.name,
+        global: { id: match.id ?? null, status: match.status, path: match.path ?? null },
+        project: { id: row.id, status: row.status, path: row.path },
+      });
+    }
+  }
+  const effective = [
+    ...global.filter((row) => row.status === 'active'),
+    ...scopedProject.filter((row) => row.status === 'active'),
+  ].sort((a, b) => String(a.scope).localeCompare(String(b.scope)) || String(a.name).localeCompare(String(b.name)));
+  return { global, project: scopedProject, effective, conflicts };
+}
+
+function fallbackProjectSkillGet(db, project, input, p) {
+  const slug = slugify(String(input?.name ?? '').trim());
+  if (!slug) throw new Error('Skill name is required');
+  const own = projectSkillRow(db, project, slug);
+  const global = db.prepare('SELECT * FROM skills WHERE name = ?').get(slug) ?? null;
+  const activeGlobal = global && ['draft', 'active'].includes(global.status) ? global : null;
+  if (own && own.status !== 'archived' && activeGlobal) throw new Error('Skill name conflicts with global skill');
+  if (own && (own.status !== 'archived' || !global)) {
+    let content = null;
+    try { content = fs.readFileSync(own.path, 'utf8'); } catch { content = null; }
+    if (content === null) throw new Error(`Skill file not found: ${own.path}`);
+    return { scope: 'project', skill: scopeSkillRow(own, 'project'), content };
+  }
+  if (global) {
+    let content = '';
+    try { content = fs.readFileSync(global.path, 'utf8'); } catch { content = ''; }
+    return { scope: 'global', skill: scopeSkillRow(global, 'global'), content };
+  }
+  const unresolved = p ? findGlobalSkillConflict(db, slug, p) : null;
+  if (unresolved) {
+    let content = '';
+    try { content = fs.readFileSync(unresolved.path, 'utf8'); } catch { content = ''; }
+    return { scope: 'global', skill: scopeSkillRow(unresolved, 'global'), content };
+  }
+  throw new Error(`Skill not found: ${slug}`);
+}
+
+function fallbackProjectSkillDraft(db, project, input, p) {
+  const rawName = String(input?.name ?? '').trim();
+  if (!rawName) throw new Error('name: required');
+  const slug = slugify(rawName);
+  const description = String(input?.description ?? '').trim();
+  const body = String(input?.body ?? '').trim();
+  const errors = validateSkillContent({ name: slug, description, body });
+  if (errors.length) throw new Error(errors.join('; '));
+  assertNoGlobalSkillConflict(db, slug, p);
+  ensureProjectSkillsTable(db);
+  const dir = projectSkillsDir(project);
+  const file = nodePath.join(dir, slug, 'SKILL.md');
+  const content = renderSkill({ name: slug, description, body });
+  const existed = Boolean(projectSkillRow(db, project, slug));
+  fs.mkdirSync(nodePath.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, content, { mode: 0o600 });
+  const timestamp = now();
+  const hash = sha1(content);
+  const existing = projectSkillRow(db, project, slug);
+  if (existing) {
+    db.prepare(`UPDATE project_skills SET description = ?, status = 'draft', origin = 'agent', path = ?, hash = ?, updated_at = ?
+      WHERE id = ?`).run(description, file, hash, timestamp, existing.id);
+  } else {
+    db.prepare(`INSERT INTO project_skills(project_id, name, description, status, origin, path, hash, created_at, updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?)`).run(project.id, slug, description, 'draft', 'agent', file, hash, timestamp, timestamp);
+  }
+  return { skill: scopeSkillRow(projectSkillRow(db, project, slug), 'project'), existed, source: input?.source ?? 'agent' };
+}
+
+function fallbackProjectSkillTransition(db, project, input, p) {
+  const slug = slugify(String(input?.name ?? '').trim());
+  if (!slug) throw new Error('Skill name is required');
+  const action = String(input?.action ?? '').trim().toLowerCase();
+  if (!['promote', 'archive'].includes(action)) throw new Error("Action must be 'promote' or 'archive'");
+  ensureProjectSkillsTable(db);
+  const row = projectSkillRow(db, project, slug);
+  if (!row) throw new Error(`Project skill not found: ${slug}`);
+  if (action === 'promote') {
+    assertNoGlobalSkillConflict(db, slug, p);
+    if (row.status === 'archived') throw new Error(`Archived project skill must be drafted again before promote: ${slug}`);
+    if (!fs.existsSync(row.path)) throw new Error(`Skill file not found: ${row.path}`);
+    db.prepare("UPDATE project_skills SET status = 'active', updated_at = ? WHERE id = ?").run(now(), row.id);
+  } else {
+    db.prepare("UPDATE project_skills SET status = 'archived', updated_at = ? WHERE id = ?").run(now(), row.id);
+  }
+  return scopeSkillRow(projectSkillRow(db, project, slug), 'project');
+}
+
+function fallbackProjectSkillsSync(db, project, input, p) {
+  ensureProjectSkillsTable(db);
+  const dir = projectSkillsDir(project);
+  const dryRun = Boolean(input?.dryRun);
+  const report = { dir, removedSymlinks: [], registered: [], updated: [], removed: [], dryRun };
+  if (!fs.existsSync(dir)) {
+    const rows = db.prepare('SELECT * FROM project_skills WHERE project_id = ?').all(project.id);
+    if (!dryRun && rows.length) db.prepare('DELETE FROM project_skills WHERE project_id = ?').run(project.id);
+    report.removed = rows.map((row) => row.name);
+    return report;
+  }
+  const activeRoot = p?.activeSkillsDir ? nodePath.resolve(p.activeSkillsDir) : null;
+  const seen = new Set();
+  const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    const full = nodePath.join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      let target = null;
+      try { target = fs.readlinkSync(full); } catch { /* ignore */ }
+      const resolved = target ? nodePath.resolve(nodePath.dirname(full), target) : null;
+      if (resolved && activeRoot && (resolved === activeRoot || resolved.startsWith(`${activeRoot}${nodePath.sep}`))) {
+        if (!dryRun) fs.unlinkSync(full);
+        report.removedSymlinks.push(entry.name);
+      }
+      continue;
+    }
+    if (!entry.isDirectory()) continue;
+    const file = nodePath.join(full, 'SKILL.md');
+    if (!fs.existsSync(file)) continue;
+    const parsed = parseSkillFile(file);
+    if (!parsed) continue;
+    const rawName = String(parsed.meta?.name ?? entry.name).trim();
+    const name = slugify(rawName);
+    if (!name) continue;
+    seen.add(name);
+    const description = String(parsed.meta?.description ?? '').trim();
+    const hash = sha1(parsed.raw);
+    const existing = projectSkillRow(db, project, name);
+    if (existing) {
+      if (existing.path !== file || existing.description !== description || existing.hash !== hash) {
+        if (!dryRun) {
+          db.prepare('UPDATE project_skills SET path = ?, description = ?, hash = ?, updated_at = ? WHERE id = ?')
+            .run(file, description, hash, now(), existing.id);
+        }
+        report.updated.push(name);
+      }
+    } else {
+      if (!dryRun) {
+        const timestamp = now();
+        db.prepare(`INSERT INTO project_skills(project_id, name, description, status, origin, path, hash, created_at, updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?)`).run(project.id, name, description, 'active', 'user', file, hash, timestamp, timestamp);
+      }
+      report.registered.push(name);
+    }
+  }
+  const rows = db.prepare('SELECT * FROM project_skills WHERE project_id = ?').all(project.id);
+  for (const row of rows) {
+    if (!fs.existsSync(row.path) || (String(row.path).startsWith(dir) && !seen.has(row.name))) {
+      if (!dryRun) db.prepare('DELETE FROM project_skills WHERE id = ?').run(row.id);
+      report.removed.push(row.name);
+    }
+  }
+  return report;
+}
+
+function callProjectSkillsOperation(store, db, context, operation, input, home) {
+  const project = projectById(db, context.projectId);
+  if (!project) throw new Error('A registered project context is required');
+  const p = paths({ home: home || undefined });
+  switch (operation) {
+    case 'project_skills_list':
+      return typeof store.projectSkillsList === 'function'
+        ? store.projectSkillsList(context, input)
+        : fallbackProjectSkillsList(db, project, input, p);
+    case 'project_skill_get':
+      return typeof store.projectSkillGet === 'function'
+        ? store.projectSkillGet(context, input)
+        : fallbackProjectSkillGet(db, project, input, p);
+    case 'project_skill_draft':
+      return typeof store.projectSkillDraft === 'function'
+        ? store.projectSkillDraft(context, input)
+        : fallbackProjectSkillDraft(db, project, input, p);
+    case 'project_skill_transition':
+      return typeof store.projectSkillTransition === 'function'
+        ? store.projectSkillTransition(context, input)
+        : fallbackProjectSkillTransition(db, project, input, p);
+    case 'project_skills_sync':
+      return typeof store.projectSkillsSync === 'function'
+        ? store.projectSkillsSync(context, input)
+        : fallbackProjectSkillsSync(db, project, input, p);
+    default:
+      throw new Error(`Unsupported project skills operation: ${operation}`);
+  }
+}
+
+const roleColumnsReady = new WeakSet();
+
+function ensureTaskRoleColumns(db) {
+  if (roleColumnsReady.has(db)) return;
+  const info = db.prepare('PRAGMA table_info(tasks)').all();
+  for (const [column, definition] of [['role', 'TEXT'], ['assignee', 'TEXT'], ['kind', 'TEXT']]) {
+    if (!info.some((row) => row.name === column)) {
+      try { db.exec(`ALTER TABLE tasks ADD COLUMN ${column} ${definition}`); } catch { /* old schema or readonly */ }
+    }
+  }
+  roleColumnsReady.add(db);
+}
+
+function applyTaskAssignmentFallback(db, project, taskId, fields) {
+  if (!project) throw new Error('A registered project context is required');
+  ensureTaskRoleColumns(db);
+  const updates = [];
+  const values = [];
+  for (const key of ['role', 'assignee', 'kind']) {
+    if (fields[key] === undefined) continue;
+    updates.push(`${key} = ?`);
+    values.push(fields[key] === null ? null : String(fields[key]));
+  }
+  if (updates.length) {
+    db.prepare(`UPDATE tasks SET ${updates.join(', ')}, updated_at = ? WHERE id = ? AND project_id = ?`)
+      .run(...values, now(), taskId, project.id);
+  }
+  return getTask(db, project, taskId);
+}
+
+function fallbackTaskAssign(db, context, input) {
+  const own = projectById(db, context.projectId);
+  if (!own) throw new Error('A registered project context is required');
+  const taskId = String(input.taskId ?? '').trim().toUpperCase();
+  const role = input.role === undefined ? undefined : String(input.role).trim();
+  const assignee = input.assignee === undefined ? undefined : String(input.assignee).trim();
+  if (!role && !assignee) throw new Error('role or assignee is required');
+  return runFallbackTaskOp(db, context, {
+    operationId: input.operationId,
+    action: 'task_assign',
+    request: { taskId, role: role ?? null, assignee: assignee ?? null },
+    taskId,
+    expectedRevision: input.expectedRevision,
+  }, () => applyTaskAssignmentFallback(db, own, taskId, { role, assignee }));
+}
+
 let store;
+let fallbackDb = null;
+let fallbackPaths = null;
+
+function dbFor(home) {
+  if (!fallbackDb) {
+    fallbackPaths = paths({ home: home || undefined });
+    fallbackDb = openMemory({ p: fallbackPaths });
+  }
+  return fallbackDb;
+}
+
+function findCanonicalProject(db, request, { strict = true } = {}) {
+  const normalizedPath = request.path ? normalizePath(request.path) : null;
+  if (normalizedPath) {
+    const rows = db.prepare('SELECT * FROM projects WHERE path = ?').all(normalizedPath);
+    if (rows.length === 1) return { project: rows[0], source: 'path', candidates: rows };
+    if (rows.length > 1) {
+      if (strict) {
+        throw new Error(`Multiple AKS projects share path ${normalizedPath}: ${rows.map((row) => row.id).join(', ')}. Rebind explicitly.`);
+      }
+      return { project: null, source: null, candidates: rows, ambiguous: true };
+    }
+  }
+  if (request.remote) {
+    const rows = db.prepare('SELECT * FROM projects WHERE remote = ?').all(request.remote);
+    if (rows.length === 1) return { project: rows[0], source: 'remote', candidates: rows };
+    if (rows.length > 1) return { project: null, source: null, candidates: rows, ambiguous: true };
+  }
+  return { project: null, source: null, candidates: [] };
+}
+
+function fillProjectMetadata(db, project, request) {
+  if (!project) return project;
+  const normalizedPath = request.path ? normalizePath(request.path) : null;
+  const updates = [];
+  const values = [];
+  if (!project.path && normalizedPath) {
+    updates.push('path = ?');
+    values.push(normalizedPath);
+  }
+  if (!project.code && request.code) {
+    const code = String(request.code).trim().toUpperCase();
+    if (code) {
+      const owner = db.prepare('SELECT id FROM projects WHERE code = ? AND id <> ?').get(code, project.id);
+      if (owner) throw new Error(`Project code ${code} is already used by AKS project ${owner.id}`);
+      updates.push('code = ?');
+      values.push(code);
+    }
+  }
+  if (!project.remote && request.remote) {
+    updates.push('remote = ?');
+    values.push(String(request.remote));
+  }
+  if (Array.isArray(request.domains) && request.domains.length) {
+    const merged = [...new Set([...parseDomains(project.domains), ...request.domains.map(String)])];
+    const current = parseDomains(project.domains);
+    if (merged.length !== current.length) {
+      updates.push('domains = ?');
+      values.push(JSON.stringify(merged));
+    }
+  }
+  if (!updates.length) return project;
+  values.push(project.id);
+  db.prepare(`UPDATE projects SET ${updates.join(', ')} WHERE id = ?`).run(...values);
+  return projectById(db, project.id);
+}
+
+function bindProjectCanonical(store, db, request) {
+  let targetProject = null;
+  let aksProjectId = request.aksProjectId || undefined;
+  if (aksProjectId) {
+    targetProject = projectById(db, aksProjectId);
+    if (!targetProject) throw new Error(`Unknown AKS project: ${aksProjectId}`);
+  } else if (request.path || request.remote) {
+    const found = findCanonicalProject(db, request, { strict: true });
+    targetProject = found.project;
+  }
+  if (!targetProject && request.path) {
+    const normalizedPath = normalizePath(request.path);
+    const code = request.code ? String(request.code).trim().toUpperCase() : null;
+    if (code) {
+      const owner = db.prepare('SELECT id FROM projects WHERE code = ?').get(code);
+      if (owner) throw new Error(`Project code ${code} is already used by AKS project ${owner.id}`);
+    }
+    targetProject = registerProject(db, {
+      name: request.projectName || nodePath.basename(normalizedPath),
+      path: normalizedPath,
+      remote: request.remote ?? null,
+      code,
+      domains: request.domains ?? [],
+    });
+  }
+  if (targetProject) {
+    targetProject = fillProjectMetadata(db, targetProject, request);
+    aksProjectId = targetProject.id;
+  }
+  return store.bindProject({
+    serverId: request.serverId,
+    externalProjectId: request.externalProjectId,
+    aksProjectId,
+    name: request.projectName,
+    path: request.path,
+    remote: request.remote,
+    code: request.code,
+    domains: request.domains,
+  });
+}
+
+function taskOperationKey(context, operationId) {
+  if (operationId === undefined || operationId === null || operationId === '') return null;
+  return hashText(JSON.stringify([context.source ?? 'api', context.projectId ?? null, operationId]));
+}
+
+function runFallbackTaskOp(db, context, { operationId, action, request, taskId = null, expectedRevision }, fn) {
+  const key = taskOperationKey(context, operationId);
+  const requestHash = hashText(JSON.stringify({ action, request }));
+  if (key) {
+    const previous = db.prepare('SELECT * FROM task_operations WHERE id = ?').get(key);
+    if (previous) {
+      if (previous.request_hash !== requestHash) throw new Error('Operation ID already used with a different request');
+      return JSON.parse(previous.result);
+    }
+  }
+  if (expectedRevision !== undefined && expectedRevision !== null && taskId) {
+    if (!Number.isInteger(expectedRevision) || expectedRevision < 1) {
+      throw new Error('expectedRevision must be a positive integer');
+    }
+    const current = db.prepare('SELECT revision FROM tasks WHERE id = ?').get(taskId);
+    if (!current) throw new Error(`Task not found: ${taskId}`);
+    if (Number(current.revision) !== expectedRevision) {
+      throw new Error(`Revision conflict: task ${taskId} is at revision ${current.revision} (expected ${expectedRevision})`);
+    }
+  }
+  const result = fn();
+  if (key) {
+    db.prepare('INSERT INTO task_operations(id, request_hash, result, created_at) VALUES(?,?,?,?)')
+      .run(key, requestHash, JSON.stringify(result), now());
+  }
+  return result;
+}
+
+function fallbackTaskStart(db, context, input) {
+  const own = projectById(db, context.projectId);
+  if (!own) throw new Error('A registered project context is required');
+  if (!own.code) throw new Error(`Project ${own.name} has no code. Run: aks project init --code ABC`);
+  const quality = qualitySettings(own.path ?? null);
+  let tags = normalizeTags(input.tags ?? []);
+  if (input.kind) tags = normalizeTags([...tags, input.kind]);
+  const kind = String(input.kind ?? '').trim().toLowerCase();
+  const nonCode = ['docs', 'doc', 'non-code', 'noncode'].some((tag) => kind === tag || tags.includes(tag));
+  if (!nonCode && !tags.includes('code') && quality.exists && (quality.tdd?.configured || quality.dor?.configured)) {
+    tags = [...tags, 'code'];
+  }
+  const taskId = input.taskId ? String(input.taskId).trim().toUpperCase() : null;
+  const requestPayload = {
+    description: input.description ?? null,
+    tags,
+    taskId,
+    kind: input.kind ?? null,
+    role: input.role ?? null,
+    assignee: input.assignee ?? null,
+    requireFailingTest: input.requireFailingTest ?? null,
+    requireDor: input.requireDor ?? null,
+  };
+  return runFallbackTaskOp(db, context, {
+    operationId: input.operationId,
+    action: 'task_start',
+    request: requestPayload,
+    taskId,
+    expectedRevision: input.expectedRevision,
+  }, () => {
+    let started;
+    try {
+      started = startTask(db, {
+        project: own,
+        description: input.description,
+        tags,
+        taskId,
+        requireFailingTest: input.requireFailingTest,
+        requireDor: input.requireDor,
+      });
+    } catch (error) {
+      const match = String(error?.message ?? error).match(/\b[A-Z]{3}-\d+\b/);
+      if (match && (input.role !== undefined || input.assignee !== undefined || input.kind !== undefined)) {
+        try {
+          applyTaskAssignmentFallback(db, own, match[0], {
+            role: input.role,
+            assignee: input.assignee,
+            kind: input.kind,
+          });
+        } catch { /* blocked task may not exist yet or column update failed */ }
+      }
+      throw error;
+    }
+    if (input.role !== undefined || input.assignee !== undefined || input.kind !== undefined) {
+      return applyTaskAssignmentFallback(db, own, started.id, {
+        role: input.role,
+        assignee: input.assignee,
+        kind: input.kind,
+      });
+    }
+    return getTask(db, own, started.id);
+  });
+}
+
+function fallbackTaskSetDor(db, context, input) {
+  const own = projectById(db, context.projectId);
+  if (!own) throw new Error('A registered project context is required');
+  const taskId = String(input.taskId ?? '').trim().toUpperCase();
+  return runFallbackTaskOp(db, context, {
+    operationId: input.operationId,
+    action: 'task_set_dor',
+    request: { taskId, field: input.field ?? null, value: input.value ?? null },
+    taskId,
+    expectedRevision: input.expectedRevision,
+  }, () => {
+    setTaskDor(db, { project: own, taskId, field: input.field, value: input.value });
+    return getTask(db, own, taskId);
+  });
+}
+
+function fallbackTaskUnblock(db, context, input) {
+  const own = projectById(db, context.projectId);
+  if (!own) throw new Error('A registered project context is required');
+  const taskId = String(input.taskId ?? '').trim().toUpperCase();
+  return runFallbackTaskOp(db, context, {
+    operationId: input.operationId,
+    action: 'task_unblock',
+    request: { taskId, note: input.note ?? null },
+    taskId,
+    expectedRevision: input.expectedRevision,
+  }, () => {
+    unblockTask(db, { project: own, taskId, note: input.note ?? null });
+    return getTask(db, own, taskId);
+  });
+}
+
+function fallbackTaskReopen(db, context, input) {
+  const own = projectById(db, context.projectId);
+  if (!own) throw new Error('A registered project context is required');
+  const taskId = String(input.taskId ?? '').trim().toUpperCase();
+  return runFallbackTaskOp(db, context, {
+    operationId: input.operationId,
+    action: 'task_reopen',
+    request: { taskId, note: input.note ?? null },
+    taskId,
+    expectedRevision: input.expectedRevision,
+  }, () => {
+    reopenTask(db, { project: own, taskId, note: input.note ?? null });
+    return getTask(db, own, taskId);
+  });
+}
+
+function fallbackTaskReport(db, context, input) {
+  const own = projectById(db, context.projectId);
+  if (!own) throw new Error('A registered project context is required');
+  if (!own.path) throw pathlessError(own);
+  const taskId = String(input.taskId ?? '').trim().toUpperCase();
+  return runFallbackTaskOp(db, context, {
+    operationId: input.operationId,
+    action: 'task_report',
+    request: { taskId, force: Boolean(input.force), dryRun: Boolean(input.dryRun) },
+    taskId,
+    expectedRevision: input.expectedRevision,
+  }, () => createReport(db, {
+    project: own,
+    taskId,
+    force: Boolean(input.force),
+    dryRun: Boolean(input.dryRun),
+  }));
+}
+
+function fallbackTaskGet(db, context, input) {
+  const own = projectById(db, context.projectId);
+  if (!own) throw new Error('A registered project context is required');
+  return getTask(db, own, input.taskId);
+}
+
+function fallbackTaskList(db, context, input) {
+  const own = projectById(db, context.projectId);
+  if (!own) throw new Error('A registered project context is required');
+  const status = typeof input.status === 'string' && input.status.trim()
+    ? input.status.trim().toLowerCase().replace(/\s+/g, '_')
+    : null;
+  return listTasks(db, own, { status }).map((row) => ({
+    ...row,
+    tags: taskTags(row),
+    dor: taskDor(row),
+  }));
+}
+
+function fallbackRetro(db, context) {
+  const own = projectById(db, context.projectId);
+  if (!own) throw new Error('A registered project context is required');
+  const result = retro(db, own);
+  if (result?.tdd?.required === 0) {
+    result.warning = 'TDD gates were not applied to any task';
+    result.gatedTasks = 0;
+    result.ungatedTasks = result.tasks ?? 0;
+  }
+  return result;
+}
+
+function fallbackProjectResolve(db, request) {
+  const input = request.input ?? {};
+  const serverId = request.serverId;
+  const externalProjectId = request.externalProjectId;
+  let binding = null;
+  let project = null;
+  let source = null;
+  let candidates = [];
+  if (serverId && externalProjectId) {
+    const row = db.prepare('SELECT project_id FROM integration_projects WHERE server_id=? AND external_project_id=?')
+      .get(serverId, externalProjectId);
+    if (row) {
+      binding = { serverId, externalProjectId, projectId: row.project_id };
+      project = projectById(db, row.project_id);
+      if (project) source = 'binding';
+    }
+  }
+  const explicitId = input.aksProjectId ?? request.aksProjectId;
+  if (!project && explicitId) {
+    project = projectById(db, explicitId);
+    if (project) source = 'aksProjectId';
+  }
+  if (!project) {
+    const found = findCanonicalProject(db, {
+      path: input.path ?? request.path,
+      remote: input.remote ?? request.remote,
+    }, { strict: false });
+    candidates = found.candidates ?? [];
+    if (found.project) {
+      project = found.project;
+      source = found.source;
+    }
+  }
+  const name = input.name ?? request.projectName;
+  if (name) {
+    const needle = String(name).trim().toLowerCase();
+    const nameRows = db.prepare('SELECT * FROM projects').all()
+      .filter((row) => String(row.name ?? '').trim().toLowerCase() === needle);
+    for (const row of nameRows) {
+      if (!candidates.some((entry) => entry.id === row.id)) candidates.push(row);
+    }
+  }
+  return {
+    ok: true,
+    resolved: project ? projectBrief(project) : null,
+    project: project ? projectBrief(project) : null,
+    source,
+    binding,
+    candidates: candidates.map(projectBrief),
+  };
+}
+
+function fallbackProjectRebind(db, request) {
+  const input = request.input ?? {};
+  const serverId = request.serverId;
+  const externalProjectId = request.externalProjectId;
+  if (!serverId || !externalProjectId) throw new Error('Trusted project context is required');
+  const dryRun = Boolean(input.dryRun);
+  const bindingRow = db.prepare('SELECT project_id FROM integration_projects WHERE server_id=? AND external_project_id=?')
+    .get(serverId, externalProjectId);
+  let current = bindingRow ? projectById(db, bindingRow.project_id) : null;
+  let target = null;
+  let targetCreated = false;
+  const explicitId = input.aksProjectId ?? request.aksProjectId;
+  if (explicitId) {
+    target = projectById(db, explicitId);
+    if (!target) throw new Error(`Unknown AKS project: ${explicitId}`);
+  } else {
+    const found = findCanonicalProject(db, request, { strict: true });
+    target = found.project;
+  }
+  if (!target && request.path) {
+    const normalizedPath = normalizePath(request.path);
+    const code = request.code ? String(request.code).trim().toUpperCase() : null;
+    if (code) {
+      const owner = db.prepare('SELECT id FROM projects WHERE code = ?').get(code);
+      if (owner) throw new Error(`Project code ${code} is already used by AKS project ${owner.id}`);
+    }
+    if (!dryRun) {
+      target = registerProject(db, {
+        name: request.projectName || nodePath.basename(normalizedPath),
+        path: normalizedPath,
+        remote: request.remote ?? null,
+        code,
+        domains: request.domains ?? [],
+      });
+      targetCreated = true;
+    } else {
+      target = {
+        id: `new:${hashText(JSON.stringify([serverId, externalProjectId, normalizedPath])).slice(0, 12)}`,
+        name: request.projectName || nodePath.basename(normalizedPath),
+        code,
+        path: normalizedPath,
+        remote: request.remote ?? null,
+        domains: JSON.stringify(request.domains ?? []),
+      };
+      targetCreated = true;
+    }
+  } else if (target) {
+    target = fillProjectMetadata(db, target, request);
+  }
+  if (!target) target = current;
+  if (!target) throw new Error('AKS target project is required: pass aksProjectId or a project path');
+  const moving = current && current.id !== target.id;
+  const memories = moving
+    ? Number(db.prepare('SELECT COUNT(*) AS count FROM memories WHERE project_id=?').get(current.id)?.count ?? 0)
+    : 0;
+  const taskRows = moving
+    ? db.prepare('SELECT id FROM tasks WHERE project_id=?').all(current.id)
+    : [];
+  const conflicts = moving
+    ? taskRows.filter((row) => db.prepare('SELECT 1 FROM tasks WHERE id=? AND project_id<>?').get(row.id, current.id))
+    : [];
+  if (conflicts.length) {
+    throw new Error(`Cannot rebind: task IDs already exist in target project: ${conflicts.map((row) => row.id).join(', ')}`);
+  }
+  const moved = { memories, tasks: taskRows.length };
+  const already = Boolean(bindingRow) && current?.id === target.id;
+  if (already) {
+    return {
+      ok: true,
+      dryRun,
+      from: current?.id ?? null,
+      to: target.id,
+      moved: { memories: 0, tasks: 0 },
+      counts: { memories: 0, tasks: 0 },
+      already: true,
+    };
+  }
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      from: current?.id ?? null,
+      to: target.id,
+      target: projectBrief(target),
+      plan: { from: current?.id ?? null, to: target.id, memories, tasks: taskRows.length, createTarget: targetCreated },
+      counts: moved,
+      already: false,
+      created: targetCreated,
+    };
+  }
+  transaction(db, () => {
+    if (moving) {
+      db.prepare('UPDATE memories SET project_id=? WHERE project_id=?').run(target.id, current.id);
+      db.prepare('UPDATE tasks SET project_id=? WHERE project_id=?').run(target.id, current.id);
+    }
+    if (bindingRow) {
+      db.prepare('UPDATE integration_projects SET project_id=? WHERE server_id=? AND external_project_id=?')
+        .run(target.id, serverId, externalProjectId);
+    } else {
+      db.prepare('INSERT INTO integration_projects(server_id, external_project_id, project_id) VALUES(?,?,?)')
+        .run(serverId, externalProjectId, target.id);
+    }
+  });
+  return {
+    ok: true,
+    dryRun: false,
+    from: current?.id ?? null,
+    to: target.id,
+    target: projectBrief(projectById(db, target.id) ?? target),
+    moved,
+    counts: moved,
+    already: false,
+    created: targetCreated,
+  };
+}
+
+function fallbackProjectStatus(db, context) {
+  const own = projectById(db, context.projectId);
+  if (!own) throw new Error('A registered project context is required');
+  const projectRows = db.prepare('SELECT id, name, code, path, remote, domains FROM projects').all();
+  const duplicatesById = duplicateProjectMap(projectRows);
+  const duplicates = duplicatesById.get(own.id) ?? [];
+  const health = projectHealth(own, duplicates);
+  const bindings = db.prepare('SELECT server_id, external_project_id FROM integration_projects WHERE project_id=?')
+    .all(own.id)
+    .map((row) => ({ serverId: row.server_id, externalProjectId: row.external_project_id }));
+  const memoryRows = db.prepare('SELECT status, COUNT(*) AS count FROM memories WHERE project_id=? GROUP BY status').all(own.id);
+  const taskRows = db.prepare('SELECT status, COUNT(*) AS count FROM tasks WHERE project_id=? GROUP BY status').all(own.id);
+  const memoryByStatus = Object.fromEntries(memoryRows.map((row) => [row.status, Number(row.count) || 0]));
+  const taskByStatus = Object.fromEntries(taskRows.map((row) => [row.status, Number(row.count) || 0]));
+  return {
+    project: projectBrief(own),
+    health,
+    bindings,
+    duplicates,
+    counts: {
+      memories: Object.values(memoryByStatus).reduce((sum, value) => sum + value, 0),
+      memoryByStatus,
+      tasks: Object.values(taskByStatus).reduce((sum, value) => sum + value, 0),
+      taskByStatus,
+    },
+  };
+}
+
+function normalizeProjectStatus(db, context, raw) {
+  if (raw && raw.project && raw.health) return raw;
+  const own = projectById(db, context.projectId);
+  if (!own) throw new Error('A registered project context is required');
+  const duplicates = raw?.duplicates ?? (duplicateProjectMap(db.prepare('SELECT id, name, code, path, remote, domains FROM projects').all()).get(own.id) ?? []);
+  const health = projectHealth(own, duplicates);
+  const rawCounts = raw?.counts ?? {};
+  const memoryRaw = rawCounts.memories;
+  const taskRaw = rawCounts.tasks;
+  let memoryByStatus = {};
+  let memoryTotal = 0;
+  if (typeof memoryRaw === 'number') memoryTotal = memoryRaw;
+  else if (memoryRaw && typeof memoryRaw === 'object') {
+    memoryByStatus = memoryRaw;
+    memoryTotal = Object.values(memoryRaw).reduce((sum, value) => sum + (Number(value) || 0), 0);
+  }
+  let taskByStatus = {};
+  let taskTotal = 0;
+  if (typeof taskRaw === 'number') taskTotal = taskRaw;
+  else if (taskRaw && typeof taskRaw === 'object') {
+    if (taskRaw.total !== undefined) {
+      taskTotal = Number(taskRaw.total) || 0;
+      taskByStatus = taskRaw.byStatus ?? taskRaw.taskByStatus ?? {};
+    } else {
+      taskByStatus = taskRaw;
+      taskTotal = Object.values(taskRaw).reduce((sum, value) => sum + (Number(value) || 0), 0);
+    }
+  }
+  const bindings = raw?.bindings ?? db.prepare('SELECT server_id, external_project_id FROM integration_projects WHERE project_id=?')
+    .all(own.id).map((row) => ({ serverId: row.server_id, externalProjectId: row.external_project_id }));
+  return {
+    project: projectBrief(own),
+    health,
+    quality: raw?.quality ?? null,
+    bindings,
+    duplicates,
+    counts: { memories: memoryTotal, memoryByStatus, tasks: taskTotal, taskByStatus },
+  };
+}
+
+function callTaskOperation(store, db, context, operation, input) {
+  const own = projectById(db, context.projectId);
+  if (!own) throw new Error('A registered project context is required');
+  const pathRequired = new Set([
+    'task_start', 'task_set_dor', 'task_record_test', 'task_repair', 'task_verify',
+    'task_coverage', 'task_mutation', 'task_unblock', 'task_reopen', 'task_report',
+  ]);
+  if (pathRequired.has(operation) && !own.path) throw pathlessError(own);
+  if (operation === 'task_done' && !own.path && (input.score !== undefined || input.report !== undefined)) {
+    throw pathlessError(own);
+  }
+  switch (operation) {
+    case 'task_start':
+      if (typeof store.taskStart === 'function') {
+        try {
+          return store.taskStart(context, input);
+        } catch (error) {
+          const message = String(error?.message ?? error);
+          if (/Unsupported parameter: (role|assignee)/.test(message) && (input.role !== undefined || input.assignee !== undefined)) {
+            const { role, assignee, ...base } = input;
+            const result = store.taskStart(context, base);
+            const taskId = result?.id ?? result?.task?.id;
+            if (!taskId) return result;
+            return applyTaskAssignmentFallback(db, own, taskId, { role, assignee });
+          }
+          throw error;
+        }
+      }
+      return fallbackTaskStart(db, context, input);
+    case 'task_assign':
+      return typeof store.taskAssign === 'function'
+        ? store.taskAssign(context, input)
+        : fallbackTaskAssign(db, context, input);
+    case 'task_set_dor':
+      return typeof store.taskSetDor === 'function'
+        ? store.taskSetDor(context, input)
+        : fallbackTaskSetDor(db, context, input);
+    case 'task_record_test':
+      return store.taskRecordTest(context, input);
+    case 'task_repair':
+      return store.taskRepair(context, input);
+    case 'task_verify': {
+      const role = input.role === undefined ? 'verifier' : String(input.role).trim().toLowerCase();
+      if (role !== 'verifier') {
+        throw new Error('Verification role must be verifier; human approval is not available from the agent API');
+      }
+      const payload = { ...input, role: 'verifier' };
+      return store.taskVerify(context, payload);
+    }
+    case 'task_coverage':
+      return store.taskCoverage(context, input);
+    case 'task_mutation':
+      return store.taskMutation(context, input);
+    case 'task_done':
+      return store.taskDone(context, input);
+    case 'task_unblock':
+      return typeof store.taskUnblock === 'function'
+        ? store.taskUnblock(context, input)
+        : fallbackTaskUnblock(db, context, input);
+    case 'task_reopen':
+      return typeof store.taskReopen === 'function'
+        ? store.taskReopen(context, input)
+        : fallbackTaskReopen(db, context, input);
+    case 'task_report':
+      return typeof store.taskReport === 'function'
+        ? store.taskReport(context, input)
+        : fallbackTaskReport(db, context, input);
+    case 'task_get':
+      return typeof store.taskGet === 'function'
+        ? store.taskGet(context, input)
+        : fallbackTaskGet(db, context, input);
+    case 'task_list':
+      return typeof store.taskList === 'function'
+        ? store.taskList(context, input)
+        : fallbackTaskList(db, context, input);
+    case 'retro':
+      return typeof store.retro === 'function'
+        ? store.retro(context, input)
+        : fallbackRetro(db, context);
+    case 'project_status': {
+      const raw = typeof store.projectStatus === 'function'
+        ? store.projectStatus(context, input)
+        : fallbackProjectStatus(db, context);
+      return normalizeProjectStatus(db, context, raw);
+    }
+    default:
+      throw new Error(`Unsupported operation: ${operation}`);
+  }
+}
+
 try {
   const request = JSON.parse(await readStdin());
   store = createKnowledgeStore({ home: request.home || undefined });
@@ -357,7 +1450,7 @@ try {
     source: 'bb-plugin',
     sourceRef: request.threadId ? `thread:${request.threadId}` : undefined,
     taskId: request.taskId || undefined,
-    agentId: request.agentId || undefined,
+    agentId: request.agentId || request.threadId || undefined,
   };
   let result;
   if (request.operation === 'status') {
@@ -366,53 +1459,144 @@ try {
     result = readDashboard(request.home || undefined);
   } else if (String(request.operation).startsWith('skills_')) {
     result = handleSkills(request);
+  } else if (request.operation === 'project_bind' || request.operation === 'project_rebind' || request.operation === 'project_resolve') {
+    if (!request.serverId || !request.externalProjectId) {
+      throw new Error('Trusted project context is required');
+    }
+    const db = dbFor(request.home);
+    const input = request.input ?? {};
+    if (request.operation === 'project_resolve') {
+      if (typeof store.resolveProjectContext === 'function') {
+        result = store.resolveProjectContext({
+          serverId: request.serverId,
+          externalProjectId: request.externalProjectId,
+          aksProjectId: input.aksProjectId ?? request.aksProjectId,
+          path: input.path ?? request.path,
+          remote: input.remote ?? request.remote,
+          name: input.name ?? request.projectName,
+        });
+      } else {
+        result = fallbackProjectResolve(db, request);
+      }
+    } else if (request.operation === 'project_bind') {
+      const aksProjectId = input.aksProjectId ?? request.aksProjectId;
+      if (input.dryRun) {
+        let project = typeof store.resolveProjectContext === 'function'
+          ? store.resolveProjectContext({
+              serverId: request.serverId,
+              externalProjectId: request.externalProjectId,
+              aksProjectId,
+              path: input.path ?? request.path,
+              remote: input.remote ?? request.remote,
+            })
+          : null;
+        let wouldCreate = false;
+        if (!project && !aksProjectId) {
+          const pathValue = input.path ?? request.path;
+          const remoteValue = input.remote ?? request.remote;
+          if (pathValue) {
+            wouldCreate = true;
+            project = { id: `p_${sha1(normalizePath(pathValue)).slice(0, 10)}` };
+          } else if (remoteValue) {
+            const found = findCanonicalProject(db, { path: pathValue, remote: remoteValue }, { strict: false });
+            project = found.project ?? null;
+            wouldCreate = !project;
+          }
+        }
+        if (!project && (input.path ?? request.path)) {
+          const pathValue = input.path ?? request.path;
+          project = { id: `p_${sha1(normalizePath(pathValue)).slice(0, 10)}` };
+          wouldCreate = true;
+        }
+        result = {
+          ok: true,
+          dryRun: true,
+          to: project?.id ?? null,
+          resolved: project?.id ? projectBrief(projectById(db, project.id) ?? project) : null,
+          wouldCreate,
+        };
+      } else {
+        const payload = {
+          serverId: request.serverId,
+          externalProjectId: request.externalProjectId,
+          aksProjectId,
+          name: request.projectName,
+          path: input.path ?? request.path,
+          remote: input.remote ?? request.remote,
+          code: input.code ?? request.code,
+          domains: input.domains ?? request.domains,
+        };
+        const project = store.bindProject(payload);
+        result = {
+          ok: true,
+          dryRun: false,
+          to: project.id,
+          project: projectBrief(project),
+        };
+      }
+    } else if (typeof store.rebindProject === 'function') {
+      const raw = store.rebindProject({
+        serverId: request.serverId,
+        externalProjectId: request.externalProjectId,
+        aksProjectId: input.aksProjectId ?? request.aksProjectId,
+        dryRun: Boolean(input.dryRun),
+        mergeFrom: input.mergeFrom,
+      });
+      result = { ...raw, ok: raw?.ok ?? true, moved: raw?.moved ?? raw?.counts ?? { memories: 0, tasks: 0 }, counts: raw?.counts ?? { memories: 0, tasks: 0 } };
+    } else {
+      result = fallbackProjectRebind(db, request);
+    }
   } else {
     if (!request.serverId || !request.externalProjectId || !request.projectName) {
       throw new Error('Trusted project context is required');
     }
-    const project = store.bindProject({
-      serverId: request.serverId,
-      externalProjectId: request.externalProjectId,
-      aksProjectId: request.aksProjectId || undefined,
-      name: request.projectName,
-    });
+    const db = dbFor(request.home);
+    const project = bindProjectCanonical(store, db, request);
     context.projectId = project.id;
+    const input = request.input ?? {};
     switch (request.operation) {
       case 'remember':
-        result = store.remember(context, request.input ?? {});
+        result = store.remember(context, input);
         break;
       case 'recall':
-        result = store.recall(context, request.input ?? {});
+        result = store.recall(context, input);
         break;
       case 'get':
-        result = store.get(context, request.input?.id);
+        result = store.get(context, input.id);
         break;
       case 'forget':
-        result = store.forget(context, request.input ?? {});
+        result = store.forget(context, input);
         break;
       case 'history':
-        result = store.history(context, request.input ?? {});
+        result = store.history(context, input);
         break;
       case 'tdd_status':
-        result = store.tddStatus(context, request.input ?? {});
+        result = store.tddStatus(context, input);
         break;
-      case 'task_done':
-        result = store.taskDone(context, request.input ?? {});
-        break;
+      case 'task_start':
+      case 'task_set_dor':
       case 'task_record_test':
-        result = store.taskRecordTest(context, request.input ?? {});
-        break;
       case 'task_repair':
-        result = store.taskRepair(context, request.input ?? {});
-        break;
       case 'task_verify':
-        result = store.taskVerify(context, request.input ?? {});
-        break;
       case 'task_coverage':
-        result = store.taskCoverage(context, request.input ?? {});
-        break;
       case 'task_mutation':
-        result = store.taskMutation(context, request.input ?? {});
+      case 'task_done':
+      case 'task_unblock':
+      case 'task_reopen':
+      case 'task_report':
+      case 'task_get':
+      case 'task_list':
+      case 'task_assign':
+      case 'retro':
+      case 'project_status':
+        result = callTaskOperation(store, db, context, request.operation, input);
+        break;
+      case 'project_skills_list':
+      case 'project_skill_get':
+      case 'project_skill_draft':
+      case 'project_skill_transition':
+      case 'project_skills_sync':
+        result = callProjectSkillsOperation(store, db, context, request.operation, input, request.home);
         break;
       default:
         throw new Error(`Unsupported operation: ${request.operation}`);
@@ -424,4 +1608,5 @@ try {
   process.exitCode = 1;
 } finally {
   try { store?.close(); } catch { /* worker is exiting */ }
+  try { fallbackDb?.close(); } catch { /* worker is exiting */ }
 }

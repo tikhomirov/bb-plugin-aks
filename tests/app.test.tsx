@@ -205,4 +205,276 @@ describe("AKS Memory page", () => {
     expect(settingsUpdate.mock.calls[0]![0]).toMatchObject({ autoDisableConflicts: false });
     slot.lifecycle.unmount();
   });
+
+  it("shows project health warnings and rebinds a duplicate to the canonical AKS project", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const legacy = {
+      ...base.projects[0]!,
+      id: "p_legacy",
+      name: "Legacy",
+      code: null,
+      path: null,
+      bound: true,
+      bbProjectId: "proj_legacy",
+      bbProjectName: "Legacy BB",
+      health: {
+        hasPath: false,
+        hasCode: false,
+        hasQualityFile: false,
+        qualityFile: null,
+        gates: { tdd: false, dor: false, dod: false },
+        duplicate: true,
+        duplicates: [{ id: "p_target", name: "Target", path: "/tmp/target" }],
+        warnings: ["AKS project p_legacy has no path. Bind BB project source path or run aks project init --code ABC in the project directory."],
+      },
+    };
+    const target = {
+      ...base.projects[0]!,
+      id: "p_target",
+      name: "Target",
+      code: "TGT",
+      path: "/tmp/target",
+      bound: false,
+      bbProjectId: null,
+      bbProjectName: null,
+      health: {
+        hasPath: true,
+        hasCode: true,
+        hasQualityFile: true,
+        qualityFile: "/tmp/target/.ai/quality.yml",
+        gates: { tdd: true, dor: true, dod: true },
+        duplicate: true,
+        duplicates: [{ id: "p_legacy", name: "Legacy", path: null }],
+        warnings: ["Duplicate AKS project with p_legacy"],
+      },
+    };
+    const rebind = vi.fn(async () => ({
+      ok: true,
+      action: "rebind",
+      message: "Привязка обновлена: p_legacy → p_target",
+      projects: [],
+      bbProjects: [],
+      duplicates: [],
+    }));
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: {
+          dashboard: () => dashboard({ projects: [legacy, target] }),
+          settings_update: vi.fn(),
+          activation_refresh: () => base.activation,
+          skills_sync: vi.fn(),
+          projects_binding: rebind,
+        },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    await slot.findByText("AKS Memory");
+    fireEvent.click(slot.getByRole("tab", { name: /Проекты/ }));
+    await slot.findByText(/has no path/);
+    expect(slot.getByText("нет quality.yml")).toBeTruthy();
+    fireEvent.click(slot.getByRole("button", { name: "Привязать к AKS" }));
+    await vi.waitFor(() => expect(rebind).toHaveBeenCalledWith({
+      action: "rebind",
+      projectId: "proj_legacy",
+      aksProjectId: "p_target",
+    }));
+    await slot.findByText(/Привязка обновлена/);
+    slot.lifecycle.unmount();
+  });
+
+  it("shows project skill scope/projectName and syncs/transitions project skills through RPC", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const data = {
+      ...base,
+      counts: { ...base.counts, skills: 1, skillsDraft: 1, skillsActive: 0 },
+      skills: [
+        {
+          name: "project-check",
+          status: "draft",
+          scope: "project",
+          origin: "agent",
+          description: "Use when checking a project skill.",
+          usageCount: 0,
+          successCount: 0,
+          failureCount: 0,
+          lastUsedAt: null,
+          updatedAt: 2000,
+          projectId: "p_demo",
+          projectName: "Demo",
+          bbProjectId: "proj_demo",
+        },
+      ],
+    };
+    const transition = vi.fn(async () => ({ ok: true, message: "Проектный навык project-check активирован" }));
+    const syncProject = vi.fn(async () => ({ ok: true, message: "Навыки проекта синхронизированы" }));
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: {
+          dashboard: () => data,
+          settings_update: vi.fn(),
+          activation_refresh: () => base.activation,
+          skills_sync: vi.fn(),
+          project_skills_transition: transition,
+          project_skills_sync: syncProject,
+        },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    await slot.findByText("AKS Memory");
+    fireEvent.click(slot.getByRole("tab", { name: /Навыки/ }));
+    await slot.findByText("project-check");
+    expect(slot.getByText("project")).toBeTruthy();
+    expect(slot.getAllByText("Demo").length).toBeGreaterThan(0);
+    fireEvent.click(slot.getByRole("button", { name: "Активировать" }));
+    await vi.waitFor(() => expect(transition).toHaveBeenCalledWith({
+      projectId: "proj_demo",
+      name: "project-check",
+      action: "promote",
+    }));
+    fireEvent.change(slot.getByLabelText("Проект для синхронизации проектных навыков"), {
+      target: { value: "proj_demo" },
+    });
+    const projectSyncButton = slot.getByRole("button", { name: "Синхронизировать проектные" }) as HTMLButtonElement;
+    await vi.waitFor(() => expect(projectSyncButton.disabled).toBe(false));
+    fireEvent.click(projectSyncButton);
+    await vi.waitFor(() => expect(syncProject).toHaveBeenCalledWith({ projectId: "proj_demo" }));
+    slot.lifecycle.unmount();
+  });
+
+  it("renders the AKS composer action and panel, toggles mode and saves worker execution", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    expect(loaded.composerCustomizations).toHaveLength(1);
+    const customization = loaded.composerCustomizations[0]!;
+    expect(customization).toMatchObject({ id: "aks-workflow", scopes: ["thread"] });
+    const action = customization.actions![0]!;
+    const popup = customization.experimental_popups![0]!;
+    expect(popup).toMatchObject({ id: "aks-panel", label: "AKS" });
+
+    const baseState = {
+      threadId: "thr_ui",
+      mode: "off",
+      role: null,
+      taskId: null,
+      project: {
+        id: "proj_demo",
+        name: "Demo BB",
+        aksProjectId: "p_demo",
+        code: "DEM",
+        path: "/tmp/demo",
+        quality: {
+          hasQualityFile: true,
+          qualityFile: "/tmp/demo/.ai/quality.yml",
+          gates: { tdd: true, dor: true, dod: true },
+          warnings: [],
+        },
+      },
+      activeTasks: [
+        {
+          id: "DEM-1",
+          description: "Dashboard task",
+          status: "in_progress",
+          role: "implementer",
+          assignee: "thr_worker_1",
+        },
+      ],
+      workerThreads: [
+        {
+          threadId: "thr_worker_1",
+          title: "Implement task",
+          status: "idle",
+          role: "implementer",
+          taskId: "DEM-1",
+          mode: "worker",
+        },
+      ],
+      executionDefaults: null,
+      currentExecution: {
+        providerId: "claude",
+        model: "sonnet",
+        reasoningLevel: "high",
+        serviceTier: "default",
+      },
+    };
+    const threadState = vi.fn(async () => baseState);
+    const threadMode = vi.fn(async (input: { threadId: string; mode: string }) => ({
+      ok: true,
+      state: { ...baseState, mode: input.mode },
+    }));
+    const workerExecution = vi.fn(async (input: Record<string, unknown>) => ({
+      executionDefaults: {
+        providerId: input.providerId,
+        model: input.model,
+        reasoningLevel: input.reasoningLevel,
+        ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
+      },
+      currentExecution: baseState.currentExecution,
+    }));
+    const composer = {
+      scope: {
+        kind: "thread" as const,
+        threadId: "thr_ui",
+        projectId: "proj_demo",
+        environmentId: null,
+      },
+    };
+
+    const actionSlot = renderSlot(action, {}, {
+      context: { projectId: "proj_demo", threadId: "thr_ui" },
+      composer,
+      rpc: { aks_thread_state: threadState },
+    });
+    const button = await actionSlot.findByRole("button", { name: /AKS/ });
+    expect(button.textContent).toContain("AKS");
+    fireEvent.click(button);
+    await vi.waitFor(() => expect(threadState).toHaveBeenCalledWith({ threadId: "thr_ui" }));
+    actionSlot.lifecycle.unmount();
+
+    const popupSlot = renderSlot({ component: popup.component }, {}, {
+      context: { projectId: "proj_demo", threadId: "thr_ui" },
+      composer,
+      rpc: {
+        aks_thread_state: threadState,
+        aks_thread_mode: threadMode,
+        aks_worker_execution: workerExecution,
+        project_skills_sync: vi.fn(async () => ({ ok: true, message: "synced" })),
+      },
+    });
+    await popupSlot.findByText("Demo BB");
+    expect(popupSlot.getByText("Dashboard task")).toBeTruthy();
+    expect(popupSlot.getByText("Implement task")).toBeTruthy();
+    expect(popupSlot.getByTestId("bb-provider-model-picker")).toBeTruthy();
+
+    fireEvent.click(popupSlot.getByRole("button", { name: "Включить AKS" }));
+    await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
+      threadId: "thr_ui",
+      mode: "orchestrator",
+    }));
+    await popupSlot.findByText(/AKS включён: режим оркестратора/);
+    expect(popupSlot.getByRole("button", { name: "Выключить AKS" })).toBeTruthy();
+
+    fireEvent.change(popupSlot.getByLabelText("Model"), { target: { value: "sonnet-4" } });
+    fireEvent.click(popupSlot.getByRole("button", { name: "Apply execution selection" }));
+    await vi.waitFor(() => expect(workerExecution).toHaveBeenCalledTimes(1));
+    expect(workerExecution.mock.calls[0]![0]).toMatchObject({
+      threadId: "thr_ui",
+      providerId: "claude",
+      model: "sonnet-4",
+      reasoningLevel: "high",
+    });
+    await popupSlot.findByText(/Настройки исполнителя worker сохранены/);
+
+    fireEvent.click(popupSlot.getByRole("button", { name: "Задачи / Retro" }));
+    expect(popupSlot.inspection.navigateCalls).toEqual([
+      { method: "toPluginPanel", path: "status", options: { experimental_search: "tab=tasks" } },
+    ]);
+    popupSlot.lifecycle.unmount();
+  });
 });

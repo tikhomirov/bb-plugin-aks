@@ -4,6 +4,9 @@ import { readFile } from "node:fs/promises";
 import {
   defineRpcContract,
   type BbPluginApi,
+  type PluginAgentToolContext,
+  type PluginAgentToolRegistrationBase,
+  type PluginAgentToolResult,
   type PluginCliContext,
   type PluginCliResult,
 } from "@get-bb/plugin-sdk";
@@ -30,7 +33,10 @@ const TOOL_INSTRUCTIONS = {
   remember: "Store only durable knowledge the user confirmed or a verified project decision. Keep one fact per memory with a stable key. Replace an existing memory only with its current expectedRevision; read it with aks_get first.",
   history: "Use aks_history for past discussions outside current context. BB results are filtered to the current project, and the response notes when BB search returned a partial page.",
   skills: "Use aks_skills to inspect active AKS skills shared by agents before inventing a new procedure. After a repeatable multi-step procedure not covered by an active skill, create a draft with action=\"draft\"; drafts are inactive until a person promotes them. Online search results are suggestions only — ask the user before installing external skills or sources.",
-  tdd: "Use aks_tdd_status to inspect failing_test_exists, tests_pass, mutation_score and repair_attempts for an AKS task before claiming it is ready. Use aks_task_done only after TDD, DoD, verifier and human review gates pass; it rejects incomplete work and is idempotent with operationId.",
+  tdd: "Use aks_tdd_status to inspect failing_test_exists, tests_pass, mutation_score, repair_attempts, coverage and verifier state for an AKS task before claiming it is ready. Use aks_task_done only after TDD, DoD, report, verifier and any required human review gates pass; it rejects incomplete work and is idempotent with operationId and expectedRevision.",
+  lifecycle: "Full AKS task cycle in BB: aks_project_status first to confirm path, code, quality gates and warnings. Then aks_task_start with a short description; a task stays blocked until DoR fields are filled with aks_task_set_dor and a failing test is recorded with aks_task_record_test (status=failing). Call aks_task_start again with the taskId to enter in_progress. After implementation write the production code, call aks_task_record_test (status=passing), report metrics with aks_task_metrics (coveragePercent and mutationScore), create the report with aks_task_report, fill Reports/<ID>.md with RED/GREEN evidence, ask a separate verifier to call aks_task_verify, then close with aks_task_done. Use aks_task_repair on failed attempts, aks_task_unblock or aks_task_reopen only with an explicit reason, aks_task_get/aks_task_list to inspect, and aks_retro for project quality trends. Prefer these tools over raw shell aks commands.",
+  verify: "Use aks_task_verify with role verifier only for independent verification; never claim human approval from an agent. Set fail=true with a note when evidence is missing, otherwise pass after tests, coverage, mutation and report are ready. Do not verify your own unfinished work as a substitute for a separate verifier thread when one is required.",
+  project: "Use aks_project_status to inspect the current project binding: path, code, quality.yml presence, enabled gates and duplicate warnings. A pathless project must be bound to its BB source path (or initialized with aks project init --code ABC) before gated task operations and reports can succeed. Use project binding RPC/CLI to rebind duplicate bb_* projects to the canonical AKS project instead of creating new duplicates.",
 } as const;
 
 export const activationStatusSchema = z.object({
@@ -41,6 +47,52 @@ export const activationStatusSchema = z.object({
   conflictsDisabled: z.array(z.string()),
   pendingConflicts: z.array(z.string()),
   error: z.string().nullable(),
+  skillsSyncError: z.string().nullable().optional(),
+  skillsSyncedAt: z.string().nullable().optional(),
+});
+
+const projectHealthSchema = z.object({
+  hasPath: z.boolean(),
+  hasCode: z.boolean(),
+  hasQualityFile: z.boolean(),
+  qualityFile: z.string().nullable().optional(),
+  gates: z.object({
+    tdd: z.boolean().optional(),
+    dor: z.boolean().optional(),
+    dod: z.boolean().optional(),
+    qualityGates: z.array(z.string()).optional(),
+  }).optional(),
+  duplicate: z.boolean().optional(),
+  duplicates: z.array(z.object({
+    id: z.string(),
+    name: z.string().optional(),
+    path: z.string().nullable().optional(),
+  })).optional(),
+  warnings: z.array(z.string()).optional(),
+}).passthrough();
+
+const dashboardProjectSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  code: z.string().nullable(),
+  path: z.string().nullable(),
+  remote: z.string().nullable(),
+  domains: z.array(z.string()),
+  memoryCount: z.number(),
+  memoryActive: z.number(),
+  memoryProposed: z.number(),
+  taskCount: z.number(),
+  taskByStatus: z.record(z.string(), z.number()),
+  lastMemoryAt: z.number().nullable(),
+  lastTaskAt: z.number().nullable(),
+  updatedAt: z.number().nullable(),
+  bbProjectId: z.string().nullable(),
+  bbProjectName: z.string().nullable(),
+  bound: z.boolean(),
+  gitRemoteUrl: z.string().nullable(),
+  repoUrl: z.string().nullable(),
+  repoLabel: z.string().nullable(),
+  health: projectHealthSchema.optional().nullable(),
 });
 
 export const settingsSchema = z.object({
@@ -96,28 +148,7 @@ const dashboardSchema = z.object({
   }),
   memoryTypes: z.array(z.object({ type: z.string(), count: z.number() })),
   memoryScopes: z.array(z.object({ scope: z.string(), count: z.number() })),
-  projects: z.array(z.object({
-    id: z.string(),
-    name: z.string(),
-    code: z.string().nullable(),
-    path: z.string().nullable(),
-    remote: z.string().nullable(),
-    domains: z.array(z.string()),
-    memoryCount: z.number(),
-    memoryActive: z.number(),
-    memoryProposed: z.number(),
-    taskCount: z.number(),
-    taskByStatus: z.record(z.string(), z.number()),
-    lastMemoryAt: z.number().nullable(),
-    lastTaskAt: z.number().nullable(),
-    updatedAt: z.number().nullable(),
-    bbProjectId: z.string().nullable(),
-    bbProjectName: z.string().nullable(),
-    bound: z.boolean(),
-    gitRemoteUrl: z.string().nullable(),
-    repoUrl: z.string().nullable(),
-    repoLabel: z.string().nullable(),
-  })),
+  projects: z.array(dashboardProjectSchema),
   tasks: z.array(z.object({
     id: z.string(),
     projectId: z.string(),
@@ -157,6 +188,10 @@ const dashboardSchema = z.object({
     failureCount: z.number(),
     lastUsedAt: z.number().nullable(),
     updatedAt: z.number(),
+    projectId: z.string().nullable().optional(),
+    projectName: z.string().nullable().optional(),
+    bbProjectId: z.string().nullable().optional(),
+    path: z.string().nullable().optional(),
   })),
   prompts: z.object({
     available: z.boolean(),
@@ -182,11 +217,18 @@ const dashboardSchema = z.object({
     skillSummaryChars: z.number(),
     skillSummaryTokens: z.number(),
     toolCount: z.number(),
+    toolNames: z.array(z.string()).optional(),
     toolInstructionsChars: z.number(),
     toolInstructionsTokens: z.number(),
     alwaysOnTokens: z.number(),
     recallMaxTokens: z.number(),
     historyMaxTokens: z.number(),
+    modes: z.record(z.string(), z.object({
+      tools: z.array(z.string()),
+      toolCount: z.number(),
+      instructionsChars: z.number(),
+      instructionsTokens: z.number(),
+    })).optional(),
   }),
 });
 
@@ -205,6 +247,52 @@ type HostDashboard = Omit<
 > & {
   projects: HostProject[];
 };
+
+const workerExecutionSchema = z.object({
+  providerId: z.string().optional(),
+  model: z.string().optional(),
+  reasoningLevel: z.string().optional(),
+  serviceTier: z.string().optional(),
+}).strict();
+
+export const threadStateSchema = z.object({
+  threadId: z.string(),
+  mode: z.enum(["off", "orchestrator", "worker"]),
+  role: z.string().nullable(),
+  taskId: z.string().nullable(),
+  project: z.object({
+    id: z.string(),
+    name: z.string(),
+    aksProjectId: z.string().nullable().optional(),
+    code: z.string().nullable().optional(),
+    path: z.string().nullable().optional(),
+    quality: z.object({
+      hasQualityFile: z.boolean().optional(),
+      qualityFile: z.string().nullable().optional(),
+      gates: z.record(z.string(), z.unknown()).optional(),
+      warnings: z.array(z.string()).optional(),
+    }).nullable().optional(),
+  }).nullable(),
+  activeTasks: z.array(z.object({
+    id: z.string(),
+    description: z.string(),
+    status: z.string(),
+    role: z.string().nullable().optional(),
+    assignee: z.string().nullable().optional(),
+  }).passthrough()),
+  workerThreads: z.array(z.object({
+    threadId: z.string(),
+    title: z.string().nullable(),
+    status: z.string().nullable(),
+    role: z.string().nullable(),
+    taskId: z.string().nullable(),
+    mode: z.string().nullable().optional(),
+  })),
+  executionDefaults: workerExecutionSchema.nullable(),
+  currentExecution: workerExecutionSchema.nullable(),
+});
+
+export type ThreadState = z.infer<typeof threadStateSchema>;
 
 export const rpcContract = defineRpcContract({
   activation_status: {
@@ -228,7 +316,41 @@ export const rpcContract = defineRpcContract({
   },
   skills_sync: {
     input: z.object({ dryRun: z.boolean().optional(), offline: z.boolean().optional(), update: z.boolean().optional() }).strict(),
-    output: z.object({ ok: z.boolean(), message: z.string() }),
+    output: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      installed: z.array(z.unknown()).optional(),
+      updated: z.array(z.unknown()).optional(),
+      kept: z.array(z.unknown()).optional(),
+      errors: z.array(z.string()).optional(),
+    }),
+  },
+  projects_binding: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(512).optional(),
+      action: z.enum(["list", "bind", "rebind"]).optional(),
+      aksProjectId: z.string().trim().max(512).optional(),
+      dryRun: z.boolean().optional(),
+    }).strict(),
+    output: z.object({
+      ok: z.boolean(),
+      action: z.string(),
+      message: z.string(),
+      projects: z.array(dashboardProjectSchema),
+      bbProjects: z.array(z.object({
+        id: z.string(),
+        name: z.string(),
+        path: z.string().nullable(),
+        remote: z.string().nullable(),
+        domains: z.array(z.string()),
+      })),
+      duplicates: z.array(z.object({
+        key: z.string().optional(),
+        projectIds: z.array(z.string()),
+        names: z.array(z.string()),
+      })).optional(),
+      result: z.unknown().optional(),
+    }),
   },
   skills_transition: {
     input: z.object({
@@ -245,6 +367,53 @@ export const rpcContract = defineRpcContract({
     }).strict(),
     output: z.object({ ok: z.boolean(), message: z.string() }),
   },
+  aks_thread_state: {
+    input: z.object({
+      threadId: z.string().trim().min(1).max(512),
+    }).strict(),
+    output: threadStateSchema,
+  },
+  aks_thread_mode: {
+    input: z.object({
+      threadId: z.string().trim().min(1).max(512),
+      mode: z.enum(["off", "orchestrator"]),
+      role: z.string().trim().min(1).max(80).optional(),
+    }).strict(),
+    output: z.object({ ok: z.boolean(), state: threadStateSchema }),
+  },
+  aks_worker_execution: {
+    input: z.object({
+      threadId: z.string().trim().min(1).max(512),
+      providerId: z.string().trim().min(1).max(200).nullable().optional(),
+      model: z.string().trim().min(1).max(300).nullable().optional(),
+      reasoningLevel: z.string().trim().min(1).max(80).nullable().optional(),
+      serviceTier: z.string().trim().min(1).max(80).nullable().optional(),
+    }).strict(),
+    output: z.object({
+      executionDefaults: workerExecutionSchema.nullable(),
+      currentExecution: workerExecutionSchema.nullable(),
+    }),
+  },
+  project_skills_sync: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(512).optional(),
+      threadId: z.string().trim().min(1).max(512).optional(),
+      dryRun: z.boolean().optional(),
+    }).strict(),
+    output: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      result: z.unknown().optional(),
+    }),
+  },
+  project_skills_transition: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(512),
+      name: z.string().trim().min(1).max(80),
+      action: z.enum(["promote", "archive"]),
+    }).strict(),
+    output: z.object({ ok: z.boolean(), message: z.string() }),
+  },
 });
 
 interface ActivationState {
@@ -254,6 +423,8 @@ interface ActivationState {
   conflictsDisabled: string[];
   pendingConflicts: string[];
   error: string | null;
+  skillsSyncError?: string | null;
+  skillsSyncedAt?: string | null;
   updatedAt: string;
 }
 
@@ -264,6 +435,8 @@ const EMPTY_ACTIVATION: ActivationState = {
   conflictsDisabled: [],
   pendingConflicts: [],
   error: null,
+  skillsSyncError: null,
+  skillsSyncedAt: null,
   updatedAt: "",
 };
 
@@ -328,6 +501,170 @@ function normalizePath(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim().replace(/[\\/]+$/u, "");
   return trimmed || null;
+}
+
+function firstProjectSourcePath(project: unknown): string | null {
+  const sources = (project as { sources?: unknown } | null)?.sources;
+  if (!Array.isArray(sources)) return null;
+  for (const source of sources) {
+    const raw = typeof source === "string"
+      ? source
+      : source && typeof source === "object" && "path" in source
+        ? (source as { path?: unknown }).path
+        : null;
+    const normalized = normalizePath(raw);
+    if (normalized) return normalized;
+  }
+  return null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function taskRecordOf(result: unknown): Record<string, unknown> {
+  const obj = asRecord(result);
+  if (obj.task && typeof obj.task === "object") return asRecord(obj.task);
+  return obj;
+}
+
+function formatTaskLine(task: Record<string, unknown>): string {
+  const parts = [
+    `${String(task.id ?? "?")} ${String(task.status ?? "?")} ${String(task.description ?? "")}`.trim(),
+  ];
+  if (Array.isArray(task.tags) && task.tags.length) parts.push(`tags=${task.tags.join(",")}`);
+  else if (typeof task.tags === "string" && task.tags) parts.push(`tags=${task.tags}`);
+  if (task.role) parts.push(`role=${String(task.role)}`);
+  if (task.assignee) parts.push(`assignee=${String(task.assignee)}`);
+  if (task.kind) parts.push(`kind=${String(task.kind)}`);
+  if (task.score !== null && task.score !== undefined) parts.push(`score=${String(task.score)}/10`);
+  if (task.revision !== undefined) parts.push(`rev=${String(task.revision)}`);
+  return parts.join(" | ");
+}
+
+function formatTaskDetail(result: unknown): string {
+  const obj = asRecord(result);
+  const task = taskRecordOf(result);
+  const lines = [formatTaskLine(task)];
+  const tddRaw = task.tdd && typeof task.tdd === "object"
+    ? task.tdd
+    : obj.tdd && typeof obj.tdd === "object"
+      ? obj.tdd
+      : null;
+  if (tddRaw) {
+    const tdd = tddRaw as Record<string, unknown>;
+    const verifier = tdd.verifier as { status?: string } | null | undefined;
+    lines.push(
+      `TDD: failing_test_exists=${String(tdd.failing_test_exists)} tests_pass=${String(tdd.tests_pass)}`
+      + ` coverage=${tdd.coverage_percent ?? "null"} mutation=${tdd.mutation_score ?? "null"}`
+      + ` repairs=${String(tdd.repair_attempts ?? 0)} verifier=${verifier?.status ?? "none"}`,
+    );
+    const issues = Array.isArray(tdd.issues) ? tdd.issues : [];
+    if (issues.length) lines.push(`issues: ${issues.join("; ")}`);
+  }
+  if (task.dor && typeof task.dor === "object" && !Array.isArray(task.dor)) {
+    const entries = Object.entries(task.dor as Record<string, unknown>)
+      .filter(([, value]) => String(value ?? "").trim());
+    lines.push(`DoR: ${entries.length ? entries.map(([key, value]) => `${key}=${String(value)}`).join("; ") : "empty"}`);
+  }
+  if (Array.isArray(task.events)) lines.push(`events: ${task.events.length}`);
+  if (obj.blocked === true) {
+    const messages = Array.isArray(obj.messages) ? obj.messages.map(String) : [];
+    lines.push(`blocked: true${messages.length ? ` — ${messages.join("; ")}` : ""}`);
+  }
+  if (typeof obj.message === "string" && obj.message) lines.push(obj.message);
+  if (typeof obj.repair_attempts === "number") lines.push(`repair_attempts: ${obj.repair_attempts}${obj.limit ? `/${String(obj.limit)}` : ""}`);
+  if (obj.report_path) lines.push(`report: ${String(obj.report_path)}`);
+  const verification = obj.verification as { status?: string; role?: string; note?: string | null } | undefined;
+  if (verification?.status) {
+    lines.push(`verification: ${verification.status}${verification.role ? ` (${verification.role})` : ""}${verification.note ? ` — ${verification.note}` : ""}`);
+  }
+  return bounded(lines.join("\n"));
+}
+
+function formatTaskList(result: unknown): string {
+  const obj = asRecord(result);
+  const rows = Array.isArray(result)
+    ? result
+    : Array.isArray(obj.tasks)
+      ? obj.tasks
+      : [];
+  if (!rows.length) return "No AKS tasks in this project.";
+  return bounded(rows.map((row) => formatTaskLine(taskRecordOf(row))).join("\n"));
+}
+
+function formatRetro(result: unknown): string {
+  const obj = asRecord(result);
+  const tdd = asRecord(obj.tdd);
+  const adherence = tdd.adherence === null || tdd.adherence === undefined
+    ? "n/a"
+    : `${Math.round(Number(tdd.adherence) * 100)}%`;
+  const lines = [
+    `Retro project ${String(obj.project ?? "?")}`,
+    `tasks: ${String(obj.tasks ?? 0)}`,
+    `tdd_required: ${String(tdd.required ?? 0)}, adherent: ${String(tdd.adherent ?? 0)}, adherence: ${adherence} (min ${Math.round(Number(tdd.min_adherence ?? 0) * 100)}%)`,
+    `average_score: ${obj.average_score === null || obj.average_score === undefined ? "n/a" : String(obj.average_score)}`,
+  ];
+  if (obj.warning) lines.push(`warning: ${String(obj.warning)}`);
+  if (obj.gatedTasks !== undefined) lines.push(`gated_tasks: ${String(obj.gatedTasks)}, ungated_tasks: ${String(obj.ungatedTasks ?? 0)}`);
+  const reasons = Array.isArray(obj.blockedReasons) ? obj.blockedReasons : [];
+  if (reasons.length) {
+    lines.push("blocked_reasons:");
+    for (const entry of reasons.slice(0, 5)) {
+      const row = asRecord(entry);
+      lines.push(`- ${String(row.reason ?? "unknown")} ×${String(row.count ?? 1)}`);
+    }
+  }
+  const improvements = Array.isArray(obj.improvements) ? obj.improvements : [];
+  lines.push(`improvements: ${improvements.length ? improvements.join(" | ") : "none"}`);
+  return bounded(lines.join("\n"));
+}
+
+function formatProjectStatus(result: unknown): string {
+  const obj = asRecord(result);
+  const project = asRecord(obj.project ?? obj);
+  const health = asRecord(obj.health ?? project.health);
+  const lines = [
+    `Project ${String(project.name ?? project.id ?? "?")} (${String(project.id ?? "?")})`,
+    `code: ${project.code ? String(project.code) : "—"}`,
+    `path: ${project.path ? String(project.path) : "—"}`,
+    `remote: ${project.remote ? String(project.remote) : "—"}`,
+  ];
+  if (Array.isArray(project.domains) && project.domains.length) lines.push(`domains: ${project.domains.join(", ")}`);
+  if (Object.keys(health).length) {
+    lines.push(`quality.yml: ${health.hasQualityFile ? "found" : "missing"}`);
+    const gates = asRecord(health.gates);
+    if (Object.keys(gates).length) {
+      lines.push(`gates: TDD=${Boolean(gates.tdd)} DoR=${Boolean(gates.dor)} DoD=${Boolean(gates.dod)}`);
+    }
+    const warnings = Array.isArray(health.warnings) ? health.warnings : [];
+    if (warnings.length) {
+      lines.push("warnings:");
+      for (const warning of warnings) lines.push(`- ${String(warning)}`);
+    }
+  }
+  const counts = asRecord(obj.counts);
+  if (Object.keys(counts).length) lines.push(`counts: memories=${String(counts.memories ?? 0)}, tasks=${String(counts.tasks ?? 0)}`);
+  const bindings = Array.isArray(obj.bindings) ? obj.bindings : [];
+  lines.push(`bindings: ${bindings.length ? bindings.map((entry) => {
+    const row = asRecord(entry);
+    return `${String(row.serverId ?? "?")}/${String(row.externalProjectId ?? "?")}`;
+  }).join(", ") : "none"}`);
+  const duplicates = Array.isArray(obj.duplicates) ? obj.duplicates : [];
+  if (duplicates.length) {
+    lines.push(`duplicates: ${duplicates.map((entry) => String(asRecord(entry).id ?? entry)).join(", ")}`);
+  }
+  return bounded(lines.join("\n"));
+}
+
+function operationJson(result: unknown, operationId?: string): unknown {
+  if (!operationId) return result;
+  if (result && typeof result === "object" && !Array.isArray(result)) {
+    return { ...(result as Record<string, unknown>), operationId };
+  }
+  return { result, operationId };
 }
 
 function repoLink(remote: unknown): { url: string; label: string } | null {
@@ -491,6 +828,8 @@ export default async function plugin(bb: BbPluginApi) {
       ...stored,
       conflictsDisabled: Array.isArray(stored.conflictsDisabled) ? stored.conflictsDisabled : [],
       pendingConflicts: Array.isArray(stored.pendingConflicts) ? stored.pendingConflicts : [],
+      skillsSyncError: typeof stored.skillsSyncError === "string" ? stored.skillsSyncError : null,
+      skillsSyncedAt: typeof stored.skillsSyncedAt === "string" ? stored.skillsSyncedAt : null,
     };
   }
 
@@ -514,6 +853,8 @@ export default async function plugin(bb: BbPluginApi) {
       conflictsDisabled: state.conflictsDisabled,
       pendingConflicts: state.pendingConflicts,
       error: state.error,
+      skillsSyncError: state.skillsSyncError ?? null,
+      skillsSyncedAt: state.skillsSyncedAt ?? null,
     };
   }
 
@@ -535,6 +876,7 @@ export default async function plugin(bb: BbPluginApi) {
       state: "pending",
       error: null,
       pendingConflicts: [],
+      skillsSyncError: null,
     };
     try {
       const values = await settings.get();
@@ -600,6 +942,30 @@ export default async function plugin(bb: BbPluginApi) {
         pendingConflicts: [],
         error: null,
       };
+
+      try {
+        const syncResponse = await host.call(
+          "knowledge",
+          {
+            home,
+            request: { operation: "skills_sync", input: { offline: true, update: false } },
+          } as never,
+          { hostId: selectedHost },
+        );
+        const report = syncResponse.result as { ok?: boolean; errors?: string[] } | null;
+        if (report?.ok === false || (report?.errors?.length ?? 0) > 0) {
+          throw new Error(report?.errors?.join("; ") || "skills sync failed");
+        }
+        state = {
+          ...state,
+          skillsSyncError: null,
+          skillsSyncedAt: new Date().toISOString(),
+        };
+      } catch (syncError) {
+        const warning = messageOf(syncError);
+        state = { ...state, skillsSyncError: warning };
+        bb.log.warn(`skills sync failed: ${warning}`);
+      }
     } catch (error) {
       state = {
         ...state,
@@ -655,6 +1021,343 @@ export default async function plugin(bb: BbPluginApi) {
     return { hostId, home };
   }
 
+  async function bbProjectContext(projectId: string) {
+    const project = await bb.sdk.projects.get({ projectId }) as {
+      name?: string;
+      gitRemoteUrl?: string;
+      remote?: string;
+      code?: string;
+      aksProjectId?: string;
+      domains?: unknown;
+      sources?: unknown;
+    };
+    return {
+      id: projectId,
+      name: project.name || projectId,
+      path: firstProjectSourcePath(project) ?? undefined,
+      remote: typeof project.gitRemoteUrl === "string" && project.gitRemoteUrl.trim()
+        ? project.gitRemoteUrl.trim()
+        : typeof project.remote === "string" && project.remote.trim()
+          ? project.remote.trim()
+          : undefined,
+      code: typeof project.code === "string" && project.code.trim() ? project.code.trim() : undefined,
+      domains: Array.isArray(project.domains) ? project.domains.map(String) : undefined,
+      aksProjectId: typeof project.aksProjectId === "string" && project.aksProjectId.trim()
+        ? project.aksProjectId.trim()
+        : undefined,
+    };
+  }
+
+  function normalizeBbProjectList(raw: unknown[]) {
+    return raw
+      .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+      .map((item) => ({
+        id: typeof item.id === "string" ? item.id : "",
+        name: typeof item.name === "string" ? item.name : "",
+        path: firstProjectSourcePath(item),
+        remote: typeof item.gitRemoteUrl === "string" && item.gitRemoteUrl.trim()
+          ? item.gitRemoteUrl.trim()
+          : typeof item.remote === "string" && item.remote.trim()
+            ? item.remote.trim()
+            : null,
+        domains: Array.isArray(item.domains) ? item.domains.map(String) : [],
+      }))
+      .filter((item) => item.id);
+  }
+
+  // --- AKS thread modes, roles and per-mode tool sets. ---
+  const MEMORY_CORE_TOOLS = ["aks_recall", "aks_remember", "aks_get", "aks_history"] as const;
+  const ALL_MEMORY_TOOLS = [...MEMORY_CORE_TOOLS, "aks_skills"] as const;
+  const WORKER_ROLES = ["test-writer", "implementer", "verifier", "researcher"] as const;
+  type WorkerRole = (typeof WORKER_ROLES)[number];
+  type AksMode = "off" | "orchestrator" | "worker";
+  type WorkerExecution = {
+    providerId?: string;
+    model?: string;
+    reasoningLevel?: string;
+    serviceTier?: string;
+  };
+  interface ThreadModeState {
+    mode: AksMode;
+    role: string | null;
+    taskId: string | null;
+    meta: Record<string, unknown>;
+  }
+  const ORCHESTRATION_TOOLS = [
+    "aks_spawn_worker", "aks_worker_wait", "aks_worker_output", "aks_worker_send", "aks_worker_list",
+  ] as const;
+  const ORCHESTRATOR_TOOLS = [
+    ...ALL_MEMORY_TOOLS,
+    "aks_project_status", "aks_project_skills_sync",
+    "aks_task_start", "aks_task_set_dor", "aks_task_record_test", "aks_task_metrics",
+    "aks_task_report", "aks_task_verify", "aks_task_repair", "aks_task_unblock",
+    "aks_task_reopen", "aks_task_done", "aks_task_get", "aks_task_list", "aks_task_assign",
+    "aks_tdd_status", "aks_retro",
+    ...ORCHESTRATION_TOOLS,
+  ] as const;
+  const OFF_TOOLS = [...ALL_MEMORY_TOOLS, "aks_mode_enter"] as const;
+  const WORKER_TOOL_SETS: Record<WorkerRole, string[]> = {
+    "test-writer": [
+      ...ALL_MEMORY_TOOLS, "aks_project_status", "aks_task_get", "aks_task_list", "aks_task_record_test",
+    ],
+    implementer: [
+      ...ALL_MEMORY_TOOLS, "aks_project_status", "aks_task_get", "aks_tdd_status", "aks_task_record_test",
+      "aks_task_metrics", "aks_task_report",
+    ],
+    verifier: [
+      ...ALL_MEMORY_TOOLS, "aks_project_status", "aks_task_get", "aks_tdd_status", "aks_task_verify",
+    ],
+    researcher: [
+      ...ALL_MEMORY_TOOLS, "aks_project_status",
+    ],
+  };
+
+  function parseThreadMetadata(meta: Record<string, unknown>): ThreadModeState {
+    const rawMode = meta.aksMode;
+    const mode: AksMode = rawMode === "orchestrator" || rawMode === "worker" ? rawMode : "off";
+    let role = typeof meta.aksRole === "string" && meta.aksRole.trim() ? meta.aksRole.trim() : null;
+    if (mode === "worker") {
+      if (!role || !WORKER_ROLES.includes(role as WorkerRole)) role = "researcher";
+    } else if (mode === "off") {
+      role = null;
+    }
+    const taskId = typeof meta.aksTaskId === "string" && meta.aksTaskId.trim() ? meta.aksTaskId.trim() : null;
+    return { mode, role, taskId, meta };
+  }
+
+  function parseExecution(value: unknown): WorkerExecution | null {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const source = value as Record<string, unknown>;
+    const result: WorkerExecution = {};
+    for (const key of ["providerId", "model", "reasoningLevel", "serviceTier"] as const) {
+      if (typeof source[key] === "string" && source[key].trim()) result[key] = source[key].trim();
+    }
+    return Object.keys(result).length ? result : null;
+  }
+
+  function toolsForState(state: ThreadModeState): string[] {
+    if (state.mode === "orchestrator") return [...ORCHESTRATOR_TOOLS];
+    if (state.mode === "worker") {
+      const role = (state.role && WORKER_ROLES.includes(state.role as WorkerRole) ? state.role : "researcher") as WorkerRole;
+      return [...WORKER_TOOL_SETS[role]];
+    }
+    return [...OFF_TOOLS];
+  }
+
+  function instructionsForState(state: ThreadModeState): string {
+    if (state.mode === "off") {
+      return [
+        "AKS mode: off. This is an ordinary BB thread: do not create AKS tasks, roles, quality gates or workers.",
+        "Only AKS memory tools are available (aks_recall, aks_remember, aks_get, aks_history, aks_skills read-only). Global skills are managed by the human.",
+        "If the user explicitly asks to use AKS («используй AKS» or /aks), call aks_mode_enter.",
+      ].join("\n");
+    }
+    const taskLine = state.taskId ? ` Current AKS task: ${JSON.stringify(state.taskId)}.` : "";
+    if (state.mode === "orchestrator") {
+      return [
+        "AKS mode: orchestrator. Follow the AKS task workflow; AKS is the single durable memory and task system for this project.",
+        "1. Clarify first with the `grill-me` skill when available. Simple task: at most 3–5 questions; medium: 5–8; split a complex task into parts. Do not interrogate the user: offer a recommended default for each question, look up facts in the project yourself, and ask one round at a time. Stop once the goal plus DoR (acceptance_criteria, test_plan, dependencies, constraints) and kind/role are clear.",
+        "2. Run aks_project_status to verify path, code and gates; fix a pathless or duplicate binding first (use project binding UI/CLI if needed).",
+        "3. Start the task with aks_task_start, fill DoR with aks_task_set_dor, and keep RED/GREEN evidence in AKS.",
+        "4. Work through BB worker threads with roles: test-writer (RED), implementer (GREEN + metrics + report), verifier (independent aks_task_verify). Launch them ONLY with aks_spawn_worker; manage them with aks_worker_wait, aks_worker_output, aks_worker_send and aks_worker_list. Never start your own provider subagents, background processes, or shell `bb thread spawn`.",
+        "5. Use project and global skills through aks_skills. Create drafts only for repeatable procedures not already covered; aks_skills draft/promote/archive only touches project skills, global skills are managed by the human.",
+        "6. Finish with aks_task_report and Reports/<ID>.md containing RED/GREEN evidence, an independent verifier approval, aks_task_done only after all gates pass, then aks_retro and a brief human report.",
+      ].join("\n");
+    }
+    const role = (state.role && WORKER_ROLES.includes(state.role as WorkerRole) ? state.role : "researcher") as WorkerRole;
+    const common = [
+      `AKS mode: worker, role: ${role}.${taskLine}`,
+      "You are a child thread spawned by the AKS orchestrator in BB. Do not spawn subagents, background processes or workers (no aks_spawn_worker, no provider subagents).",
+      "Use project skills through aks_skills (global skills are read-only and managed by the human). Report concisely back to the orchestrator in your final answer.",
+    ];
+    const duties: Record<WorkerRole, string[]> = {
+      "test-writer": [
+        "Write only the failing RED test for the task; never write production code.",
+        "Record it with aks_task_record_test status=\"failing\" and report the test name, command and failure output.",
+      ],
+      implementer: [
+        "Implement the minimal production change that turns the RED test GREEN.",
+        "Record passing tests with aks_task_record_test status=\"passing\", metrics with aks_task_metrics, and the task report with aks_task_report. Fill Reports/<ID>.md with RED/GREEN evidence.",
+        "Do not call aks_task_verify or aks_task_done; an independent verifier and the orchestrator handle them.",
+      ],
+      verifier: [
+        "Independently verify the task: read task_get/aks_tdd_status, run checks/tests, inspect the report and diff.",
+        "Call aks_task_verify: set fail=true with a note when evidence is missing or wrong; otherwise pass. Never edit code and never call aks_task_done.",
+        "You must be a different thread/agent from the task assignee; self-verification is rejected.",
+      ],
+      researcher: [
+        "Research the project read-only: inspect aks_project_status, project memory and skills. Do not edit code, tasks or skills.",
+        "Return verified facts, risks and recommendations to the orchestrator.",
+      ],
+    };
+    return [...common, ...duties[role]].join("\n");
+  }
+
+  async function readThreadMetadata(threadId: string): Promise<Record<string, unknown>> {
+    try {
+      const meta = await bb.sdk.threads.getPluginMetadata({ threadId }) as unknown;
+      return meta && typeof meta === "object" && !Array.isArray(meta) ? meta as Record<string, unknown> : {};
+    } catch {
+      return {};
+    }
+  }
+
+  async function updateThreadMetadata(
+    threadId: string,
+    patch: { set?: Record<string, unknown>; remove?: string[] },
+  ): Promise<void> {
+    await bb.sdk.threads.updatePluginMetadata({
+      threadId,
+      ...(patch.set ? { set: patch.set as never } : {}),
+      ...(patch.remove?.length ? { remove: patch.remove } : {}),
+    });
+  }
+
+  async function currentThreadState(threadId: string): Promise<ThreadModeState> {
+    return parseThreadMetadata(await readThreadMetadata(threadId));
+  }
+
+  async function ensureToolAllowed(toolName: string, ctx: { threadId: string }): Promise<ThreadModeState> {
+    const state = await currentThreadState(ctx.threadId);
+    if (!toolsForState(state).includes(toolName)) {
+      if (state.mode === "off") {
+        throw new Error(`AKS mode is off for thread ${ctx.threadId}. Enable AKS in the composer or call aks_mode_enter; tool ${toolName} is unavailable.`);
+      }
+      throw new Error(`Tool ${toolName} is not available for AKS mode ${state.mode}${state.role ? ` (${state.role})` : ""}.`);
+    }
+    return state;
+  }
+
+  async function requireOrchestrator(ctx: { threadId: string }): Promise<ThreadModeState> {
+    const state = await currentThreadState(ctx.threadId);
+    if (state.mode !== "orchestrator") {
+      throw new Error(`AKS orchestrator mode is required for this tool (thread ${ctx.threadId} is ${state.mode}${state.role ? `/${state.role}` : ""}).`);
+    }
+    return state;
+  }
+
+  function duplicateProjectGroups(projects: DashboardData["projects"]) {
+    const groups = new Map<string, Array<{ id: string; name: string; path: string | null }>>();
+    const add = (key: string, project: DashboardData["projects"][number]) => {
+      const list = groups.get(key) ?? [];
+      list.push({ id: project.id, name: project.name, path: project.path });
+      groups.set(key, list);
+    };
+    for (const project of projects) {
+      if (project.path) add(`path:${normalizePath(project.path)}`, project);
+      if (project.name.trim()) add(`name:${project.name.trim().toLowerCase()}`, project);
+    }
+    const seen = new Set<string>();
+    const result: Array<{ key: string; projectIds: string[]; names: string[] }> = [];
+    for (const [key, list] of groups) {
+      const unique = [...new Map(list.map((entry) => [entry.id, entry])).values()];
+      if (unique.length < 2) continue;
+      const signature = unique.map((entry) => entry.id).sort().join("|");
+      if (seen.has(signature)) continue;
+      seen.add(signature);
+      result.push({
+        key,
+        projectIds: unique.map((entry) => entry.id),
+        names: unique.map((entry) => entry.name),
+      });
+    }
+    return result;
+  }
+
+  async function projectsBindingAction(
+    input: {
+      projectId?: string;
+      externalProjectId?: string;
+      action?: "list" | "bind" | "rebind";
+      aksProjectId?: string;
+      dryRun?: boolean;
+    },
+    signal?: AbortSignal,
+  ) {
+    const action = input.action ?? "list";
+    try {
+      if (action === "list") {
+        const dashboard = await buildDashboard(signal);
+        const rawProjects = await (bb.sdk.projects.list() as Promise<unknown[]>).catch(() => []);
+        return {
+          ok: true,
+          action,
+          message: "",
+          projects: dashboard.projects,
+          bbProjects: normalizeBbProjectList(rawProjects),
+          duplicates: duplicateProjectGroups(dashboard.projects),
+        };
+      }
+      if (!input.projectId && !input.externalProjectId) {
+        throw new Error("projectId is required for bind/rebind");
+      }
+      await requireReady();
+      const target = await hostTarget();
+      const config = await bb.sdk.system.config() as { serverId?: string };
+      if (!config.serverId) throw new Error("BB server identity is unavailable");
+      const lookupId = input.projectId ?? input.externalProjectId!;
+      const project = await bbProjectContext(lookupId);
+      const externalProjectId = input.externalProjectId ?? project.id;
+      const aksProjectId = input.aksProjectId?.trim() || project.aksProjectId;
+      const baseRequest = {
+        serverId: config.serverId,
+        externalProjectId,
+        projectName: project.name,
+        path: project.path,
+        remote: project.remote,
+        code: project.code,
+        domains: project.domains,
+        aksProjectId,
+      };
+      const callHost = async (operation: "project_bind" | "project_rebind", extra: Record<string, unknown>) => {
+        const response = await host.call(
+          "knowledge",
+          {
+            home: target.home,
+            request: omitUndefined({
+              ...baseRequest,
+              operation,
+              input: omitUndefined(extra),
+            }),
+          } as never,
+          {
+            hostId: target.hostId,
+            ...(signal ? { signal } : {}),
+          },
+        );
+        return response.result;
+      };
+      const operation: "project_bind" | "project_rebind" = action === "bind" ? "project_bind" : "project_rebind";
+      const result = await callHost(
+        operation,
+        omitUndefined({ aksProjectId, dryRun: input.dryRun }),
+      ) as Record<string, unknown> | null;
+      const payload = asRecord(result);
+      const to = payload.to ?? asRecord(payload.resolved).id ?? aksProjectId ?? null;
+      const message = input.dryRun
+        ? `Проверка привязки: ${to ? String(to) : "цель не выбрана"}`
+        : `Привязка обновлена: ${String(payload.from ?? "—")} → ${String(to ?? "—")}`;
+      return {
+        ok: true,
+        action,
+        message,
+        projects: [],
+        bbProjects: [],
+        duplicates: [],
+        result,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        action,
+        message: messageOf(error),
+        projects: [],
+        bbProjects: [],
+        duplicates: [],
+      };
+    }
+  }
+
   let skillTextCache: string | undefined;
   async function readSkillText(): Promise<string> {
     if (skillTextCache !== undefined) return skillTextCache;
@@ -671,6 +1374,8 @@ export default async function plugin(bb: BbPluginApi) {
     return "";
   }
 
+  const registeredToolNames: string[] = [];
+
   async function contextStats(
     recallMaxTokens: number,
     historyMaxTokens: number,
@@ -681,18 +1386,38 @@ export default async function plugin(bb: BbPluginApi) {
       .reduce((sum, value) => sum + value.length, 0);
     const skillSummaryTokens = Math.ceil(summary.length / 4);
     const toolInstructionsTokens = Math.ceil(toolInstructionsChars / 4);
+    const modeStates: Array<{ key: string; state: ThreadModeState }> = [
+      { key: "off", state: parseThreadMetadata({ aksMode: "off" }) },
+      { key: "orchestrator", state: parseThreadMetadata({ aksMode: "orchestrator" }) },
+      ...WORKER_ROLES.map((role) => ({
+        key: `worker:${role}`,
+        state: parseThreadMetadata({ aksMode: "worker", aksRole: role }),
+      })),
+    ];
+    const modes = Object.fromEntries(modeStates.map(({ key, state }) => {
+      const tools = toolsForState(state);
+      const chars = instructionsForState(state).length;
+      return [key, {
+        tools,
+        toolCount: tools.length,
+        instructionsChars: chars,
+        instructionsTokens: Math.ceil(chars / 4),
+      }];
+    }));
     return {
       skillName: PLUGIN_SKILL_NAME,
       skillChars: skillText.length,
       skillTokens: Math.ceil(skillText.length / 4),
       skillSummaryChars: summary.length,
       skillSummaryTokens,
-      toolCount: 5,
+      toolCount: registeredToolNames.length,
+      toolNames: [...registeredToolNames],
       toolInstructionsChars,
       toolInstructionsTokens,
       alwaysOnTokens: skillSummaryTokens + toolInstructionsTokens,
       recallMaxTokens,
       historyMaxTokens,
+      modes,
     };
   }
 
@@ -848,6 +1573,16 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
 
+    const decoratedProjects = decorateProjects(hostData.projects, bbProjects, serverId);
+    const decoratedById = new Map(decoratedProjects.map((project) => [project.id, project]));
+    const skills = hostData.skills.map((skill) => {
+      const source = skill as typeof skill & { projectId?: string | null; projectName?: string | null; path?: string | null };
+      const matched = source.projectId ? decoratedById.get(source.projectId) : null;
+      return {
+        ...skill,
+        bbProjectId: matched?.bbProjectId ?? null,
+      };
+    });
     return {
       generatedAt: new Date().toISOString(),
       activation,
@@ -859,10 +1594,10 @@ export default async function plugin(bb: BbPluginApi) {
       history: hostData.history,
       memoryTypes: hostData.memoryTypes,
       memoryScopes: hostData.memoryScopes,
-      projects: decorateProjects(hostData.projects, bbProjects, serverId),
+      projects: decoratedProjects,
       tasks: hostData.tasks,
       memories: hostData.memories,
-      skills: hostData.skills,
+      skills,
       prompts,
       context: await contextStats(
         hostData.config.recallMaxTokens,
@@ -910,7 +1645,7 @@ export default async function plugin(bb: BbPluginApi) {
     const [target, config, project] = await Promise.all([
       hostTarget(),
       bb.sdk.system.config() as Promise<{ serverId?: string }>,
-      bb.sdk.projects.get({ projectId }) as Promise<{ name?: string }>,
+      bbProjectContext(projectId),
     ]);
     if (!config.serverId) throw new Error("BB server identity is unavailable");
     const threadId = context.threadId ?? undefined;
@@ -928,6 +1663,11 @@ export default async function plugin(bb: BbPluginApi) {
           serverId: config.serverId,
           externalProjectId: projectId,
           projectName: project.name || projectId,
+          path: project.path ?? request.path,
+          remote: project.remote ?? request.remote,
+          code: project.code ?? request.code,
+          domains: project.domains ?? request.domains,
+          aksProjectId: request.aksProjectId ?? project.aksProjectId,
           threadId,
           taskId,
         }),
@@ -938,6 +1678,162 @@ export default async function plugin(bb: BbPluginApi) {
       },
     );
     return response.result;
+  }
+
+  async function listWorkerThreads(
+    parentThreadId: string,
+    projectId?: string | null,
+    signal?: AbortSignal,
+  ): Promise<Array<{
+    threadId: string;
+    title: string | null;
+    status: string | null;
+    role: string | null;
+    taskId: string | null;
+    mode: string | null;
+  }>> {
+    try {
+      const rows = await bb.sdk.threads.list({
+        parentThreadId,
+        limit: 50,
+        ...(projectId ? { projectId } : {}),
+        ...(signal ? { signal } : {}),
+      }) as unknown;
+      if (!Array.isArray(rows)) return [];
+      const entries = rows as Array<Record<string, unknown>>;
+      const ids = entries
+        .map((row) => typeof row.id === "string" ? row.id : typeof row.threadId === "string" ? row.threadId : "")
+        .filter(Boolean);
+      const metaById = new Map<string, Record<string, unknown>>();
+      if (ids.length) {
+        try {
+          const response = await bb.sdk.threads.experimental_listPluginMetadata({
+            threadIds: ids,
+            ...(signal ? { signal } : {}),
+          }) as unknown;
+          const list = Array.isArray(response)
+            ? response
+            : response && typeof response === "object" && Array.isArray((response as { threads?: unknown }).threads)
+              ? (response as { threads: unknown[] }).threads
+              : [];
+          for (const item of list) {
+            const entry = asRecord(item);
+            if (typeof entry.threadId === "string" && entry.metadata && typeof entry.metadata === "object") {
+              metaById.set(entry.threadId, entry.metadata as Record<string, unknown>);
+            }
+          }
+        } catch { /* metadata is supplementary */ }
+      }
+      return entries.map((row) => {
+        const id = typeof row.id === "string" ? row.id : String(row.threadId ?? "");
+        const meta = metaById.get(id) ?? {};
+        const title = typeof row.title === "string"
+          ? row.title
+          : typeof row.titleFallback === "string"
+            ? row.titleFallback
+            : null;
+        return {
+          threadId: id,
+          title,
+          status: typeof row.status === "string" ? row.status : null,
+          role: typeof meta.aksRole === "string" ? meta.aksRole : null,
+          taskId: typeof meta.aksTaskId === "string" ? meta.aksTaskId : null,
+          mode: typeof meta.aksMode === "string" ? meta.aksMode : null,
+        };
+      }).filter((row) => row.threadId);
+    } catch {
+      return [];
+    }
+  }
+
+  async function currentExecutionFor(threadId: string): Promise<WorkerExecution | null> {
+    try {
+      const resolved = await bb.sdk.threads.defaultExecutionOptions({ threadId }) as Record<string, unknown> | null;
+      if (!resolved) return null;
+      return parseExecution({
+        providerId: resolved.providerId,
+        model: resolved.model,
+        reasoningLevel: resolved.reasoningLevel,
+        serviceTier: resolved.serviceTier,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async function buildThreadState(threadId: string, signal?: AbortSignal): Promise<z.infer<typeof threadStateSchema>> {
+    const meta = await readThreadMetadata(threadId);
+    const state = parseThreadMetadata(meta);
+    let thread: Record<string, unknown> | null = null;
+    try {
+      const raw = await bb.sdk.threads.get({ threadId, ...(signal ? { signal } : {}) }) as unknown;
+      thread = asRecord(raw);
+    } catch { /* thread lookup is best effort */ }
+    const projectId = typeof thread?.projectId === "string" && thread.projectId.trim() ? thread.projectId : null;
+    let project: z.infer<typeof threadStateSchema>["project"] = null;
+    let activeTasks: z.infer<typeof threadStateSchema>["activeTasks"] = [];
+    if (projectId) {
+      try {
+        const contextProject = await bbProjectContext(projectId);
+        project = {
+          id: projectId,
+          name: contextProject.name,
+          path: contextProject.path ?? null,
+        };
+      } catch {
+        project = { id: projectId, name: projectId, path: null };
+      }
+      try {
+        const [statusResult, tasksResult] = await Promise.all([
+          knowledge({ operation: "project_status", input: {} }, { projectId, threadId, signal }),
+          knowledge({ operation: "task_list", input: {} }, { projectId, threadId, signal }),
+        ]);
+        const statusObj = asRecord(statusResult);
+        const hostProject = asRecord(statusObj.project);
+        const health = asRecord(statusObj.health);
+        project = {
+          ...(project ?? { id: projectId, name: projectId, path: null }),
+          name: typeof hostProject.name === "string" && hostProject.name ? hostProject.name : (project?.name ?? projectId),
+          aksProjectId: typeof hostProject.id === "string" ? hostProject.id : null,
+          code: typeof hostProject.code === "string" ? hostProject.code : null,
+          path: typeof hostProject.path === "string" ? hostProject.path : (project?.path ?? null),
+          quality: {
+            hasQualityFile: Boolean(health.hasQualityFile),
+            qualityFile: typeof health.qualityFile === "string" ? health.qualityFile : null,
+            gates: asRecord(health.gates) as Record<string, unknown>,
+            warnings: Array.isArray(health.warnings) ? health.warnings.map(String) : [],
+          },
+        };
+        const taskRows = Array.isArray(tasksResult)
+          ? tasksResult
+          : Array.isArray(asRecord(tasksResult).tasks)
+            ? asRecord(tasksResult).tasks as unknown[]
+            : [];
+        activeTasks = taskRows
+          .map((row) => asRecord(row))
+          .filter((row) => typeof row.id === "string" && ["planned", "in_progress", "blocked"].includes(String(row.status ?? "")))
+          .map((row) => ({
+            id: String(row.id),
+            description: String(row.description ?? ""),
+            status: String(row.status ?? ""),
+            role: typeof row.role === "string" ? row.role : null,
+            assignee: typeof row.assignee === "string" ? row.assignee : null,
+          }));
+      } catch { /* project status is supplementary */ }
+    }
+    const workerThreads = await listWorkerThreads(threadId, projectId, signal);
+    const currentExecution = await currentExecutionFor(threadId);
+    return {
+      threadId,
+      mode: state.mode,
+      role: state.role,
+      taskId: state.taskId,
+      project,
+      activeTasks,
+      workerThreads,
+      executionDefaults: parseExecution(meta.aksWorkerExecution),
+      currentExecution,
+    };
   }
 
   async function historyTool(
@@ -1030,11 +1926,16 @@ export default async function plugin(bb: BbPluginApi) {
         return {
           ok: report.ok !== false,
           message: `Синхронизация навыков: ${parts.join(", ")}${report.errors?.length ? ` — ${report.errors.join("; ")}` : ""}`,
+          installed: report.installed ?? [],
+          updated: report.updated ?? [],
+          kept: report.kept ?? [],
+          errors: report.errors ?? [],
         };
       } catch (error) {
-        return { ok: false, message: messageOf(error) };
+        return { ok: false, message: messageOf(error), installed: [], updated: [], kept: [], errors: [messageOf(error)] };
       }
     },
+    projects_binding: async (input, context) => projectsBindingAction(input, context?.experimental_signal),
     skills_transition: async (input, context) => {
       try {
         await globalKnowledge(
@@ -1063,6 +1964,85 @@ export default async function plugin(bb: BbPluginApi) {
         return {
           ok: true,
           message: `Черновик навыка ${result.name} ${result.existed ? "обновлён" : "создан"}`,
+        };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
+    aks_thread_state: async (input, context) => buildThreadState(input.threadId, context?.experimental_signal),
+    aks_thread_mode: async (input, context) => {
+      const set: Record<string, unknown> = { aksMode: input.mode };
+      const remove: string[] = [];
+      if (input.mode === "orchestrator" && input.role) set.aksRole = input.role;
+      else remove.push("aksRole");
+      if (input.mode === "off") remove.push("aksTaskId");
+      await updateThreadMetadata(input.threadId, { set, remove });
+      bb.realtime.publish("aks-thread-state", { threadId: input.threadId, mode: input.mode });
+      return {
+        ok: true,
+        state: await buildThreadState(input.threadId, context?.experimental_signal),
+      };
+    },
+    aks_worker_execution: async (input, context) => {
+      const meta = await readThreadMetadata(input.threadId);
+      let next = parseExecution(meta.aksWorkerExecution);
+      const hasUpdate = ["providerId", "model", "reasoningLevel", "serviceTier"]
+        .some((key) => (input as Record<string, unknown>)[key] !== undefined);
+      if (hasUpdate) {
+        const merged: WorkerExecution = { ...(next ?? {}) };
+        for (const key of ["providerId", "model", "reasoningLevel", "serviceTier"] as const) {
+          const value = input[key];
+          if (value === undefined) continue;
+          if (value === null) delete merged[key];
+          else merged[key] = value;
+        }
+        next = Object.keys(merged).length ? merged : null;
+        if (next) await updateThreadMetadata(input.threadId, { set: { aksWorkerExecution: next } });
+        else await updateThreadMetadata(input.threadId, { remove: ["aksWorkerExecution"] });
+        bb.realtime.publish("aks-thread-state", { threadId: input.threadId, executionDefaults: next });
+      }
+      return {
+        executionDefaults: next,
+        currentExecution: await currentExecutionFor(input.threadId),
+      };
+    },
+    project_skills_sync: async (input, context) => {
+      try {
+        let projectId = input.projectId?.trim() || null;
+        let threadId = input.threadId?.trim() || null;
+        if (!projectId && threadId) {
+          try {
+            const thread = asRecord(await bb.sdk.threads.get({ threadId }) as unknown);
+            if (typeof thread.projectId === "string" && thread.projectId.trim()) projectId = thread.projectId;
+          } catch { /* handled below */ }
+        }
+        if (!projectId) throw new Error("projectId or a threadId with a project is required");
+        const result = await knowledge(
+          { operation: "project_skills_sync", input: omitUndefined({ dryRun: input.dryRun }) },
+          { projectId, threadId, signal: context?.experimental_signal },
+        );
+        const report = asRecord(result);
+        const countOf = (key: string) => Array.isArray(report[key]) ? (report[key] as unknown[]).length : 0;
+        return {
+          ok: true,
+          message: `Навыки проекта синхронизированы: symlink'ов удалено ${countOf("removedSymlinks")}, зарегистрировано ${countOf("registered")}, обновлено ${countOf("updated")}, удалено ${countOf("removed")}`,
+          result,
+        };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
+    project_skills_transition: async (input, context) => {
+      try {
+        await knowledge(
+          { operation: "project_skill_transition", input: { name: input.name, action: input.action } },
+          { projectId: input.projectId, signal: context?.experimental_signal },
+        );
+        return {
+          ok: true,
+          message: input.action === "promote"
+            ? `Проектный навык ${input.name} активирован`
+            : `Проектный навык ${input.name} перемещён в архив`,
         };
       } catch (error) {
         return { ok: false, message: messageOf(error) };
@@ -1098,7 +2078,17 @@ export default async function plugin(bb: BbPluginApi) {
 
   // --- Agent tools: one explicit AKS tool set, no automatic context dump. ---
 
-  bb.agents.registerTool({
+  function registerAgentTool<Schema extends z.ZodType>(
+    definition: PluginAgentToolRegistrationBase & {
+      parameters: Schema;
+      execute(params: z.output<Schema>, ctx: PluginAgentToolContext): PluginAgentToolResult | Promise<PluginAgentToolResult>;
+    },
+  ): void {
+    registeredToolNames.push(definition.name);
+    bb.agents.registerTool(definition);
+  }
+
+  registerAgentTool({
     name: "aks_recall",
     description: "Search AKS durable memory for the current project. Returns bounded memory cards; use aks_get for full text.",
     instructions: TOOL_INSTRUCTIONS.recall,
@@ -1123,7 +2113,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  bb.agents.registerTool({
+  registerAgentTool({
     name: "aks_remember",
     description: "Save a confirmed durable fact, decision, rule, feedback, preference, or lesson to AKS memory. Idempotent when operationId is reused with the same input.",
     instructions: TOOL_INSTRUCTIONS.remember,
@@ -1157,7 +2147,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  bb.agents.registerTool({
+  registerAgentTool({
     name: "aks_get",
     description: "Read one AKS memory record in full by id (for example m_12).",
     parameters: z.object({ id: z.string().trim().min(1).max(100) }),
@@ -1168,7 +2158,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  bb.agents.registerTool({
+  registerAgentTool({
     name: "aks_history",
     description: "Search historical discussions for the current project across AKS external history and BB conversations. Returns source details and thread links when available.",
     instructions: TOOL_INSTRUCTIONS.history,
@@ -1187,74 +2177,204 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  bb.agents.registerTool({
+  registerAgentTool({
+    name: "aks_mode_enter",
+    description: "Enable AKS orchestrator mode for this thread. Call only when the user explicitly asks to use AKS («используй AKS» or /aks). After enabling, task, project skills and BB worker orchestration tools become available.",
+    presentation: {
+      label: { pending: "Enabling AKS mode", completed: "Enabled AKS mode" },
+    },
+    parameters: z.object({}),
+    async execute(_input, ctx) {
+      await updateThreadMetadata(ctx.threadId, { set: { aksMode: "orchestrator" }, remove: ["aksRole"] });
+      bb.realtime.publish("aks-thread-state", { threadId: ctx.threadId, mode: "orchestrator" });
+      return "AKS orchestrator mode enabled for this thread. Task, skills and worker orchestration tools become available; start with aks_project_status.";
+    },
+  });
+
+  registerAgentTool({
     name: "aks_skills",
-    description: "Work with AKS skills shared across agents: list or search active skills, read one skill, or create a draft skill after a repeatable multi-step procedure. Drafts stay inactive until a person promotes them.",
+    description: "Work with AKS skills across two scopes: list/search/read global skills (read-only, managed by the human) and project skills of the current project; create project skill drafts after a repeatable procedure; promote/archive project skills. Drafts stay inactive until promoted; global skills cannot be changed by agents.",
     instructions: TOOL_INSTRUCTIONS.skills,
     presentation: {
       label: { pending: "Reading AKS skills", completed: "Read AKS skills" },
     },
     parameters: z.object({
-      action: z.enum(["list", "search", "get", "draft"]),
+      action: z.enum(["list", "search", "get", "draft", "promote", "archive"]),
       query: z.string().trim().max(500).optional(),
       online: z.boolean().optional(),
+      all: z.boolean().optional(),
       name: z.string().trim().min(1).max(80).optional(),
       description: z.string().trim().min(1).max(180).optional(),
       body: z.string().trim().min(1).max(8000).optional(),
     }),
     async execute(input, ctx) {
+      const state = await currentThreadState(ctx.threadId);
       if (input.action === "list" || input.action === "search") {
-        const result = await globalKnowledge({
-          operation: input.action === "list" ? "skills_list" : "skills_search",
-          input: omitUndefined({
-            query: input.query,
-            online: input.action === "search" ? input.online : undefined,
-          }),
-        }, ctx.signal) as {
-          skills?: Array<{ name: string; description?: string; status?: string }>;
-          local?: Array<{ name: string; description?: string }>;
-          online?: { output?: string; error?: string; skipped?: boolean } | null;
+        const query = (input.query ?? "").trim().toLowerCase();
+        const onlineRequested = input.action === "search" && input.online === true;
+        type SkillRow = { name: string; description?: string; status?: string; scope?: string; origin?: string };
+        let globalRows: SkillRow[] = [];
+        let projectRows: SkillRow[] = [];
+        let conflicts: Array<{ name?: string }> = [];
+        let onlineResult: { output?: string; error?: string } | null = null;
+        let fetchedProjectSkills = false;
+        if (ctx.projectId) {
+          try {
+            const result = await knowledge({
+              operation: "project_skills_list",
+              input: omitUndefined({ all: input.all }),
+            }, ctx) as { global?: SkillRow[]; project?: SkillRow[]; conflicts?: Array<{ name?: string }> };
+            globalRows = Array.isArray(result.global) ? result.global : [];
+            projectRows = Array.isArray(result.project) ? result.project : [];
+            conflicts = Array.isArray(result.conflicts) ? result.conflicts : [];
+            fetchedProjectSkills = true;
+          } catch { /* fall back to global skills below */ }
+        }
+        if (onlineRequested || !fetchedProjectSkills) {
+          const result = await globalKnowledge({
+            operation: input.action === "list" ? "skills_list" : "skills_search",
+            input: omitUndefined({
+              query: input.query,
+              online: onlineRequested || undefined,
+              all: input.all,
+            }),
+          }, ctx.signal) as {
+            skills?: SkillRow[];
+            local?: SkillRow[];
+            online?: { output?: string; error?: string } | null;
+          };
+          if (!fetchedProjectSkills) {
+            const rows = input.action === "list" ? result.skills ?? [] : result.local ?? [];
+            globalRows = rows.map((skill) => ({ ...skill, scope: skill.scope ?? "global" }));
+          }
+          onlineResult = result.online ?? null;
+        }
+        const matches = (skill: SkillRow) => {
+          if (!query) return true;
+          return `${skill.name} ${skill.description ?? ""}`.toLowerCase().includes(query);
         };
-        const rows = input.action === "list" ? result.skills ?? [] : result.local ?? [];
+        const visible = (skill: SkillRow) => input.all === true || skill.status === "active" || typeof skill.status === "undefined";
+        const rows: Array<{ label: string; skill: SkillRow }> = [
+          ...globalRows.filter((skill) => (input.action === "search" ? skill.status === "active" : visible(skill))).map((skill) => ({
+            label: "global",
+            skill,
+          })),
+          ...projectRows.filter(visible).map((skill) => ({ label: "project", skill })),
+        ].filter(({ skill }) => matches(skill));
         const lines = rows.length
-          ? rows.map((skill) => `${skill.name} — ${skill.description ?? ""}`.trim())
-          : ["No active skills found."];
-        if (input.action === "search" && input.online === true && result.online) {
-          if (result.online.output) {
-            lines.push("", "Online suggestions (ask the user before installing):", result.online.output);
-          } else if (result.online.error) {
-            lines.push("", `Online search unavailable: ${result.online.error}`);
+          ? rows.map(({ label, skill }) =>
+            `[${label}] ${skill.name}${skill.status ? ` (${skill.status})` : ""}${skill.origin ? ` · ${skill.origin}` : ""} — ${skill.description ?? ""}`.trim())
+          : ["No matching skills found."];
+        if (conflicts.length) {
+          lines.push("", `Name conflicts between global and project skills: ${conflicts.map((row) => String(row.name ?? "?")).join(", ")}`);
+        }
+        if (onlineRequested && onlineResult) {
+          if (onlineResult.output) {
+            lines.push("", "Online suggestions (ask the user before installing):", onlineResult.output);
+          } else if (onlineResult.error) {
+            lines.push("", `Online search unavailable: ${onlineResult.error}`);
           }
         }
         return bounded(lines.join("\n"));
       }
       if (input.action === "get") {
         if (!input.name) return "Skill name is required. Use action=\"list\" or \"search\" first.";
+        if (ctx.projectId) {
+          try {
+            const result = await knowledge({
+              operation: "project_skill_get",
+              input: { name: input.name },
+            }, ctx) as { scope?: string; content?: string } | null;
+            if (result) {
+              return bounded(`[${result.scope ?? "project"}] ${input.name}\n\n${result.content ?? ""}`);
+            }
+          } catch (error) {
+            const message = messageOf(error);
+            if (message.includes("conflict") || message.includes("Global skills")) throw error;
+          }
+        }
         const result = await globalKnowledge({
           operation: "skills_get",
           input: { name: input.name },
         }, ctx.signal) as { content?: string } | null;
         if (!result) return `Active skill not found: ${input.name}`;
-        return bounded(result.content ?? "");
+        return bounded(`[global] ${input.name}\n\n${result.content ?? ""}`);
       }
-      if (!input.name || !input.description || !input.body) {
-        return "Draft requires name, description (\"Use when …\") and body.";
+      if (input.action === "draft") {
+        if (!ctx.projectId) {
+          throw new Error("Project context is required to create a project skill draft. Open a thread in a project.");
+        }
+        const canDraft = state.mode === "orchestrator"
+          || (state.mode === "worker" && ["test-writer", "implementer", "researcher"].includes(state.role ?? ""));
+        if (!canDraft) {
+          throw new Error(`AKS mode ${state.mode}${state.role ? `/${state.role}` : ""} cannot create project skill drafts; drafts are created by the orchestrator or writers.`);
+        }
+        if (!input.name || !input.description || !input.body) {
+          return "Draft requires name, description (\"Use when …\") and body.";
+        }
+        let result: { errors?: string[]; skill?: { name?: string }; existed?: boolean };
+        try {
+          result = await knowledge({
+            operation: "project_skill_draft",
+            input: {
+              name: input.name,
+              description: input.description,
+              body: input.body,
+              source: "bb-agent",
+            },
+          }, ctx) as { errors?: string[]; skill?: { name?: string }; existed?: boolean };
+        } catch (error) {
+          return `Draft not created: ${messageOf(error)}`;
+        }
+        if (result.errors?.length) return `Draft not created: ${result.errors.join("; ")}`;
+        const name = result.skill?.name ?? input.name;
+        return `Draft project skill ${name} ${result.existed ? "updated" : "created"}. A person must review and promote it before it becomes active.`;
       }
-      const result = await globalKnowledge({
-        operation: "skills_draft",
-        input: {
-          name: input.name,
-          description: input.description,
-          body: input.body,
-          source: "bb-agent",
-        },
-      }, ctx.signal) as { errors?: string[]; name?: string; existed?: boolean };
-      if (result.errors?.length) return `Draft not created: ${result.errors.join("; ")}`;
-      return `Draft skill ${result.name} ${result.existed ? "updated" : "created"}. A person must review and promote it before it becomes active.`;
+      // promote / archive — project skills only; global skills are managed by the human.
+      if (!ctx.projectId) {
+        throw new Error(`Project context is required to ${input.action} a project skill.`);
+      }
+      if (!input.name) {
+        return `${input.action} requires a project skill name.`;
+      }
+      let projectExists = false;
+      try {
+        const found = await knowledge({
+          operation: "project_skill_get",
+          input: { name: input.name },
+        }, ctx) as { scope?: string } | null;
+        if (found?.scope === "global") {
+          throw new Error("Global skills are managed by the human");
+        }
+        projectExists = Boolean(found);
+      } catch (error) {
+        const message = messageOf(error);
+        if (message.includes("Global skills are managed by the human")) throw error;
+        if (!message.includes("Skill not found")) throw error;
+      }
+      if (!projectExists) {
+        let globalExists = false;
+        try {
+          globalExists = Boolean(await globalKnowledge({
+            operation: "skills_get",
+            input: { name: input.name },
+          }, ctx.signal));
+        } catch { /* not a global skill */ }
+        if (globalExists) throw new Error("Global skills are managed by the human");
+        throw new Error(`Project skill not found: ${input.name}`);
+      }
+      if (state.mode !== "orchestrator") {
+        throw new Error(`Only the AKS orchestrator or a human can ${input.action} project skills in this thread.`);
+      }
+      const result = await knowledge({
+        operation: "project_skill_transition",
+        input: { name: input.name, action: input.action },
+      }, ctx) as { skill?: { name?: string; status?: string } };
+      return `Project skill ${result.skill?.name ?? input.name}: ${input.action === "promote" ? "active" : "archived"}.`;
     },
   });
 
-  bb.agents.registerTool({
+  registerAgentTool({
     name: "aks_tdd_status",
     description: "Show TDD/DoD status for an AKS task: failing_test_exists, tests_pass, mutation_score, repair_attempts, coverage, verifier and issues.",
     instructions: TOOL_INSTRUCTIONS.tdd,
@@ -1265,6 +2385,7 @@ export default async function plugin(bb: BbPluginApi) {
       taskId: z.string().trim().min(1).max(100),
     }),
     async execute({ taskId }, ctx) {
+      await ensureToolAllowed("aks_tdd_status", ctx);
       const result = await knowledge(
         { operation: "tdd_status", input: { taskId } },
         ctx,
@@ -1273,7 +2394,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  bb.agents.registerTool({
+  registerAgentTool({
     name: "aks_task_done",
     description: "Close an AKS task after TDD/DoD gates pass. Rejects work without a failing test red phase, passing tests, report, verifier or required human approval. Idempotent with operationId; expectedRevision guards stale writes.",
     instructions: TOOL_INSTRUCTIONS.tdd,
@@ -1289,6 +2410,7 @@ export default async function plugin(bb: BbPluginApi) {
       operationId: z.string().trim().min(1).max(200).optional(),
     }),
     async execute(input, ctx) {
+      await ensureToolAllowed("aks_task_done", ctx);
       const { operationId, ...rest } = input;
       const result = await knowledge(
         {
@@ -1305,6 +2427,686 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  registerAgentTool({
+    name: "aks_task_start",
+    description: "Start or create an AKS task. Applies DoR/TDD gates from .ai/quality.yml; returns a clear blocked error with the task ID and missing fields until DoR and a failing test are recorded. Idempotent with operationId and guarded by expectedRevision.",
+    instructions: TOOL_INSTRUCTIONS.lifecycle,
+    presentation: {
+      label: { pending: "Starting AKS task", completed: "Started AKS task" },
+    },
+    parameters: z.object({
+      description: z.string().trim().min(1).max(500),
+      tags: z.union([z.array(z.string()), z.string()]).optional(),
+      taskId: z.string().trim().min(1).max(100).optional(),
+      kind: z.string().trim().min(1).max(40).optional(),
+      role: z.string().trim().min(1).max(40).optional(),
+      assignee: z.string().trim().min(1).max(200).optional(),
+      requireFailingTest: z.boolean().optional(),
+      requireDor: z.boolean().optional(),
+      operationId: z.string().trim().min(1).max(200).optional(),
+      expectedRevision: z.number().int().min(1).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_task_start", ctx);
+      const { operationId, ...rest } = input;
+      const result = await knowledge({
+        operation: "task_start",
+        input: omitUndefined({
+          ...rest,
+          operationId: operationId ?? ctx.callId,
+          expectedRevision: input.expectedRevision,
+        }),
+      }, ctx);
+      return formatTaskDetail(result);
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_task_set_dor",
+    description: "Fill one Definition of Ready field for a blocked or planned AKS task (for example acceptance_criteria, test_plan, dependencies, constraints).",
+    instructions: TOOL_INSTRUCTIONS.lifecycle,
+    presentation: {
+      label: { pending: "Updating AKS DoR", completed: "Updated AKS DoR" },
+    },
+    parameters: z.object({
+      taskId: z.string().trim().min(1).max(100),
+      field: z.string().trim().min(1).max(100),
+      value: z.string().trim().min(1).max(4000),
+      operationId: z.string().trim().min(1).max(200).optional(),
+      expectedRevision: z.number().int().min(1).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_task_set_dor", ctx);
+      const { operationId, ...rest } = input;
+      const result = await knowledge({
+        operation: "task_set_dor",
+        input: omitUndefined({ ...rest, operationId: operationId ?? ctx.callId }),
+      }, ctx);
+      return formatTaskDetail(result);
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_task_record_test",
+    description: "Record a failing (RED) or passing (GREEN) test for an AKS task. At least one failing test must be recorded before a gated task can start.",
+    instructions: TOOL_INSTRUCTIONS.lifecycle,
+    presentation: {
+      label: { pending: "Recording AKS test", completed: "Recorded AKS test" },
+    },
+    parameters: z.object({
+      taskId: z.string().trim().min(1).max(100),
+      name: z.string().trim().min(1).max(300),
+      status: z.enum(["failing", "passing"]),
+      operationId: z.string().trim().min(1).max(200).optional(),
+      expectedRevision: z.number().int().min(1).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_task_record_test", ctx);
+      const { operationId, ...rest } = input;
+      const result = await knowledge({
+        operation: "task_record_test",
+        input: omitUndefined({
+          ...rest,
+          operationId: operationId ?? ctx.callId,
+          expectedRevision: input.expectedRevision,
+        }),
+      }, ctx) as unknown;
+      const test = asRecord(asRecord(result).test);
+      const prefix = `Recorded test ${String(test.name ?? input.name)}: ${String(test.status ?? input.status)}`;
+      return bounded(`${prefix}\n${formatTaskDetail(result)}`);
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_task_repair",
+    description: "Record a failed repair attempt for an AKS task. Reaching the limit blocks and escalates the task to a human with a repair report.",
+    instructions: TOOL_INSTRUCTIONS.lifecycle,
+    presentation: {
+      label: { pending: "Recording AKS repair", completed: "Recorded AKS repair" },
+    },
+    parameters: z.object({
+      taskId: z.string().trim().min(1).max(100),
+      error: z.string().trim().min(1).max(4000).optional(),
+      limit: z.number().int().min(1).max(20).optional(),
+      operationId: z.string().trim().min(1).max(200).optional(),
+      expectedRevision: z.number().int().min(1).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_task_repair", ctx);
+      const { operationId, ...rest } = input;
+      const result = await knowledge({
+        operation: "task_repair",
+        input: omitUndefined({
+          ...rest,
+          operationId: operationId ?? ctx.callId,
+          expectedRevision: input.expectedRevision,
+        }),
+      }, ctx);
+      return formatTaskDetail(result);
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_task_metrics",
+    description: "Record coverage and/or mutation score metrics for an AKS task (calls task_coverage and/or task_mutation).",
+    instructions: TOOL_INSTRUCTIONS.lifecycle,
+    presentation: {
+      label: { pending: "Recording AKS metrics", completed: "Recorded AKS metrics" },
+    },
+    parameters: z.object({
+      taskId: z.string().trim().min(1).max(100),
+      coveragePercent: z.number().min(0).max(100).optional(),
+      mutationScore: z.number().min(0).max(100).optional(),
+      operationId: z.string().trim().min(1).max(200).optional(),
+      expectedRevision: z.number().int().min(1).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_task_metrics", ctx);
+      if (input.coveragePercent === undefined && input.mutationScore === undefined) {
+        throw new Error("Pass coveragePercent and/or mutationScore to aks_task_metrics.");
+      }
+      const baseOperationId = input.operationId ?? ctx.callId;
+      const both = input.coveragePercent !== undefined && input.mutationScore !== undefined;
+      const lines: string[] = [];
+      let revision = input.expectedRevision;
+      let last: unknown = null;
+      if (input.coveragePercent !== undefined) {
+        last = await knowledge({
+          operation: "task_coverage",
+          input: omitUndefined({
+            taskId: input.taskId,
+            percent: input.coveragePercent,
+            operationId: baseOperationId,
+            expectedRevision: revision,
+          }),
+        }, ctx);
+        const task = asRecord(asRecord(last).task);
+        if (task.revision !== undefined && Number.isFinite(Number(task.revision))) {
+          revision = Number(task.revision);
+        }
+        lines.push(`coverage: ${String(asRecord(last).coverage_percent ?? input.coveragePercent)}%`);
+      }
+      if (input.mutationScore !== undefined) {
+        last = await knowledge({
+          operation: "task_mutation",
+          input: omitUndefined({
+            taskId: input.taskId,
+            score: input.mutationScore,
+            operationId: both && baseOperationId ? `${baseOperationId}:mutation` : baseOperationId,
+            expectedRevision: revision,
+          }),
+        }, ctx);
+        lines.push(`mutation: ${String(asRecord(last).mutation_score ?? input.mutationScore)}`);
+      }
+      if (last) lines.push(formatTaskDetail(last));
+      return bounded(lines.join("\n"));
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_task_verify",
+    description: "Record verifier approval or rejection for an AKS task. Role is always verifier from BB tools; human approval is never granted by an agent.",
+    instructions: TOOL_INSTRUCTIONS.verify,
+    presentation: {
+      label: { pending: "Verifying AKS task", completed: "Verified AKS task" },
+    },
+    parameters: z.object({
+      taskId: z.string().trim().min(1).max(100),
+      fail: z.boolean().optional(),
+      note: z.string().trim().max(2000).optional(),
+      operationId: z.string().trim().min(1).max(200).optional(),
+      expectedRevision: z.number().int().min(1).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_task_verify", ctx);
+      const { operationId, ...rest } = input;
+      const result = await knowledge({
+        operation: "task_verify",
+        input: omitUndefined({
+          ...rest,
+          role: "verifier",
+          operationId: operationId ?? ctx.callId,
+          expectedRevision: input.expectedRevision,
+        }),
+      }, ctx);
+      return formatTaskDetail(result);
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_task_unblock",
+    description: "Unblock a blocked AKS task when its DoR/TDD blockers are resolved or an explicit human reason is recorded.",
+    instructions: TOOL_INSTRUCTIONS.lifecycle,
+    presentation: {
+      label: { pending: "Unblocking AKS task", completed: "Unblocked AKS task" },
+    },
+    parameters: z.object({
+      taskId: z.string().trim().min(1).max(100),
+      note: z.string().trim().max(2000).optional(),
+      operationId: z.string().trim().min(1).max(200).optional(),
+      expectedRevision: z.number().int().min(1).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_task_unblock", ctx);
+      const { operationId, ...rest } = input;
+      const result = await knowledge({
+        operation: "task_unblock",
+        input: omitUndefined({ ...rest, operationId: operationId ?? ctx.callId }),
+      }, ctx);
+      return formatTaskDetail(result);
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_task_reopen",
+    description: "Reopen a closed AKS task for rework with an optional note.",
+    instructions: TOOL_INSTRUCTIONS.lifecycle,
+    presentation: {
+      label: { pending: "Reopening AKS task", completed: "Reopened AKS task" },
+    },
+    parameters: z.object({
+      taskId: z.string().trim().min(1).max(100),
+      note: z.string().trim().max(2000).optional(),
+      operationId: z.string().trim().min(1).max(200).optional(),
+      expectedRevision: z.number().int().min(1).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_task_reopen", ctx);
+      const { operationId, ...rest } = input;
+      const result = await knowledge({
+        operation: "task_reopen",
+        input: omitUndefined({ ...rest, operationId: operationId ?? ctx.callId }),
+      }, ctx);
+      return formatTaskDetail(result);
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_task_report",
+    description: "Create or check the Reports/<ID>.md report file for an AKS task. Fill it with RED/GREEN evidence and results before closing.",
+    instructions: TOOL_INSTRUCTIONS.lifecycle,
+    presentation: {
+      label: { pending: "Creating AKS report", completed: "Created AKS report" },
+    },
+    parameters: z.object({
+      taskId: z.string().trim().min(1).max(100),
+      force: z.boolean().optional(),
+      dryRun: z.boolean().optional(),
+      operationId: z.string().trim().min(1).max(200).optional(),
+      expectedRevision: z.number().int().min(1).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_task_report", ctx);
+      const { operationId, ...rest } = input;
+      const result = await knowledge({
+        operation: "task_report",
+        input: omitUndefined({ ...rest, operationId: operationId ?? ctx.callId }),
+      }, ctx) as Record<string, unknown>;
+      return bounded([
+        `Report ${String(result.relative ?? result.file ?? input.taskId)}: ${String(result.action ?? "kept")}${result.dryRun ? " (dry run)" : ""}`,
+        result.file ? `file: ${String(result.file)}` : "",
+      ].filter(Boolean).join("\n"));
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_task_get",
+    description: "Read one AKS task with tags, DoR, TDD status, metrics, verification and recent events.",
+    instructions: TOOL_INSTRUCTIONS.lifecycle,
+    presentation: {
+      label: { pending: "Reading AKS task", completed: "Read AKS task" },
+    },
+    parameters: z.object({
+      taskId: z.string().trim().min(1).max(100),
+    }),
+    async execute({ taskId }, ctx) {
+      await ensureToolAllowed("aks_task_get", ctx);
+      const result = await knowledge({ operation: "task_get", input: { taskId } }, ctx);
+      return formatTaskDetail(result);
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_task_list",
+    description: "List AKS tasks in the current project, optionally filtered by status.",
+    instructions: TOOL_INSTRUCTIONS.lifecycle,
+    presentation: {
+      label: { pending: "Listing AKS tasks", completed: "Listed AKS tasks" },
+    },
+    parameters: z.object({
+      status: z.string().trim().min(1).max(40).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_task_list", ctx);
+      const result = await knowledge({ operation: "task_list", input: omitUndefined(input) }, ctx);
+      return formatTaskList(result);
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_retro",
+    description: "Show a quality retrospective for the current AKS project: TDD adherence, average score, rework, blocked reasons and improvements.",
+    instructions: TOOL_INSTRUCTIONS.lifecycle,
+    presentation: {
+      label: { pending: "Building AKS retro", completed: "Built AKS retro" },
+    },
+    parameters: z.object({}),
+    async execute(_input, ctx) {
+      await ensureToolAllowed("aks_retro", ctx);
+      const result = await knowledge({ operation: "retro", input: {} }, ctx);
+      return formatRetro(result);
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_project_status",
+    description: "Show the current AKS project binding health: path, code, quality.yml, gates, duplicates, bindings and counts.",
+    instructions: TOOL_INSTRUCTIONS.project,
+    presentation: {
+      label: { pending: "Reading AKS project status", completed: "Read AKS project status" },
+    },
+    parameters: z.object({}),
+    async execute(_input, ctx) {
+      await ensureToolAllowed("aks_project_status", ctx);
+      const result = await knowledge({ operation: "project_status", input: {} }, ctx);
+      return formatProjectStatus(result);
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_task_assign",
+    description: "Assign an AKS task to a role (orchestrator|test-writer|implementer|verifier|human) and/or an assignee thread/agent id. Used by the orchestrator before spawning or when switching roles.",
+    instructions: TOOL_INSTRUCTIONS.lifecycle,
+    presentation: {
+      label: { pending: "Assigning AKS task", completed: "Assigned AKS task" },
+    },
+    parameters: z.object({
+      taskId: z.string().trim().min(1).max(100),
+      role: z.string().trim().min(1).max(40).optional(),
+      assignee: z.string().trim().min(1).max(200).optional(),
+      operationId: z.string().trim().min(1).max(200).optional(),
+      expectedRevision: z.number().int().min(1).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_task_assign", ctx);
+      if (!input.role && !input.assignee) throw new Error("Pass role and/or assignee to aks_task_assign.");
+      const { operationId, ...rest } = input;
+      const result = await knowledge({
+        operation: "task_assign",
+        input: omitUndefined({
+          ...rest,
+          operationId: operationId ?? ctx.callId,
+          expectedRevision: input.expectedRevision,
+        }),
+      }, ctx);
+      return formatTaskDetail(result);
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_project_skills_sync",
+    description: "Synchronize project skills with <project>/.agents/skills: remove old symlinks to global skills, register real project skill directories, drop missing entries.",
+    instructions: TOOL_INSTRUCTIONS.skills,
+    presentation: {
+      label: { pending: "Syncing project skills", completed: "Synced project skills" },
+    },
+    parameters: z.object({
+      dryRun: z.boolean().optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_project_skills_sync", ctx);
+      const result = await knowledge({
+        operation: "project_skills_sync",
+        input: omitUndefined({ dryRun: input.dryRun }),
+      }, ctx) as Record<string, unknown>;
+      const report = asRecord(result);
+      const countOf = (key: string) => Array.isArray(report[key]) ? (report[key] as unknown[]).length : 0;
+      return bounded([
+        `Project skills sync${input.dryRun ? " (dry run)" : ""}: ${String(report.dir ?? "—")}`,
+        `removed symlinks: ${countOf("removedSymlinks")}${countOf("removedSymlinks") ? ` (${(report.removedSymlinks as unknown[]).join(", ")})` : ""}`,
+        `registered: ${countOf("registered")}${countOf("registered") ? ` (${(report.registered as unknown[]).join(", ")})` : ""}`,
+        `updated: ${countOf("updated")}${countOf("updated") ? ` (${(report.updated as unknown[]).join(", ")})` : ""}`,
+        `removed: ${countOf("removed")}${countOf("removed") ? ` (${(report.removed as unknown[]).join(", ")})` : ""}`,
+      ].join("\n"));
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_spawn_worker",
+    description: "Spawn an AKS worker in a child BB thread for a task role (test-writer, implementer, verifier, researcher). Uses BB threads.spawn with parent link, worktree/environment reuse, selected execution (provider/model/reasoning level) and AKS worker metadata. Orchestrator mode only.",
+    presentation: {
+      label: { pending: "Spawning AKS worker", completed: "Spawned AKS worker" },
+    },
+    parameters: z.object({
+      taskId: z.string().trim().min(1).max(100),
+      role: z.enum(WORKER_ROLES),
+      providerId: z.string().trim().min(1).max(200).optional(),
+      model: z.string().trim().min(1).max(300).optional(),
+      reasoningLevel: z.string().trim().min(1).max(80).optional(),
+      serviceTier: z.string().trim().min(1).max(80).optional(),
+      permissionMode: z.enum(["accept-edits", "auto", "full"]).optional(),
+      title: z.string().trim().min(1).max(200).optional(),
+      prompt: z.string().trim().max(8000).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_spawn_worker", ctx);
+      const meta = await readThreadMetadata(ctx.threadId);
+      const saved = parseExecution(meta.aksWorkerExecution) ?? {};
+      const execution: WorkerExecution & { permissionMode?: string } = {
+        providerId: input.providerId ?? saved.providerId,
+        model: input.model ?? saved.model,
+        reasoningLevel: input.reasoningLevel ?? saved.reasoningLevel,
+        serviceTier: input.serviceTier ?? saved.serviceTier,
+        permissionMode: input.permissionMode,
+      };
+      let currentThread: Record<string, unknown> = {};
+      try {
+        currentThread = asRecord(await bb.sdk.threads.get({ threadId: ctx.threadId }) as unknown);
+      } catch { /* environment defaults to project-default */ }
+      const environmentId = typeof currentThread.environmentId === "string" && currentThread.environmentId
+        ? currentThread.environmentId
+        : null;
+      const environment = environmentId
+        ? { type: "reuse", environmentId }
+        : { type: "project-default" };
+
+      const [taskResult, statusResult] = await Promise.all([
+        knowledge({ operation: "task_get", input: { taskId: input.taskId } }, ctx),
+        knowledge({ operation: "project_status", input: {} }, ctx).catch(() => null),
+      ]);
+      const task = taskRecordOf(taskResult);
+      const status = asRecord(statusResult);
+      const project = asRecord(status.project);
+      const health = asRecord(status.health);
+      const gates = asRecord(health.gates);
+      const dorRecord = task.dor && typeof task.dor === "object" && !Array.isArray(task.dor)
+        ? asRecord(task.dor)
+        : {};
+      const tdd = asRecord(task.tdd);
+      const duties: Record<WorkerRole, string> = {
+        "test-writer": "напиши только падающий RED-тест, не меняй production-код; зафиксируй тест через aks_task_record_test status=failing; отчитайся именем теста, командой и выводом падения.",
+        implementer: "реализуй минимальное изменение под RED-тест; зафиксируй passing через aks_task_record_test, метрики через aks_task_metrics и отчёт через aks_task_report; заполни Reports/<ID>.md с RED/GREEN; не вызывай aks_task_verify и aks_task_done.",
+        verifier: "независимо проверь задачу: aks_task_get, aks_tdd_status, тесты, отчёт и diff; при нехватке доказательств вызови aks_task_verify с fail=true и note, иначе pass; не правь код и не вызывай aks_task_done; ты должен быть другим тредом, чем assignee.",
+        researcher: "исследуй проект в режиме только чтения через aks_project_status, память и навыки; не меняй код, задачи и навыки; верни проверенные факты, риски и рекомендации.",
+      };
+      const title = input.title?.trim() || `${input.taskId} · ${input.role}`;
+      const dorLine = Object.keys(dorRecord).length
+        ? Object.entries(dorRecord).map(([key, value]) => `${key}=${String(value)}`).join("; ")
+        : "не заполнен";
+      const prompt = [
+        `Ты — AKS worker с ролью ${input.role} для задачи ${input.taskId} в BB.`,
+        `Проект: ${String(project.name ?? ctx.projectId)}${project.code ? ` (${project.code})` : ""}; path: ${String(project.path ?? "—")}.`,
+        `Quality gates: TDD=${Boolean(gates.tdd)} DoR=${Boolean(gates.dor)} DoD=${Boolean(gates.dod)}; quality.yml: ${health.hasQualityFile ? String(health.qualityFile ?? "найден") : "отсутствует"}.`,
+        `Задача: ${String(task.id ?? input.taskId)} [${String(task.status ?? "?")}] ${String(task.description ?? "")}`,
+        `DoR: ${dorLine}`,
+        `TDD: failing_test_exists=${String(tdd.failing_test_exists ?? "false")} tests_pass=${String(tdd.tests_pass ?? "false")} verifier=${String(asRecord(tdd.verifier).status ?? "none")}`,
+        `Твоя роль и обязанности: ${duties[input.role]}`,
+        `Доступные инструменты AKS: ${WORKER_TOOL_SETS[input.role].join(", ")}. Вызывай их как native tools BB, не через shell.`,
+        "Проектные навыки: проверь их через aks_skills action=list/search/get (проектные навыки приоритетны; глобальные навыки read-only и управляются человеком).",
+        "Запрещено: запускать своих провайдерских субагентов, фоновые процессы, shell `bb thread spawn`; вызывать инструменты вне своей роли; менять глобальные навыки.",
+        input.prompt ? `Дополнительное задание оркестратора: ${input.prompt}` : "",
+        `В конце дай краткий отчёт: что сделано, какие проверки запущены, результат и путь к отчёту (если применимо). Task ID: ${input.taskId}.`,
+      ].filter(Boolean).join("\n\n");
+
+      const spawnArgs: Record<string, unknown> = {
+        projectId: ctx.projectId,
+        environment,
+        parentThreadId: ctx.threadId,
+        title,
+        prompt,
+        pluginMetadata: {
+          aksMode: "worker",
+          aksRole: input.role,
+          aksTaskId: input.taskId,
+        },
+        parentNotifications: "auto",
+      };
+      for (const key of ["providerId", "model", "reasoningLevel", "serviceTier", "permissionMode"] as const) {
+        if (execution[key]) spawnArgs[key] = execution[key];
+      }
+      const spawned = asRecord(await bb.sdk.threads.spawn(spawnArgs as never));
+      const threadId = typeof spawned.id === "string"
+        ? spawned.id
+        : typeof spawned.threadId === "string"
+          ? spawned.threadId
+          : "";
+      if (!threadId) throw new Error("BB threads.spawn did not return a thread id");
+      let assignmentError: string | null = null;
+      if (input.role === "test-writer" || input.role === "implementer") {
+        try {
+          await knowledge({
+            operation: "task_assign",
+            input: {
+              taskId: input.taskId,
+              role: input.role,
+              assignee: threadId,
+              operationId: `assign:${threadId}`,
+            },
+          }, ctx);
+        } catch (error) {
+          assignmentError = messageOf(error);
+        }
+      } else if (input.role === "verifier") {
+        try {
+          await knowledge({
+            operation: "task_assign",
+            input: {
+              taskId: input.taskId,
+              role: "verifier",
+              operationId: `role:${threadId}`,
+            },
+          }, ctx);
+        } catch (error) {
+          assignmentError = messageOf(error);
+        }
+      }
+      return bounded(JSON.stringify({
+        threadId,
+        title,
+        providerId: execution.providerId ?? null,
+        model: execution.model ?? null,
+        reasoningLevel: execution.reasoningLevel ?? null,
+        serviceTier: execution.serviceTier ?? null,
+        permissionMode: execution.permissionMode ?? null,
+        executionSource: execution.providerId || execution.model ? "selected" : "bb-default",
+        role: input.role,
+        taskId: input.taskId,
+        parentThreadId: ctx.threadId,
+        assignmentError,
+      }, null, 2));
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_worker_wait",
+    description: "Wait for a BB worker thread to become idle (or timeout), returning its status. Uses BB threads.wait; on timeout returns a clear error with next steps.",
+    presentation: {
+      label: { pending: "Waiting for AKS worker", completed: "AKS worker finished" },
+    },
+    parameters: z.object({
+      threadId: z.string().trim().min(1).max(512),
+      timeoutMs: z.number().int().min(0).max(600_000).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_worker_wait", ctx);
+      const timeoutMs = input.timeoutMs ?? 120_000;
+      try {
+        const result = asRecord(await bb.sdk.threads.wait({ threadId: input.threadId, timeoutMs }) as unknown);
+        const thread = asRecord(result.thread);
+        return bounded(JSON.stringify({
+          threadId: input.threadId,
+          matched: result.matched ?? true,
+          status: typeof thread.status === "string" ? thread.status : null,
+          title: typeof thread.title === "string" ? thread.title : null,
+          thread: thread.id ? {
+            id: String(thread.id),
+            status: thread.status ?? null,
+            title: thread.title ?? null,
+          } : null,
+        }, null, 2));
+      } catch (error) {
+        const message = messageOf(error);
+        if (/timed?\s*out|timeout/i.test(message)) {
+          throw new Error(`Worker ${input.threadId} did not finish within ${timeoutMs} ms: ${message}. Read progress with aks_worker_output or inspect the thread.`);
+        }
+        throw error;
+      }
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_worker_output",
+    description: "Read the bounded final output of a BB worker thread.",
+    presentation: {
+      label: { pending: "Reading AKS worker output", completed: "Read AKS worker output" },
+    },
+    parameters: z.object({
+      threadId: z.string().trim().min(1).max(512),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_worker_output", ctx);
+      const raw = await bb.sdk.threads.output({ threadId: input.threadId }) as unknown;
+      const response = asRecord(raw);
+      const output = typeof raw === "string" ? raw : typeof response.output === "string" ? response.output : null;
+      return output && output.trim() ? bounded(output) : "No output yet.";
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_worker_send",
+    description: "Send a follow-up message to a BB worker thread through BB messaging (threads.send). Orchestrator mode only.",
+    presentation: {
+      label: { pending: "Messaging AKS worker", completed: "Messaged AKS worker" },
+    },
+    parameters: z.object({
+      threadId: z.string().trim().min(1).max(512),
+      message: z.string().trim().min(1).max(20_000),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_worker_send", ctx);
+      const result = asRecord(await bb.sdk.threads.send({
+        threadId: input.threadId,
+        input: [{ type: "text", text: input.message, mentions: [] }],
+        mode: "auto",
+        senderThreadId: ctx.threadId,
+      } as never) as unknown);
+      const delivery = typeof result.delivery === "string" ? result.delivery : "sent";
+      return `Message sent to worker ${input.threadId} (${delivery}).`;
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_worker_list",
+    description: "List child worker threads of the current AKS orchestrator thread with their AKS role, taskId and status metadata.",
+    presentation: {
+      label: { pending: "Listing AKS workers", completed: "Listed AKS workers" },
+    },
+    parameters: z.object({}),
+    async execute(_input, ctx) {
+      await ensureToolAllowed("aks_worker_list", ctx);
+      const workers = await listWorkerThreads(ctx.threadId, ctx.projectId, ctx.signal);
+      if (!workers.length) return "No worker threads for this thread.";
+      return bounded(workers.map((worker) =>
+        `${worker.threadId} [${worker.status ?? "?"}]${worker.mode ? ` mode=${worker.mode}` : ""}${worker.role ? ` role=${worker.role}` : ""}${worker.taskId ? ` task=${worker.taskId}` : ""}${worker.title ? ` — ${worker.title}` : ""}`).join("\n"));
+    },
+  });
+
+  // --- Dynamic per-thread tools and instructions by AKS mode/role. ---
+  bb.agents.configure((context) => {
+    const state = parseThreadMetadata((context.pluginMetadata ?? {}) as Record<string, unknown>);
+    return {
+      tools: toolsForState(state),
+      skills: [PLUGIN_SKILL_NAME],
+      instructions: instructionsForState(state),
+    };
+  });
+
+  // --- "/aks" or «используй AKS» switches the thread into orchestrator mode. ---
+  bb.experimental_hooks.on("message.dispatch", async (context) => {
+    try {
+      if (context.initiator !== "user") return { action: "proceed" };
+      const text = typeof context.input?.text === "string" ? context.input.text : "";
+      if (!/(?:^|\s)\/aks(?:\s|$)|используй\s+aks\b/iu.test(text)) {
+        return { action: "proceed" };
+      }
+      const threadId = context.thread?.id;
+      if (!threadId) return { action: "proceed" };
+      const meta = await readThreadMetadata(threadId);
+      const state = parseThreadMetadata(meta);
+      if (state.mode !== "orchestrator") {
+        await updateThreadMetadata(threadId, {
+          set: { aksMode: "orchestrator" },
+          ...(meta.aksRole !== undefined ? { remove: ["aksRole"] } : {}),
+        });
+        bb.realtime.publish("aks-thread-state", { threadId, mode: "orchestrator" });
+      }
+      return { action: "proceed" };
+    } catch (error) {
+      bb.log.warn(`AKS mode hook failed: ${messageOf(error)}`);
+      return { action: "proceed" };
+    }
+  });
+
   // --- CLI: bb aks ... ---
 
   const usage = [
@@ -1317,23 +3119,46 @@ export default async function plugin(bb: BbPluginApi) {
     "  bb aks get <id> [--project ID] [--json]",
     "  bb aks forget <id> --expected-revision N [--project ID] [--json]",
     "  bb aks tdd-status <ID> [--project ID] [--json]",
+    "  bb aks task start \"<description>\" [--tags code] [--kind code] [--role R] [--assignee ID] [--task ID] [--require-failing-test] [--require-dor] [--operation-id ID] [--project ID] [--json]",
+    "  bb aks task set-dor <ID> --field F --value V [--operation-id ID] [--project ID] [--json]",
+    "  bb aks task assign <ID> --role R [--assignee ID] [--project ID] [--json]",
+    "  bb aks task verify <ID> [--fail] [--note TEXT] [--expected-revision N] [--operation-id ID] [--json]",
+    "  bb aks task unblock|reopen <ID> [--note TEXT] [--project ID] [--json]",
+    "  bb aks task report <ID> [--force] [--dry-run] [--project ID] [--json]",
+    "  bb aks task list [--status S] [--project ID] [--json]",
+    "  bb aks task show <ID> [--project ID] [--json]",
     "  bb aks task done <ID> [--score N] [--report] [--expected-revision N] [--operation-id ID] [--project ID] [--json]",
+    "  bb aks test record <ID> --name N --status failing|passing [--expected-revision N] [--operation-id ID] [--json]",
+    "  bb aks test repair <ID> [--error TEXT] [--limit N] [--operation-id ID] [--json]",
+    "  bb aks test coverage <ID> --percent N [--operation-id ID] [--json]",
+    "  bb aks test mutation <ID> --score N [--operation-id ID] [--json]",
+    "  bb aks test status <ID> [--json]",
+    "  bb aks retro [--project ID] [--json]",
+    "  bb aks project status [--project ID] [--json]",
+    "  bb aks project rebind --to <aksProjectId> [--external ID] [--dry-run] [--project ID] [--json]",
     "  bb aks skills list [--all] [--json]",
     "  bb aks skills search <query> [--online] [--json]",
     "  bb aks skills get <name> [--json]",
     "  bb aks skills draft --name <slug> --description \"Use when ...\" --body <text> [--json]",
     "  bb aks skills promote|archive <name> [--json]",
     "  bb aks skills sync [--dry-run] [--offline] [--update] [--json]",
+    "  bb aks skills project list [--all] [--json]",
+    "  bb aks skills project draft --name <slug> --description \"Use when ...\" --body <text> [--json]",
+    "  bb aks skills project promote|archive <name> [--json]",
+    "  bb aks skills project sync [--dry-run] [--json]",
   ].join("\n");
 
   const valueOptions = new Set([
     "key", "title", "scope", "type", "domain", "operation-id", "expected-revision",
     "confidence", "limit", "max-tokens", "days", "project", "thread", "id",
     "description", "body", "name", "score", "task",
+    "value", "status", "percent", "error", "note", "to", "external", "server",
+    "kind", "field", "tags", "tag", "role", "assignee",
   ]);
   const booleanOptions = new Set([
     "json", "brief", "replace", "include-proposed", "help",
     "all", "online", "dry-run", "offline", "update", "report",
+    "force", "fail", "require-failing-test", "require-dor",
   ]);
 
   function parseCli(argv: string[]): {
@@ -1381,6 +3206,19 @@ export default async function plugin(bb: BbPluginApi) {
     return parsed;
   }
 
+  function parseNumberOption(values: Record<string, string>, name: string, min: number, max: number): number | undefined {
+    if (values[name] === undefined) return undefined;
+    const parsed = Number(values[name]);
+    if (!Number.isFinite(parsed) || parsed < min || parsed > max) {
+      throw new Error(`--${name} must be a number in ${min}..${max}`);
+    }
+    return parsed;
+  }
+
+  function cliOperationId(values: Record<string, string>): string {
+    return values["operation-id"] ?? randomUUID();
+  }
+
   function cliContext(ctx: PluginCliContext, values: Record<string, string>) {
     return {
       projectId: ctx.projectId ?? values.project ?? null,
@@ -1404,8 +3242,11 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "get", summary: "Read one memory by id", usage: "bb aks get <id> [--json]" },
       { name: "forget", summary: "Soft-delete one memory", usage: "bb aks forget <id> --expected-revision N [--json]" },
       { name: "tdd-status", summary: "Show TDD/DoD status for a task", usage: "bb aks tdd-status <ID> [--json]" },
-      { name: "task", summary: "Close a task through TDD/DoD gates", usage: "bb aks task done <ID> [options]" },
-      { name: "skills", summary: "List, search, read, draft, promote, archive and sync AKS skills", usage: "bb aks skills <list|search|get|draft|promote|archive|sync> [options]" },
+      { name: "task", summary: "Start, assign, inspect, verify, unblock, report and close a task through TDD/DoD gates", usage: "bb aks task <start|assign|set-dor|verify|unblock|reopen|report|list|show|done> [options]" },
+      { name: "test", summary: "Record tests, repairs, coverage, mutation and TDD status", usage: "bb aks test <record|repair|coverage|mutation|status> [options]" },
+      { name: "retro", summary: "Show project quality retrospective", usage: "bb aks retro [--json]" },
+      { name: "project", summary: "Inspect project binding health and rebind to a canonical AKS project", usage: "bb aks project <status|rebind> [options]" },
+      { name: "skills", summary: "List, search, read, draft, promote, archive and sync AKS global or project skills", usage: "bb aks skills <list|search|get|draft|promote|archive|sync|project> [options]" },
     ],
     async run(argv, ctx): Promise<PluginCliResult> {
       const jsonOutput = argv.includes("--json");
@@ -1450,6 +3291,7 @@ export default async function plugin(bb: BbPluginApi) {
                 throw new Error("--confidence must be a number in 0..1");
               }
             }
+            const operationId = cliOperationId(values);
             const input = omitUndefined({
               text,
               key: values.key,
@@ -1459,14 +3301,16 @@ export default async function plugin(bb: BbPluginApi) {
               domain: values.domain,
               replace: flags.has("replace") || undefined,
               expectedRevision,
-              operationId: values["operation-id"] ?? randomUUID(),
+              operationId,
               status: undefined,
               confidence,
             });
             const result = await knowledge({ operation: "remember", input }, context) as Record<string, unknown>;
             return {
               exitCode: 0,
-              stdout: jsonOutput ? json(result) : formatRememberResult(result),
+              stdout: jsonOutput
+                ? json(operationJson(result, operationId))
+                : `${formatRememberResult(result)}\noperationId: ${operationId}`,
             };
           }
           case "recall": {
@@ -1530,27 +3374,259 @@ export default async function plugin(bb: BbPluginApi) {
           }
           case "task": {
             const action = positionals[0];
-            if (action !== "done") throw new Error("task supports only: done <ID> [options]");
-            const taskId = positionals[1] ?? values.task;
-            if (!taskId) throw new Error("task done requires a task id");
-            const score = parseIntOption(values, "score", 0, 10);
-            if (values.score !== undefined && score === undefined) throw new Error("--score must be an integer in 0..10");
+            if (!action) throw new Error("task requires an action: start|set-dor|verify|unblock|reopen|report|list|show|done");
+            const rest = positionals.slice(1);
+            const taskId = rest[0] ?? values.task;
+            const operationId = cliOperationId(values);
             const expectedRevision = parseIntOption(values, "expected-revision", 1, 1_000_000);
-            const input = omitUndefined({
-              taskId,
-              score,
-              report: flags.has("report") || undefined,
-              operationId: values["operation-id"] ?? randomUUID(),
-              expectedRevision,
-            });
-            const result = await knowledge({ operation: "task_done", input }, context) as { task?: { id?: string; status?: string; score?: number | null } };
-            const task = result.task;
-            return {
-              exitCode: 0,
-              stdout: jsonOutput
-                ? json(result)
-                : `Task ${task?.id ?? taskId}: ${task?.status ?? "done"}${task?.score === null || task?.score === undefined ? "" : `, score ${task.score}/10`}`,
-            };
+            if (action === "start") {
+              const description = values.description ?? rest.join(" ").trim();
+              if (!description) throw new Error("task start requires a description");
+              const rawTags = values.tags ?? values.tag;
+              const tags = rawTags ? rawTags.split(/[,\s]+/u).filter(Boolean) : undefined;
+              const input = omitUndefined({
+                description,
+                tags,
+                taskId: values.task,
+                kind: values.kind,
+                role: values.role,
+                assignee: values.assignee,
+                requireFailingTest: flags.has("require-failing-test") || undefined,
+                requireDor: flags.has("require-dor") || undefined,
+                operationId,
+                expectedRevision,
+              });
+              const result = await knowledge({ operation: "task_start", input }, context);
+              return {
+                exitCode: 0,
+                stdout: jsonOutput ? json(operationJson(result, operationId)) : `${formatTaskDetail(result)}\noperationId: ${operationId}`,
+              };
+            }
+            if (action === "assign") {
+              if (!taskId) throw new Error("task assign requires a task id");
+              const role = values.role ?? rest[1];
+              if (!role && !values.assignee) throw new Error("task assign requires --role R (and optional --assignee ID)");
+              const result = await knowledge({
+                operation: "task_assign",
+                input: omitUndefined({
+                  taskId,
+                  role,
+                  assignee: values.assignee,
+                  operationId,
+                  expectedRevision,
+                }),
+              }, context);
+              return {
+                exitCode: 0,
+                stdout: jsonOutput ? json(operationJson(result, operationId)) : `${formatTaskDetail(result)}\noperationId: ${operationId}`,
+              };
+            }
+            if (action === "set-dor") {
+              if (!taskId) throw new Error("task set-dor requires a task id");
+              const field = values.field ?? rest[1];
+              const value = values.value ?? rest.slice(values.field ? 1 : 2).join(" ").trim();
+              if (!field || !value) throw new Error("task set-dor requires --field and --value");
+              const result = await knowledge({
+                operation: "task_set_dor",
+                input: omitUndefined({ taskId, field, value, operationId, expectedRevision }),
+              }, context);
+              return {
+                exitCode: 0,
+                stdout: jsonOutput ? json(operationJson(result, operationId)) : `${formatTaskDetail(result)}\noperationId: ${operationId}`,
+              };
+            }
+            if (action === "verify") {
+              if (!taskId) throw new Error("task verify requires a task id");
+              const result = await knowledge({
+                operation: "task_verify",
+                input: omitUndefined({
+                  taskId,
+                  fail: flags.has("fail") || undefined,
+                  note: values.note,
+                  role: "verifier",
+                  operationId,
+                  expectedRevision,
+                }),
+              }, context);
+              return {
+                exitCode: 0,
+                stdout: jsonOutput ? json(operationJson(result, operationId)) : `${formatTaskDetail(result)}\noperationId: ${operationId}`,
+              };
+            }
+            if (action === "unblock" || action === "reopen") {
+              if (!taskId) throw new Error(`task ${action} requires a task id`);
+              const result = await knowledge({
+                operation: action === "unblock" ? "task_unblock" : "task_reopen",
+                input: omitUndefined({ taskId, note: values.note, operationId, expectedRevision }),
+              }, context);
+              return {
+                exitCode: 0,
+                stdout: jsonOutput ? json(operationJson(result, operationId)) : `${formatTaskDetail(result)}\noperationId: ${operationId}`,
+              };
+            }
+            if (action === "report") {
+              if (!taskId) throw new Error("task report requires a task id");
+              const result = await knowledge({
+                operation: "task_report",
+                input: omitUndefined({
+                  taskId,
+                  force: flags.has("force") || undefined,
+                  dryRun: flags.has("dry-run") || undefined,
+                  operationId,
+                  expectedRevision,
+                }),
+              }, context) as Record<string, unknown>;
+              return {
+                exitCode: 0,
+                stdout: jsonOutput
+                  ? json(operationJson(result, operationId))
+                  : `Report ${String(result.relative ?? result.file ?? taskId)}: ${String(result.action ?? "kept")}${result.dryRun ? " (dry run)" : ""}\noperationId: ${operationId}`,
+              };
+            }
+            if (action === "list") {
+              const result = await knowledge({
+                operation: "task_list",
+                input: omitUndefined({ status: values.status }),
+              }, context);
+              return {
+                exitCode: 0,
+                stdout: jsonOutput ? json(result) : formatTaskList(result),
+              };
+            }
+            if (action === "show") {
+              if (!taskId) throw new Error("task show requires a task id");
+              const result = await knowledge({ operation: "task_get", input: { taskId } }, context);
+              return {
+                exitCode: 0,
+                stdout: jsonOutput ? json(result) : formatTaskDetail(result),
+              };
+            }
+            if (action === "done") {
+              if (!taskId) throw new Error("task done requires a task id");
+              const score = parseIntOption(values, "score", 0, 10);
+              if (values.score !== undefined && score === undefined) throw new Error("--score must be an integer in 0..10");
+              const input = omitUndefined({
+                taskId,
+                score,
+                report: flags.has("report") || undefined,
+                operationId,
+                expectedRevision,
+              });
+              const result = await knowledge({ operation: "task_done", input }, context) as { task?: { id?: string; status?: string; score?: number | null } };
+              const task = result.task;
+              return {
+                exitCode: 0,
+                stdout: jsonOutput
+                  ? json(operationJson(result, operationId))
+                  : `Task ${task?.id ?? taskId}: ${task?.status ?? "done"}${task?.score === null || task?.score === undefined ? "" : `, score ${task.score}/10`}\noperationId: ${operationId}`,
+              };
+            }
+            throw new Error(`Unknown task action: ${action}`);
+          }
+          case "test": {
+            const action = positionals[0];
+            if (!action) throw new Error("test requires an action: record|repair|coverage|mutation|status");
+            const rest = positionals.slice(1);
+            const taskId = rest[0] ?? values.task;
+            const operationId = cliOperationId(values);
+            const expectedRevision = parseIntOption(values, "expected-revision", 1, 1_000_000);
+            if (action === "status") {
+              if (!taskId) throw new Error("test status requires a task id");
+              const result = await knowledge({ operation: "tdd_status", input: { taskId } }, context) as Record<string, unknown>;
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : formatTddStatus(result) };
+            }
+            if (action === "record") {
+              if (!taskId) throw new Error("test record requires a task id");
+              const name = values.name ?? rest[1];
+              const status = values.status ?? rest[2];
+              if (!name || !status) throw new Error("test record requires --name and --status failing|passing");
+              if (status !== "failing" && status !== "passing") throw new Error("--status must be failing or passing");
+              const result = await knowledge({
+                operation: "task_record_test",
+                input: omitUndefined({ taskId, name, status, operationId, expectedRevision }),
+              }, context);
+              return {
+                exitCode: 0,
+                stdout: jsonOutput ? json(operationJson(result, operationId)) : `${formatTaskDetail(result)}\noperationId: ${operationId}`,
+              };
+            }
+            if (action === "repair") {
+              if (!taskId) throw new Error("test repair requires a task id");
+              const limit = parseIntOption(values, "limit", 1, 20);
+              const result = await knowledge({
+                operation: "task_repair",
+                input: omitUndefined({ taskId, error: values.error, limit, operationId, expectedRevision }),
+              }, context);
+              return {
+                exitCode: 0,
+                stdout: jsonOutput ? json(operationJson(result, operationId)) : `${formatTaskDetail(result)}\noperationId: ${operationId}`,
+              };
+            }
+            if (action === "coverage") {
+              if (!taskId) throw new Error("test coverage requires a task id");
+              const percent = parseNumberOption(values, "percent", 0, 100);
+              if (percent === undefined) throw new Error("test coverage requires --percent N");
+              const result = await knowledge({
+                operation: "task_coverage",
+                input: omitUndefined({ taskId, percent, operationId, expectedRevision }),
+              }, context) as Record<string, unknown>;
+              return {
+                exitCode: 0,
+                stdout: jsonOutput
+                  ? json(operationJson(result, operationId))
+                  : `${formatTaskDetail(result)}\ncoverage: ${String(result.coverage_percent ?? percent)}%\noperationId: ${operationId}`,
+              };
+            }
+            if (action === "mutation") {
+              if (!taskId) throw new Error("test mutation requires a task id");
+              const score = parseNumberOption(values, "score", 0, 100);
+              if (score === undefined) throw new Error("test mutation requires --score N");
+              const result = await knowledge({
+                operation: "task_mutation",
+                input: omitUndefined({ taskId, score, operationId, expectedRevision }),
+              }, context) as Record<string, unknown>;
+              return {
+                exitCode: 0,
+                stdout: jsonOutput
+                  ? json(operationJson(result, operationId))
+                  : `${formatTaskDetail(result)}\nmutation: ${String(result.mutation_score ?? score)}\noperationId: ${operationId}`,
+              };
+            }
+            throw new Error(`Unknown test action: ${action}`);
+          }
+          case "retro": {
+            const result = await knowledge({ operation: "retro", input: {} }, context);
+            return { exitCode: 0, stdout: jsonOutput ? json(result) : formatRetro(result) };
+          }
+          case "project": {
+            const action = positionals[0] ?? "status";
+            if (action === "status" || action === "info") {
+              const result = await knowledge({ operation: "project_status", input: {} }, context);
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : formatProjectStatus(result) };
+            }
+            if (action === "rebind") {
+              const external = values.external ?? ctx.projectId ?? values.project ?? null;
+              const projectId = ctx.projectId ?? values.project ?? values.external ?? null;
+              if (!external && !projectId) {
+                throw new Error("project rebind requires project context or --external <id>");
+              }
+              const result = await projectsBindingAction({
+                projectId: projectId ?? undefined,
+                externalProjectId: external ?? undefined,
+                action: "rebind",
+                aksProjectId: values.to,
+                dryRun: flags.has("dry-run"),
+              }, ctx.signal);
+              if (!result.ok) {
+                return {
+                  exitCode: 1,
+                  ...(jsonOutput ? { stdout: json(result) } : {}),
+                  stderr: result.message,
+                };
+              }
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : result.message };
+            }
+            throw new Error(`Unknown project action: ${action}`);
           }
           case "skills": {
             const action = positionals[0] ?? "list";
@@ -1633,6 +3709,62 @@ export default async function plugin(bb: BbPluginApi) {
                   ? json(result)
                   : `Skill ${name}: ${action === "promote" ? "activated" : "archived"}`,
               };
+            }
+            if (action === "project") {
+              const sub = rest[0] ?? "list";
+              const projectArgs = rest.slice(1);
+              if (sub === "list") {
+                const result = await knowledge(
+                  { operation: "project_skills_list", input: { all: flags.has("all") } },
+                  context,
+                ) as { global?: Array<Record<string, unknown>>; project?: Array<Record<string, unknown>>; conflicts?: unknown[] };
+                if (jsonOutput) return { exitCode: 0, stdout: json(result) };
+                const lines = [
+                  ...(result.global ?? []).map((skill) => `[global] ${String(skill.name)} [${String(skill.status)}/${String(skill.origin)}] — ${String(skill.description ?? "")}`),
+                  ...(result.project ?? []).map((skill) => `[project] ${String(skill.name)} [${String(skill.status)}/${String(skill.origin)}] — ${String(skill.description ?? "")}`),
+                ];
+                return { exitCode: 0, stdout: lines.length ? lines.join("\n") : "No skills." };
+              }
+              if (sub === "draft") {
+                const name = values.name ?? projectArgs[0];
+                const description = values.description;
+                const body = values.body;
+                if (!name || !description || !body) {
+                  throw new Error("skills project draft requires --name, --description and --body");
+                }
+                const result = await knowledge(
+                  { operation: "project_skill_draft", input: { name, description, body, source: "bb-cli" } },
+                  context,
+                ) as { skill?: { name?: string }; existed?: boolean };
+                return {
+                  exitCode: 0,
+                  stdout: jsonOutput
+                    ? json(result)
+                    : `Draft project skill ${result.skill?.name ?? name} ${result.existed ? "updated" : "created"}. A person must review and promote it.`,
+                };
+              }
+              if (sub === "promote" || sub === "archive") {
+                const name = values.name ?? projectArgs[0];
+                if (!name) throw new Error(`skills project ${sub} requires a skill name`);
+                const result = await knowledge(
+                  { operation: "project_skill_transition", input: { name, action: sub } },
+                  context,
+                );
+                return {
+                  exitCode: 0,
+                  stdout: jsonOutput
+                    ? json(result)
+                    : `Project skill ${name}: ${sub === "promote" ? "activated" : "archived"}`,
+                };
+              }
+              if (sub === "sync") {
+                const result = await knowledge(
+                  { operation: "project_skills_sync", input: { dryRun: flags.has("dry-run") } },
+                  context,
+                ) as Record<string, unknown>;
+                return { exitCode: 0, stdout: jsonOutput ? json(result) : `Project skills sync: ${String(result.dir ?? "—")}` };
+              }
+              throw new Error(`Unknown skills project action: ${sub}`);
             }
             if (action === "sync") {
               const result = await globalKnowledge(

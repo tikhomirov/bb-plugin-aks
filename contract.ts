@@ -4,8 +4,13 @@ import { z } from "zod";
 const knowledgeRequest = z.object({
   operation: z.enum([
     "status", "dashboard", "remember", "recall", "get", "forget", "history",
-    "tdd_status", "task_done", "task_record_test", "task_repair", "task_verify", "task_coverage", "task_mutation",
+    "tdd_status", "task_done", "task_start", "task_set_dor", "task_record_test",
+    "task_repair", "task_verify", "task_coverage", "task_mutation", "task_unblock",
+    "task_reopen", "task_report", "task_get", "task_list", "task_assign", "retro",
+    "project_status", "project_bind", "project_rebind", "project_resolve",
     "skills_list", "skills_search", "skills_get", "skills_draft", "skills_sync", "skills_transition",
+    "project_skills_list", "project_skill_get", "project_skill_draft", "project_skill_transition",
+    "project_skills_sync",
   ]),
   input: z.record(z.string(), z.unknown()).optional(),
   serverId: z.string().min(1).max(512).optional(),
@@ -15,6 +20,10 @@ const knowledgeRequest = z.object({
   threadId: z.string().max(512).optional(),
   taskId: z.string().max(512).optional(),
   agentId: z.string().max(512).optional(),
+  path: z.string().max(4096).optional(),
+  remote: z.string().max(2048).optional(),
+  code: z.string().max(64).optional(),
+  domains: z.array(z.string().max(120)).optional(),
 }).strict();
 
 const home = z.string().min(1).max(4096).optional();

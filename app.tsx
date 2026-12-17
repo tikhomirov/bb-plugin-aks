@@ -1,10 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { definePluginApp, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import {
+  definePluginApp,
+  experimental_ProviderModelPicker,
+  useBbNavigate,
+  useComposer,
+  useRealtime,
+  useRpc,
+} from "@get-bb/plugin-sdk/app";
+import type { ExperimentalProviderModelPickerValue } from "@get-bb/plugin-sdk/app";
 import type {
   DashboardData,
   PluginSettingsValues,
   rpcContract,
+  ThreadState,
 } from "./server";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -21,6 +30,8 @@ type TabId =
   | "context"
   | "settings";
 
+const ProviderModelPicker = experimental_ProviderModelPicker;
+
 const TABS: Array<{ id: TabId; label: string; icon: string }> = [
   { id: "overview", label: "Обзор", icon: "ChartColumn" },
   { id: "projects", label: "Проекты", icon: "Folder" },
@@ -31,6 +42,13 @@ const TABS: Array<{ id: TabId; label: string; icon: string }> = [
   { id: "context", label: "Контекст", icon: "Layers" },
   { id: "settings", label: "Настройки", icon: "Settings" },
 ];
+
+function tabFromSearch(search?: string): TabId | null {
+  if (!search) return null;
+  const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  const value = params.get("tab");
+  return value && TABS.some((tab) => tab.id === value) ? value as TabId : null;
+}
 
 const TASK_STATUS_LABEL: Record<string, string> = {
   in_progress: "в работе",
@@ -436,12 +454,19 @@ function OverviewTab({
 function ProjectsTab({
   data,
   onShowTasks,
+  onChanged,
 }: {
   data: DashboardData;
   onShowTasks: (projectId: string) => void;
+  onChanged: () => void;
 }) {
+  const rpc = useRpc<typeof rpcContract>();
   const [query, setQuery] = useState("");
   const [onlyActive, setOnlyActive] = useState(true);
+  const [bindingTargets, setBindingTargets] = useState<Record<string, string>>({});
+  const [bindingBusy, setBindingBusy] = useState<string | null>(null);
+  const [bindingNotice, setBindingNotice] = useState<string | null>(null);
+  const [bindingError, setBindingError] = useState<string | null>(null);
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return data.projects.filter((project) => {
@@ -453,6 +478,29 @@ function ProjectsTab({
     });
   }, [data.projects, onlyActive, query]);
   const totalActive = data.projects.filter((project) => project.code || project.memoryCount > 0 || project.taskCount > 0 || project.repoUrl).length;
+  const bindProject = async (project: DashboardData["projects"][number], targetId: string) => {
+    if (!project.bbProjectId || !targetId) return;
+    setBindingBusy(project.id);
+    setBindingNotice(null);
+    setBindingError(null);
+    try {
+      const result = await rpc.call("projects_binding", {
+        action: "rebind",
+        projectId: project.bbProjectId,
+        aksProjectId: targetId,
+      });
+      if (result.ok) {
+        setBindingNotice(result.message || `Проект ${project.name} привязан`);
+        onChanged();
+      } else {
+        setBindingError(result.message || "Не удалось изменить привязку");
+      }
+    } catch (cause) {
+      setBindingError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBindingBusy(null);
+    }
+  };
 
   return (
     <div className="space-y-4">
@@ -466,54 +514,121 @@ function ProjectsTab({
       <p className="text-xs text-muted-foreground">
         Показано {visible.length} из {data.projects.length} · активных {totalActive} (код, память, задачи или репозиторий)
       </p>
+      {bindingNotice ? (
+        <div role="status" className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-700 dark:text-emerald-300">
+          {bindingNotice}
+        </div>
+      ) : null}
+      {bindingError ? (
+        <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+          {bindingError}
+        </div>
+      ) : null}
       {visible.length === 0 ? <EmptyState>Проекты не найдены.</EmptyState> : (
         <ul className="space-y-2">
-          {visible.map((project) => (
-            <li key={project.id} className="rounded-xl border border-border/70 bg-background/40 p-3">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Icon name="Folder" className="size-4 text-muted-foreground" aria-hidden />
-                    <span className="font-medium">{project.name}</span>
-                    {project.code ? <Badge tone="violet">{project.code}</Badge> : null}
-                    {project.bound ? <Badge tone="success">BB проект</Badge> : null}
-                    {project.bbProjectName && project.bbProjectName !== project.name ? (
-                      <Badge tone="neutral">BB: {project.bbProjectName}</Badge>
+          {visible.map((project) => {
+            const health = project.health ?? null;
+            const warnings = health?.warnings ?? [];
+            const candidates = data.projects.filter((item) => item.id !== project.id && (item.code || item.path));
+            const preferred = candidates.find((item) => (
+              (project.path && item.path && item.path === project.path)
+              || item.name.trim().toLowerCase() === project.name.trim().toLowerCase()
+            ));
+            const target = bindingTargets[project.id] ?? preferred?.id ?? candidates[0]?.id ?? "";
+            const showBinding = Boolean(project.bbProjectId && candidates.length && (
+              warnings.length > 0 || !project.bound || health?.duplicate || (health && !health.hasQualityFile)
+            ));
+            return (
+              <li key={project.id} className="rounded-xl border border-border/70 bg-background/40 p-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Icon name="Folder" className="size-4 text-muted-foreground" aria-hidden />
+                      <span className="font-medium">{project.name}</span>
+                      {project.code ? <Badge tone="violet">{project.code}</Badge> : null}
+                      {project.bound ? <Badge tone="success">BB проект</Badge> : null}
+                      {project.bbProjectName && project.bbProjectName !== project.name ? (
+                        <Badge tone="neutral">BB: {project.bbProjectName}</Badge>
+                      ) : null}
+                      {health?.hasQualityFile ? <Badge tone="info">quality.yml</Badge> : null}
+                      {health && !health.hasQualityFile ? <Badge tone="warn">нет quality.yml</Badge> : null}
+                      {health?.duplicate ? <Badge tone="warn">дубль</Badge> : null}
+                    </div>
+                    <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground" title={project.path ?? undefined}>
+                      {project.path ?? project.id}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {project.memoryCount > 0 ? (
+                      <Badge tone="info">память {project.memoryActive}/{project.memoryCount}</Badge>
                     ) : null}
-                  </div>
-                  <div className="mt-1 truncate font-mono text-[11px] text-muted-foreground" title={project.path ?? undefined}>
-                    {project.path ?? project.id}
+                    {Object.entries(project.taskByStatus).map(([status, count]) => (
+                      <Badge key={status} tone={taskTone(status)}>{TASK_STATUS_LABEL[status] ?? status}: {count}</Badge>
+                    ))}
+                    {project.taskCount > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => onShowTasks(project.id)}
+                        className="text-xs text-primary underline-offset-2 hover:underline"
+                      >
+                        задачи ({project.taskCount})
+                      </button>
+                    ) : null}
+                    <RepoLink project={project} />
                   </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {project.memoryCount > 0 ? (
-                    <Badge tone="info">память {project.memoryActive}/{project.memoryCount}</Badge>
-                  ) : null}
-                  {Object.entries(project.taskByStatus).map(([status, count]) => (
-                    <Badge key={status} tone={taskTone(status)}>{TASK_STATUS_LABEL[status] ?? status}: {count}</Badge>
-                  ))}
-                  {project.taskCount > 0 ? (
-                    <button
-                      type="button"
-                      onClick={() => onShowTasks(project.id)}
-                      className="text-xs text-primary underline-offset-2 hover:underline"
+                {health ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <span>path: {health.hasPath ? "есть" : "нет"}</span>
+                    <span>· code: {health.hasCode ? "есть" : "нет"}</span>
+                    <span>· гейты TDD/DoR/DoD: {[
+                      health.gates?.tdd ? "TDD" : null,
+                      health.gates?.dor ? "DoR" : null,
+                      health.gates?.dod ? "DoD" : null,
+                    ].filter(Boolean).join("/") || "нет"}</span>
+                  </div>
+                ) : null}
+                {warnings.length > 0 ? (
+                  <ul role="alert" className="mt-2 space-y-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                    {warnings.map((warning) => <li key={warning}>⚠ {warning}</li>)}
+                  </ul>
+                ) : null}
+                {showBinding ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label={`Привязать ${project.name} к AKS-проекту`}
+                      value={target}
+                      onChange={(event) => setBindingTargets((current) => ({ ...current, [project.id]: event.target.value }))}
+                      className="h-8 rounded-md border border-border bg-background px-2 text-xs"
                     >
-                      задачи ({project.taskCount})
-                    </button>
-                  ) : null}
-                  <RepoLink project={project} />
-                </div>
-              </div>
-              {project.updatedAt ? (
-                <div className="mt-2 flex items-center gap-1 text-[11px] text-muted-foreground">
-                  <Icon name="Clock" className="size-3" aria-hidden />
-                  обновлён {formatDate(project.updatedAt)}
-                  {project.lastMemoryAt ? ` · память ${formatDate(project.lastMemoryAt)}` : ""}
-                  {project.lastTaskAt ? ` · задача ${formatDate(project.lastTaskAt)}` : ""}
-                </div>
-              ) : null}
-            </li>
-          ))}
+                      <option value="">Выберите AKS-проект…</option>
+                      {candidates.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.code ? `${item.code} · ` : ""}{item.name} ({item.id})
+                        </option>
+                      ))}
+                    </select>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={!target || bindingBusy === project.id}
+                      onClick={() => void bindProject(project, target)}
+                    >
+                      {bindingBusy === project.id ? "Привязка…" : "Привязать к AKS"}
+                    </Button>
+                  </div>
+                ) : null}
+                {project.updatedAt ? (
+                  <div className="mt-2 flex items-center gap-1 text-[11px] text-muted-foreground">
+                    <Icon name="Clock" className="size-3" aria-hidden />
+                    обновлён {formatDate(project.updatedAt)}
+                    {project.lastMemoryAt ? ` · память ${formatDate(project.lastMemoryAt)}` : ""}
+                    {project.lastTaskAt ? ` · задача ${formatDate(project.lastTaskAt)}` : ""}
+                  </div>
+                ) : null}
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>
@@ -754,6 +869,11 @@ function SkillsTab({
   const [draftName, setDraftName] = useState("");
   const [draftDescription, setDraftDescription] = useState("");
   const [draftBody, setDraftBody] = useState("");
+  const [projectTarget, setProjectTarget] = useState("");
+  const projectTargets = useMemo(
+    () => data.projects.filter((project) => Boolean(project.bbProjectId)),
+    [data.projects],
+  );
 
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -761,7 +881,8 @@ function SkillsTab({
     return data.skills.filter((skill) =>
       skill.name.toLowerCase().includes(needle)
       || skill.description.toLowerCase().includes(needle)
-      || skill.origin.toLowerCase().includes(needle));
+      || skill.origin.toLowerCase().includes(needle)
+      || (skill.projectName ?? "").toLowerCase().includes(needle));
   }, [data.skills, query]);
 
   const runAction = (key: string, action: Promise<{ ok: boolean; message: string }>, onDone?: () => void) => {
@@ -785,8 +906,28 @@ function SkillsTab({
     runAction("sync", rpc.call("skills_sync", {}));
   };
 
-  const transition = (name: string, action: "promote" | "archive") => {
-    runAction(`${action}:${name}`, rpc.call("skills_transition", { name, action }));
+  const syncProjectSkills = () => {
+    if (!projectTarget) return;
+    runAction("project-sync", rpc.call("project_skills_sync", { projectId: projectTarget }));
+  };
+
+  const transition = (skill: DashboardData["skills"][number], action: "promote" | "archive") => {
+    if (skill.scope === "project") {
+      const projectId = skill.bbProjectId ?? (skill.projectId
+        ? data.projects.find((project) => project.id === skill.projectId)?.bbProjectId
+        : null);
+      if (!projectId) {
+        setError("Проектный навык не привязан к проекту BB: сначала привяжите проект.");
+        return;
+      }
+      runAction(`${action}:${skill.name}`, rpc.call("project_skills_transition", {
+        projectId,
+        name: skill.name,
+        action,
+      }));
+      return;
+    }
+    runAction(`${action}:${skill.name}`, rpc.call("skills_transition", { name: skill.name, action }));
   };
 
   const createDraft = () => {
@@ -817,18 +958,33 @@ function SkillsTab({
           <Icon name={busy === "sync" ? "Spinner" : "RotateCcw"} className={cn("mr-1.5 size-4", busy === "sync" && "animate-spin")} aria-hidden />
           Синхронизировать источники
         </Button>
+        <select
+          aria-label="Проект для синхронизации проектных навыков"
+          value={projectTarget}
+          onChange={(event) => setProjectTarget(event.target.value)}
+          className="h-8 max-w-[220px] rounded-md border border-input bg-background px-2 text-xs"
+        >
+          <option value="">Проект…</option>
+          {projectTargets.map((project) => (
+            <option key={project.id} value={project.bbProjectId ?? ""}>{project.name}</option>
+          ))}
+        </select>
+        <Button variant="outline" size="sm" onClick={syncProjectSkills} disabled={busy !== null || !projectTarget}>
+          <Icon name={busy === "project-sync" ? "Spinner" : "RotateCcw"} className={cn("mr-1.5 size-4", busy === "project-sync" && "animate-spin")} aria-hidden />
+          Синхронизировать проектные
+        </Button>
         <Button variant="outline" size="sm" onClick={() => setDraftOpen((open) => !open)}>
           <Icon name="Sparkles" className="mr-1.5 size-4" aria-hidden />
-          Новый черновик
+          Новый глобальный черновик
         </Button>
         {message ? <span className="text-xs text-emerald-600 dark:text-emerald-400">{message}</span> : null}
         {error ? <span role="alert" className="text-xs text-destructive">{error}</span> : null}
       </div>
       {draftOpen ? (
         <section className="rounded-xl border border-border/80 bg-background/40 p-4">
-          <h3 className="text-sm font-semibold">Черновик навыка</h3>
+          <h3 className="text-sm font-semibold">Черновик глобального навыка</h3>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            Черновик не виден агентам, пока вы не активируете его. Описание должно начинаться с «Use when …» или «Используй …».
+            Глобальные навыки управляются человеком; агент не может их менять. Черновик не виден агентам, пока вы не активируете его. Описание должно начинаться с «Use when …» или «Используй …».
           </p>
           <div className="mt-3 grid gap-3 md:grid-cols-2">
             <div>
@@ -888,8 +1044,11 @@ function SkillsTab({
                     <Badge tone={skill.status === "active" ? "success" : skill.status === "draft" ? "warn" : "neutral"}>
                       {skill.status}
                     </Badge>
-                    <Badge tone="neutral">{skill.scope}</Badge>
+                    <Badge tone={skill.scope === "project" ? "violet" : "neutral"}>
+                      {skill.scope === "project" ? "project" : "global"}
+                    </Badge>
                     <Badge tone="info">{skill.origin}</Badge>
+                    {skill.projectName ? <Badge tone="neutral">{skill.projectName}</Badge> : null}
                   </div>
                   {skill.description && skill.description !== ">-" ? (
                     <p className="mt-1.5 break-words text-sm text-muted-foreground">{skill.description}</p>
@@ -906,7 +1065,7 @@ function SkillsTab({
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={() => transition(skill.name, "promote")}
+                      onClick={() => transition(skill, "promote")}
                       disabled={busy !== null}
                     >
                       {busy === `promote:${skill.name}` ? "Активация…" : "Активировать"}
@@ -916,7 +1075,7 @@ function SkillsTab({
                     <Button
                       variant="ghost"
                       size="sm"
-                      onClick={() => transition(skill.name, "archive")}
+                      onClick={() => transition(skill, "archive")}
                       disabled={busy !== null}
                     >
                       В архив
@@ -963,7 +1122,7 @@ function ContextTab({ data }: { data: DashboardData }) {
         <div className="grid gap-4 md:grid-cols-2">
           <dl className="grid grid-cols-[180px_minmax(0,1fr)] gap-x-3 gap-y-2 text-sm">
             <dt className="text-muted-foreground">Инструментов</dt>
-            <dd>{context.toolCount}: aks_recall, aks_remember, aks_get, aks_history, aks_skills</dd>
+            <dd>{context.toolCount}{context.toolNames?.length ? `: ${context.toolNames.join(", ")}` : ""}</dd>
             <dt className="text-muted-foreground">Инструкции инструментов</dt>
             <dd>{formatNumber(context.toolInstructionsChars)} симв. ≈ {formatNumber(context.toolInstructionsTokens)} токенов</dd>
             <dt className="text-muted-foreground">Каталог навыков</dt>
@@ -983,6 +1142,24 @@ function ContextTab({ data }: { data: DashboardData }) {
           </dl>
         </div>
       </SectionCard>
+      {context.modes ? (
+        <SectionCard
+          title="Наборы инструментов по режимам"
+          hint="configure() выдаёт треду только инструменты и инструкции его режима/роли"
+        >
+          <div className="grid gap-3 md:grid-cols-2">
+            {Object.entries(context.modes).map(([key, mode]) => (
+              <div key={key} className="rounded-lg border border-border/70 bg-background/30 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono text-xs font-medium">{key}</span>
+                  <Badge tone="neutral">{mode.toolCount} инстр. · ≈{formatNumber(mode.instructionsTokens)} ток.</Badge>
+                </div>
+                <p className="mt-1.5 break-words text-[11px] text-muted-foreground">{mode.tools.join(", ")}</p>
+              </div>
+            ))}
+          </div>
+        </SectionCard>
+      ) : null}
       <SectionCard title="Конфигурация AKS" hint="Путь и бюджеты из ~/.config/aks/config.json">
         <dl className="grid gap-2 text-sm sm:grid-cols-2">
           <div><dt className="text-xs text-muted-foreground">AKS_HOME (узлы памяти)</dt><dd className="font-mono text-xs break-all">{data.storage.memoryDb}</dd></div>
@@ -1143,9 +1320,14 @@ function SettingsTab({
   );
 }
 
-function AKSApp() {
+function AKSApp({ experimental_search }: { subPath?: string; experimental_search?: string } = {}) {
   const rpc = useRpc<typeof rpcContract>();
-  const [tab, setTab] = useState<TabId>("overview");
+  const [tab, setTab] = useState<TabId>(() => tabFromSearch(experimental_search) ?? "overview");
+
+  useEffect(() => {
+    const next = tabFromSearch(experimental_search);
+    if (next) setTab(next);
+  }, [experimental_search]);
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -1334,6 +1516,7 @@ function AKSApp() {
                     setTaskProjectId(projectId);
                     setTab("tasks");
                   }}
+                  onChanged={() => { void load({ silent: true }); }}
                 />
               ) : null}
               {tab === "tasks" ? <TasksTab data={data} initialProjectId={taskProjectId} /> : null}
@@ -1357,6 +1540,366 @@ function AKSApp() {
   );
 }
 
+function executionLabel(execution: {
+  providerId?: string | null;
+  model?: string | null;
+  reasoningLevel?: string | null;
+  serviceTier?: string | null;
+} | null): string {
+  if (!execution) return "по умолчанию BB";
+  const parts = [execution.providerId, execution.model, execution.reasoningLevel, execution.serviceTier]
+    .filter((value): value is string => Boolean(value));
+  return parts.length ? parts.join(" · ") : "по умолчанию BB";
+}
+
+function AksComposerAction() {
+  const composer = useComposer();
+  const rpc = useRpc<typeof rpcContract>();
+  const scope = composer.scope;
+  const threadId = scope.kind === "thread" || scope.kind === "queued-message"
+    ? scope.threadId
+    : null;
+  const [mode, setMode] = useState<string>("off");
+  const [role, setRole] = useState<string | null>(null);
+
+  const load = useCallback(() => {
+    if (!threadId) return;
+    rpc.call("aks_thread_state", { threadId }).then((state) => {
+      setMode(state.mode);
+      setRole(state.role);
+    }, () => { /* mode indicator is best effort */ });
+  }, [rpc, threadId]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  useRealtime("aks-thread-state", () => {
+    load();
+  });
+
+  const active = mode === "orchestrator" || mode === "worker";
+  const label = mode === "worker"
+    ? `AKS: ${role ?? "worker"}`
+    : active
+      ? "AKS вкл"
+      : "AKS";
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      aria-label={active ? `AKS включён (${mode}${role ? `: ${role}` : ""})` : "AKS: выключен"}
+      title={active
+        ? `AKS включён: режим ${mode}${role ? `, роль ${role}` : ""}. Открыть панель AKS.`
+        : "Открыть панель AKS и включить режим оркестратора"}
+      className={cn(
+        "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors",
+        active
+          ? "border-violet-500/40 bg-violet-500/10 text-violet-600 hover:bg-violet-500/15 dark:text-violet-300"
+          : "border-border bg-background/60 text-muted-foreground hover:border-primary/40 hover:text-foreground",
+      )}
+      onClick={() => {
+        composer.experimental_openPopup("aks-panel");
+      }}
+    >
+      <span className={cn("size-1.5 rounded-full", active ? "bg-violet-500" : "bg-muted-foreground/50")} />
+      {label}
+    </button>
+  );
+}
+
+function AksPanel() {
+  const composer = useComposer();
+  const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
+  const scope = composer.scope;
+  const threadId = scope.kind === "thread" || scope.kind === "queued-message"
+    ? scope.threadId
+    : null;
+  const [state, setState] = useState<ThreadState | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const load = useCallback(() => {
+    if (!threadId) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    rpc.call("aks_thread_state", { threadId }).then((next) => {
+      setState(next);
+      setError(null);
+    }, (cause: unknown) => {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }).finally(() => setLoading(false));
+  }, [rpc, threadId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useRealtime("aks-thread-state", () => {
+    void load();
+  });
+
+  if (!threadId) {
+    return (
+      <div className="p-4 text-sm text-muted-foreground">
+        Откройте тред в проекте, чтобы включить AKS и настроить исполнителя.
+      </div>
+    );
+  }
+
+  const active = state?.mode === "orchestrator" || state?.mode === "worker";
+  const toggleMode = () => {
+    const nextMode = active ? "off" : "orchestrator";
+    setBusy(true);
+    setNotice(null);
+    setError(null);
+    rpc.call("aks_thread_mode", { threadId, mode: nextMode }).then((result) => {
+      setState(result.state);
+      setNotice(nextMode === "off" ? "AKS выключен для этого треда" : "AKS включён: режим оркестратора");
+    }, (cause: unknown) => {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }).finally(() => setBusy(false));
+  };
+
+  const saveExecution = (value: ExperimentalProviderModelPickerValue) => {
+    setBusy(true);
+    setNotice(null);
+    setError(null);
+    rpc.call("aks_worker_execution", {
+      threadId,
+      providerId: value.providerId,
+      model: value.model,
+      reasoningLevel: value.reasoningLevel,
+      ...(value.serviceTier ? { serviceTier: value.serviceTier } : {}),
+    }).then((result) => {
+      setState((current) => current ? {
+        ...current,
+        executionDefaults: result.executionDefaults,
+        currentExecution: result.currentExecution,
+      } : current);
+      setNotice("Настройки исполнителя worker сохранены");
+    }, (cause: unknown) => {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }).finally(() => setBusy(false));
+  };
+
+  const syncProjectSkills = () => {
+    if (!state?.project?.id) return;
+    setBusy(true);
+    setNotice(null);
+    setError(null);
+    rpc.call("project_skills_sync", { projectId: state.project.id }).then((result) => {
+      if (result.ok) setNotice(result.message);
+      else setError(result.message);
+    }, (cause: unknown) => {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }).finally(() => setBusy(false));
+  };
+
+  const openMemory = (search?: string) => {
+    navigate.toPluginPanel("status", search ? { experimental_search: search } : undefined);
+    composer.experimental_closePopup();
+  };
+
+  const pickerSource = state?.executionDefaults ?? state?.currentExecution ?? null;
+  const pickerValue: ExperimentalProviderModelPickerValue | null = pickerSource
+    && pickerSource.providerId
+    && pickerSource.model
+    && pickerSource.reasoningLevel
+    ? {
+        providerId: pickerSource.providerId,
+        model: pickerSource.model,
+        reasoningLevel: pickerSource.reasoningLevel,
+        ...(pickerSource.serviceTier ? { serviceTier: pickerSource.serviceTier } : {}),
+      }
+    : null;
+  const projectRouting = state?.project?.id
+    ? { kind: "project" as const, projectId: state.project.id }
+    : undefined;
+  const quality = state?.project?.quality ?? null;
+  const gates = quality?.gates ?? {};
+  const warnings = quality?.warnings ?? [];
+
+  return (
+    <div className="w-[min(92vw,460px)] space-y-3 p-4 text-sm">
+      <header className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Icon name="Brain" className="size-4 text-muted-foreground" aria-hidden />
+            <span className="font-semibold">AKS</span>
+            <Badge tone={active ? "violet" : "neutral"}>{state?.mode ?? "…"}</Badge>
+            {state?.role ? <Badge tone="info">{state.role}</Badge> : null}
+            {state?.taskId ? <Badge tone="success">{state.taskId}</Badge> : null}
+          </div>
+          <p className="mt-1 text-xs text-muted-foreground">
+            {state?.mode === "orchestrator"
+              ? "Режим оркестратора: задачи, ворота, проектные навыки и worker-треды BB"
+              : state?.mode === "worker"
+                ? "Worker-тред создан оркестратором; роль и задача заданы в metadata"
+                : "Обычный BB-агент: доступна только память AKS, задачи и ворота не создаются"}
+          </p>
+        </div>
+        <Button variant="ghost" size="sm" onClick={() => composer.experimental_closePopup()}>
+          Закрыть
+        </Button>
+      </header>
+
+      {error ? (
+        <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          {error}
+        </div>
+      ) : null}
+      {notice ? (
+        <div role="status" className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+          {notice}
+        </div>
+      ) : null}
+
+      <section className="rounded-lg border border-border/70 bg-background/40 p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Режим треда</span>
+          <Button variant={active ? "outline" : "default"} size="sm" onClick={toggleMode} disabled={busy || loading}>
+            {active ? "Выключить AKS" : "Включить AKS"}
+          </Button>
+        </div>
+        {loading && !state ? <p className="mt-1 text-xs text-muted-foreground">Загрузка состояния…</p> : null}
+        {state?.mode === "worker" ? (
+          <p className="mt-1 text-xs text-muted-foreground">
+            Режим worker задаёт оркестратор через aks_spawn_worker; выключение вернёт тред в обычный режим.
+          </p>
+        ) : null}
+      </section>
+
+      <section className="rounded-lg border border-border/70 bg-background/40 p-3">
+        <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Проект</div>
+        {state?.project ? (
+          <div className="mt-1.5 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-medium">{state.project.name}</span>
+              {state.project.code ? <Badge tone="violet">{state.project.code}</Badge> : null}
+              {quality?.hasQualityFile ? <Badge tone="info">quality.yml</Badge> : <Badge tone="warn">нет quality.yml</Badge>}
+            </div>
+            <div className="truncate font-mono text-[11px] text-muted-foreground" title={state.project.path ?? undefined}>
+              {state.project.path ?? state.project.id}
+            </div>
+            <div className="text-[11px] text-muted-foreground">
+              Гейты: TDD={gates.tdd ? "да" : "нет"} · DoR={gates.dor ? "да" : "нет"} · DoD={gates.dod ? "да" : "нет"}
+            </div>
+            {warnings.length > 0 ? (
+              <ul className="space-y-0.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                {warnings.slice(0, 3).map((warning) => <li key={warning}>⚠ {warning}</li>)}
+              </ul>
+            ) : null}
+            <Button variant="outline" size="sm" onClick={syncProjectSkills} disabled={busy}>
+              Синхронизировать навыки проекта
+            </Button>
+          </div>
+        ) : (
+          <p className="mt-1 text-xs text-muted-foreground">
+            Проект не определён или AKS ещё не готов. Откройте тред в проекте и проверьте привязку.
+          </p>
+        )}
+      </section>
+
+      <section className="rounded-lg border border-border/70 bg-background/40 p-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Активные задачи</span>
+          <Button variant="ghost" size="sm" onClick={() => openMemory("tab=tasks")}>Задачи / Retro</Button>
+        </div>
+        {state?.activeTasks?.length ? (
+          <ul className="mt-1.5 space-y-1.5">
+            {state.activeTasks.slice(0, 8).map((task) => (
+              <li key={task.id} className="rounded-md border border-border/60 bg-background/30 px-2 py-1.5 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-mono text-muted-foreground">{task.id}</span>
+                  <Badge tone={taskTone(task.status)}>{TASK_STATUS_LABEL[task.status] ?? task.status}</Badge>
+                  {task.role ? <Badge tone="info">{task.role}</Badge> : null}
+                  {task.assignee ? <Badge tone="neutral">{task.assignee}</Badge> : null}
+                </div>
+                <div className="mt-0.5 line-clamp-2">{task.description}</div>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="mt-1 text-xs text-muted-foreground">Активных задач нет.</p>
+        )}
+      </section>
+
+      <section className="rounded-lg border border-border/70 bg-background/40 p-3">
+        <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Дочерние worker-треды</div>
+        {state?.workerThreads?.length ? (
+          <ul className="mt-1.5 space-y-1.5">
+            {state.workerThreads.slice(0, 10).map((worker) => (
+              <li key={worker.threadId}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigate.toThread(worker.threadId);
+                    composer.experimental_closePopup();
+                  }}
+                  className="w-full rounded-md border border-border/60 bg-background/30 px-2 py-1.5 text-left text-xs transition-colors hover:border-primary/40"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono text-muted-foreground">{worker.threadId}</span>
+                    {worker.role ? <Badge tone="info">{worker.role}</Badge> : null}
+                    {worker.status ? <Badge tone="neutral">{worker.status}</Badge> : null}
+                    {worker.taskId ? <Badge tone="violet">{worker.taskId}</Badge> : null}
+                  </div>
+                  {worker.title ? <div className="mt-0.5 line-clamp-1">{worker.title}</div> : null}
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="mt-1 text-xs text-muted-foreground">Дочерних worker-тредов нет.</p>
+        )}
+      </section>
+
+      <section className="rounded-lg border border-border/70 bg-background/40 p-3">
+        <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Исполнитель worker</div>
+        <p className="mt-1 text-[11px] text-muted-foreground">
+          {state?.executionDefaults
+            ? `Сохранено: ${executionLabel(state.executionDefaults)}`
+            : state?.currentExecution
+              ? `Текущие настройки BB: ${executionLabel(state.currentExecution)}`
+              : "По умолчанию BB: provider/model выберет BB"}
+        </p>
+        {pickerValue ? (
+          <div className="mt-2">
+            <ProviderModelPicker
+              value={pickerValue}
+              onChange={saveExecution}
+              routing={projectRouting}
+            />
+          </div>
+        ) : (
+          <p className="mt-2 text-xs text-muted-foreground">
+            По умолчанию BB — выбранная модель появится, когда BB определит текущие параметры треда.
+          </p>
+        )}
+      </section>
+
+      <section className="rounded-lg border border-border/70 bg-background/40 p-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Операции</span>
+          <Button variant="outline" size="sm" onClick={() => openMemory()}>Открыть AKS Memory</Button>
+        </div>
+        <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[11px] text-muted-foreground">
+          <li>Уточнить задачу через grill-me, затем aks_task_start и DoR</li>
+          <li>RED — worker test-writer, GREEN — implementer, проверка — verifier</li>
+          <li>Worker-треды создаются только через aks_spawn_worker в BB</li>
+          <li>Финал: отчёт Reports/&lt;ID&gt;.md, aks_task_done после ворот, aks_retro</li>
+        </ul>
+      </section>
+    </div>
+  );
+}
+
 export default definePluginApp((app) => {
   app.slots.navPanel({
     id: "aks-status",
@@ -1364,5 +1907,13 @@ export default definePluginApp((app) => {
     icon: "Brain",
     path: "status",
     component: AKSApp,
+  });
+  app.composer.customize({
+    id: "aks-workflow",
+    scopes: ["thread"],
+    actions: [{ id: "aks", component: AksComposerAction }],
+    experimental_popups: [
+      { id: "aks-panel", label: "AKS", component: AksPanel },
+    ],
   });
 });
