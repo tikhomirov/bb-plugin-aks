@@ -256,25 +256,29 @@ const workerExecutionSchema = z.object({
   serviceTier: z.string().optional(),
 }).strict();
 
+export const projectStateSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  aksProjectId: z.string().nullable().optional(),
+  code: z.string().nullable().optional(),
+  path: z.string().nullable().optional(),
+  quality: z.object({
+    hasQualityFile: z.boolean().optional(),
+    qualityFile: z.string().nullable().optional(),
+    adopted: z.boolean().optional(),
+    gates: z.record(z.string(), z.unknown()).optional(),
+    warnings: z.array(z.string()).optional(),
+  }).nullable().optional(),
+});
+
+export type ProjectState = z.infer<typeof projectStateSchema>;
+
 export const threadStateSchema = z.object({
   threadId: z.string(),
   mode: z.enum(["off", "orchestrator", "worker"]),
   role: z.string().nullable(),
   taskId: z.string().nullable(),
-  project: z.object({
-    id: z.string(),
-    name: z.string(),
-    aksProjectId: z.string().nullable().optional(),
-    code: z.string().nullable().optional(),
-    path: z.string().nullable().optional(),
-    quality: z.object({
-      hasQualityFile: z.boolean().optional(),
-      qualityFile: z.string().nullable().optional(),
-      adopted: z.boolean().optional(),
-      gates: z.record(z.string(), z.unknown()).optional(),
-      warnings: z.array(z.string()).optional(),
-    }).nullable().optional(),
-  }).nullable(),
+  project: projectStateSchema.nullable(),
   activeTasks: z.array(z.object({
     id: z.string(),
     description: z.string(),
@@ -374,6 +378,12 @@ export const rpcContract = defineRpcContract({
       threadId: z.string().trim().min(1).max(512),
     }).strict(),
     output: threadStateSchema,
+  },
+  project_state: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(512),
+    }).strict(),
+    output: projectStateSchema,
   },
   aks_thread_mode: {
     input: z.object({
@@ -1111,6 +1121,19 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
+  async function threadWorkspacePath(threadId?: string | null): Promise<string | undefined> {
+    if (!threadId) return undefined;
+    try {
+      const thread = asRecord(await bb.sdk.threads.get({ threadId }) as unknown);
+      const environmentId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
+      if (!environmentId) return undefined;
+      const environment = asRecord(await bb.sdk.environments.get({ environmentId }) as unknown);
+      return normalizePath(environment.path) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   function normalizeBbProjectList(raw: unknown[]) {
     return raw
       .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
@@ -1712,6 +1735,7 @@ export default async function plugin(bb: BbPluginApi) {
     ]);
     if (!config.serverId) throw new Error("BB server identity is unavailable");
     const threadId = context.threadId ?? undefined;
+    const workspacePath = await threadWorkspacePath(threadId);
     let taskId = context.taskId;
     if (!taskId && threadId && String((request.input as Record<string, unknown> | undefined)?.scope ?? "").split(",").includes("task")) {
       const metadata = await bb.sdk.threads.getPluginMetadata({ threadId }) as Record<string, unknown>;
@@ -1731,6 +1755,7 @@ export default async function plugin(bb: BbPluginApi) {
           code: project.code ?? request.code,
           domains: project.domains ?? request.domains,
           aksProjectId: request.aksProjectId ?? project.aksProjectId,
+          workspacePath,
           threadId,
           taskId,
         }),
@@ -1824,6 +1849,43 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  async function buildProjectState(projectId: string, threadId?: string | null, signal?: AbortSignal): Promise<ProjectState> {
+    let project: ProjectState = { id: projectId, name: projectId, path: null };
+    try {
+      const contextProject = await bbProjectContext(projectId);
+      project = {
+        id: projectId,
+        name: contextProject.name,
+        path: contextProject.path ?? null,
+      };
+    } catch { /* project lookup is best effort */ }
+    try {
+      const statusResult = await knowledge(
+        { operation: "project_status", input: {} },
+        { projectId, threadId, signal },
+      );
+      const statusObj = asRecord(statusResult);
+      const hostProject = asRecord(statusObj.project);
+      const health = asRecord(statusObj.health);
+      return {
+        ...project,
+        name: typeof hostProject.name === "string" && hostProject.name ? hostProject.name : project.name,
+        aksProjectId: typeof hostProject.id === "string" ? hostProject.id : null,
+        code: typeof hostProject.code === "string" ? hostProject.code : null,
+        path: typeof hostProject.path === "string" ? hostProject.path : project.path,
+        quality: {
+          hasQualityFile: Boolean(health.hasQualityFile),
+          qualityFile: typeof health.qualityFile === "string" ? health.qualityFile : null,
+          adopted: Boolean(health.adopted),
+          gates: asRecord(health.gates) as Record<string, unknown>,
+          warnings: Array.isArray(health.warnings) ? health.warnings.map(String) : [],
+        },
+      };
+    } catch {
+      return project;
+    }
+  }
+
   async function buildThreadState(threadId: string, signal?: AbortSignal): Promise<z.infer<typeof threadStateSchema>> {
     const meta = await readThreadMetadata(threadId);
     const state = parseThreadMetadata(meta);
@@ -1836,42 +1898,18 @@ export default async function plugin(bb: BbPluginApi) {
     let project: z.infer<typeof threadStateSchema>["project"] = null;
     let activeTasks: z.infer<typeof threadStateSchema>["activeTasks"] = [];
     if (projectId) {
-      try {
-        const contextProject = await bbProjectContext(projectId);
-        project = {
-          id: projectId,
-          name: contextProject.name,
-          path: contextProject.path ?? null,
-        };
-      } catch {
-        project = { id: projectId, name: projectId, path: null };
-      }
-      try {
-        const [statusResult, tasksResult] = await Promise.all([
-          knowledge({ operation: "project_status", input: {} }, { projectId, threadId, signal }),
-          knowledge({ operation: "task_list", input: {} }, { projectId, threadId, signal }),
-        ]);
-        const statusObj = asRecord(statusResult);
-        const hostProject = asRecord(statusObj.project);
-        const health = asRecord(statusObj.health);
-        project = {
-          ...(project ?? { id: projectId, name: projectId, path: null }),
-          name: typeof hostProject.name === "string" && hostProject.name ? hostProject.name : (project?.name ?? projectId),
-          aksProjectId: typeof hostProject.id === "string" ? hostProject.id : null,
-          code: typeof hostProject.code === "string" ? hostProject.code : null,
-          path: typeof hostProject.path === "string" ? hostProject.path : (project?.path ?? null),
-          quality: {
-            hasQualityFile: Boolean(health.hasQualityFile),
-            qualityFile: typeof health.qualityFile === "string" ? health.qualityFile : null,
-            adopted: Boolean(health.adopted),
-            gates: asRecord(health.gates) as Record<string, unknown>,
-            warnings: Array.isArray(health.warnings) ? health.warnings.map(String) : [],
-          },
-        };
-        const taskRows = Array.isArray(tasksResult)
-          ? tasksResult
-          : Array.isArray(asRecord(tasksResult).tasks)
-            ? asRecord(tasksResult).tasks as unknown[]
+      const [projectResult, tasksResult] = await Promise.allSettled([
+        buildProjectState(projectId, threadId, signal),
+        knowledge({ operation: "task_list", input: {} }, { projectId, threadId, signal }),
+      ]);
+      project = projectResult.status === "fulfilled"
+        ? projectResult.value
+        : { id: projectId, name: projectId, path: null };
+      if (tasksResult.status === "fulfilled") {
+        const taskRows = Array.isArray(tasksResult.value)
+          ? tasksResult.value
+          : Array.isArray(asRecord(tasksResult.value).tasks)
+            ? asRecord(tasksResult.value).tasks as unknown[]
             : [];
         activeTasks = taskRows
           .map((row) => asRecord(row))
@@ -1883,7 +1921,7 @@ export default async function plugin(bb: BbPluginApi) {
             role: typeof row.role === "string" ? row.role : null,
             assignee: typeof row.assignee === "string" ? row.assignee : null,
           }));
-      } catch { /* project status is supplementary */ }
+      }
     }
     const workerThreads = await listWorkerThreads(threadId, projectId, signal);
     const currentExecution = await currentExecutionFor(threadId);
@@ -2034,6 +2072,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
     },
     aks_thread_state: async (input, context) => buildThreadState(input.threadId, context?.experimental_signal),
+    project_state: async (input, context) => buildProjectState(input.projectId, context?.experimental_signal),
     aks_thread_mode: async (input, context) => {
       const set: Record<string, unknown> = { aksMode: input.mode };
       const remove: string[] = [];

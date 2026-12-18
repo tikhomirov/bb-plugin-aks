@@ -21,6 +21,7 @@ async function setup(options: {
   prompts?: unknown[];
   threadProjectId?: string;
   threadEnvironmentId?: string | null;
+  environmentPaths?: Record<string, string>;
   threadMetadata?: Record<string, Record<string, unknown>>;
   threads?: {
     get?: (args: any) => unknown;
@@ -95,6 +96,12 @@ async function setup(options: {
         list: async () => ({
           entries: options.prompts ?? [],
           nextCursor: null,
+        }),
+      },
+      environments: {
+        get: async ({ environmentId }: { environmentId: string }) => ({
+          id: environmentId,
+          path: options.environmentPaths?.[environmentId] ?? null,
         }),
       },
       threads: {
@@ -937,6 +944,42 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     expect(String(result)).toContain("AKS adopted in ADO");
     expect(String(result)).toContain("quality.yml");
     expect(String(result)).toContain("gates: TDD=");
+  });
+
+  it("uses the thread workspace path for reports while keeping the canonical binding", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-workspace-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const checkout = await createWorkspace(tempRoot, "checkout");
+    const worktree = await createWorkspace(tempRoot, "worktree");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_ws", name: "Workspace BB", sources: [{ path: checkout }] }],
+      threadEnvironmentId: "env_ws",
+      environmentPaths: { env_ws: worktree },
+    });
+    ctx.setThreadMode("thr_ws", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_ws", name: "Workspace", path: checkout, code: "WSP" });
+    let callSequence = 0;
+    const context = {
+      projectId: "proj_ws",
+      threadId: "thr_ws",
+      get callId() {
+        callSequence += 1;
+        return `ws-call-${callSequence}`;
+      },
+    };
+
+    const started = await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Workspace task", tags: ["docs"] },
+      context,
+    );
+    expect(String(started)).toContain("WSP-1");
+    await ctx.harness.behavior.callAgentTool("aks_task_report", { taskId: "WSP-1" }, context);
+
+    expect(await readFile(join(worktree, "Reports", "WSP-1.md"), "utf8")).toContain("# WSP-1");
+    await expect(readFile(join(checkout, "Reports", "WSP-1.md"), "utf8")).rejects.toThrow();
+    expect(bindingFor(ctx.root, "proj_ws")?.project_id).toBe("p_ws");
   });
 
   it("reports a pathless binding clearly and refuses gated task operations", async () => {

@@ -69,6 +69,8 @@ export interface KnowledgeRequest {
   taskId?: string;
   agentId?: string;
   path?: string;
+  /** File root of the thread environment (worktree/personal folder); identity stays with the binding. */
+  workspacePath?: string;
   remote?: string;
   code?: string;
   domains?: string[];

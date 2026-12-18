@@ -21,6 +21,7 @@ const knowledgeRequest = z.object({
   taskId: z.string().max(512).optional(),
   agentId: z.string().max(512).optional(),
   path: z.string().max(4096).optional(),
+  workspacePath: z.string().max(4096).optional(),
   remote: z.string().max(2048).optional(),
   code: z.string().max(64).optional(),
   domains: z.array(z.string().max(120)).optional(),

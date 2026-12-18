@@ -354,6 +354,51 @@ describe("AKS Memory page", () => {
     slot.lifecycle.unmount();
   });
 
+  it("renders and filters the tasks tab", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const first = { ...base.tasks[0]!, id: "DEM-1", description: "First task", status: "done", score: 9 };
+    const second = {
+      ...base.tasks[0]!,
+      id: "OTH-2",
+      projectId: "p_other",
+      projectName: "Other",
+      description: "Second task",
+      status: "in_progress",
+      score: null,
+    };
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: {
+          dashboard: () => dashboard({ tasks: [first, second] }),
+          settings_update: vi.fn(),
+          activation_refresh: () => base.activation,
+          skills_sync: vi.fn(),
+          projects_binding: vi.fn(),
+        },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    await slot.findByText("AKS Memory");
+    fireEvent.click(slot.getByRole("tab", { name: /Задачи/ }));
+    await slot.findByText("First task");
+    expect(slot.getByText("Second task")).toBeTruthy();
+
+    fireEvent.change(slot.getByLabelText("Фильтр по статусу"), { target: { value: "in_progress" } });
+    await vi.waitFor(() => expect(slot.queryByText("First task")).toBeNull());
+    expect(slot.getByText("Second task")).toBeTruthy();
+
+    fireEvent.change(slot.getByLabelText("Фильтр по проекту"), { target: { value: "p_other" } });
+    expect(slot.getByText("Second task")).toBeTruthy();
+
+    fireEvent.change(slot.getByPlaceholderText("Поиск по задачам"), { target: { value: "nothing" } });
+    await slot.findByText("Задачи не найдены.");
+    slot.lifecycle.unmount();
+  });
+
   it("shows project skill scope/projectName and syncs/transitions project skills through RPC", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const base = dashboard();
@@ -421,8 +466,13 @@ describe("AKS Memory page", () => {
     const loaded = await loadPluginApp(() => import("../app"));
     expect(loaded.composerCustomizations).toHaveLength(1);
     const customization = loaded.composerCustomizations[0]!;
-    expect(customization).toMatchObject({ id: "aks-workflow", scopes: ["thread"] });
+    expect(customization).toMatchObject({
+      id: "aks-workflow",
+      scopes: ["thread", "new-thread", "queued-message"],
+    });
     const action = customization.actions![0]!;
+    const banner = customization.banners![0]!;
+    expect(banner).toMatchObject({ id: "aks-compact", chrome: "bare" });
     const popup = customization.experimental_popups![0]!;
     expect(popup).toMatchObject({ id: "aks-panel", label: "AKS" });
 
@@ -484,6 +534,7 @@ describe("AKS Memory page", () => {
         projectId: "proj_demo",
         environmentId: null,
       },
+      text: "Привет",
     };
 
     const actionSlot = renderSlot(action, {}, {
@@ -594,6 +645,7 @@ describe("AKS Memory page", () => {
         projectId: "proj_demo",
         environmentId: null,
       },
+      text: "Привет",
     };
 
     const cases = [
@@ -617,6 +669,7 @@ describe("AKS Memory page", () => {
       const slot = renderSlot(action, {}, {
         context: { projectId: "proj_demo", threadId: "thr_indicator" },
         composer,
+        realtimeConnectionState: "connected",
         rpc: { aks_thread_state: threadState },
       });
       const button = await slot.findByRole("button", { name: item.label });
@@ -628,5 +681,67 @@ describe("AKS Memory page", () => {
       });
       slot.lifecycle.unmount();
     }
+  });
+
+  it("keeps the AKS control above an empty composer and hides it once there is text", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const banner = loaded.composerCustomizations[0]!.banners![0]!;
+    const scope = { kind: "new-thread" as const, projectId: "proj_demo" };
+    const empty = renderSlot({ component: banner.component }, {}, {
+      context: { projectId: "proj_demo" },
+      composer: { scope, text: "" },
+      rpc: {},
+    });
+    const button = await empty.findByRole("button", { name: "AKS: выключен" });
+    fireEvent.click(button);
+    empty.lifecycle.unmount();
+
+    const filled = renderSlot({ component: banner.component }, {}, {
+      context: { projectId: "proj_demo" },
+      composer: { scope, text: "Привет" },
+      rpc: {},
+    });
+    expect(filled.queryByRole("button")).toBeNull();
+    filled.lifecycle.unmount();
+  });
+
+  it("shows project gates and adopts AKS from the new-thread panel", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const popup = loaded.composerCustomizations[0]!.experimental_popups![0]!;
+    const composer = {
+      scope: {
+        kind: "new-thread" as const,
+        projectId: "proj_demo",
+      },
+    };
+    const projectState = vi.fn(async () => ({
+      id: "proj_demo",
+      name: "Demo BB",
+      aksProjectId: "p_demo",
+      code: "DEM",
+      path: "/tmp/demo",
+      quality: {
+        hasQualityFile: true,
+        qualityFile: "/tmp/demo/.ai/quality.yml",
+        adopted: false,
+        gates: { tdd: true, dor: true, dod: true },
+        warnings: [],
+      },
+    }));
+    const projectAdopt = vi.fn(async () => ({
+      ok: true,
+      message: "AKS внедрён в проект",
+    }));
+    const slot = renderSlot({ component: popup.component }, {}, {
+      context: { projectId: "proj_demo" },
+      composer,
+      rpc: { project_state: projectState, project_adopt: projectAdopt },
+    });
+    await slot.findByText("Demo BB");
+    expect(projectState).toHaveBeenCalledWith({ projectId: "proj_demo" });
+    expect(slot.queryByRole("button", { name: "Включить AKS" })).toBeNull();
+    fireEvent.click(slot.getByRole("button", { name: "Внедрить AKS в проект" }));
+    await vi.waitFor(() => expect(projectAdopt).toHaveBeenCalledWith({ projectId: "proj_demo" }));
+    slot.lifecycle.unmount();
   });
 });

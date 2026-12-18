@@ -1784,6 +1784,9 @@ try {
     sourceRef: request.threadId ? `thread:${request.threadId}` : undefined,
     taskId: request.taskId || undefined,
     agentId: request.agentId || request.threadId || undefined,
+    workspacePath: typeof request.workspacePath === 'string' && request.workspacePath.trim()
+      ? request.workspacePath.trim()
+      : undefined,
   };
   let result;
   if (request.operation === 'status') {

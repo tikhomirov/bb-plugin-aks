@@ -9,6 +9,7 @@ import {
 import type {
   DashboardData,
   PluginSettingsValues,
+  ProjectState,
   rpcContract,
   ThreadState,
 } from "./server";
@@ -1535,18 +1536,31 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
   );
 }
 
-function AksComposerAction() {
-  const composer = useComposer();
-  const rpc = useRpc<typeof rpcContract>();
-  const scope = composer.scope;
-  const threadId = scope.kind === "thread" || scope.kind === "queued-message"
+type ComposerScope = ReturnType<typeof useComposer>["scope"];
+
+function composerThreadId(scope: ComposerScope): string | null {
+  return scope.kind === "thread" || scope.kind === "queued-message"
     ? scope.threadId
     : null;
+}
+
+function composerProjectId(scope: ComposerScope): string | null {
+  return scope.projectId ?? null;
+}
+
+function useAksComposerMode(): { mode: string; role: string | null } {
+  const composer = useComposer();
+  const rpc = useRpc<typeof rpcContract>();
+  const threadId = composerThreadId(composer.scope);
   const [mode, setMode] = useState<string>("off");
   const [role, setRole] = useState<string | null>(null);
 
   const load = useCallback(() => {
-    if (!threadId) return;
+    if (!threadId) {
+      setMode("off");
+      setRole(null);
+      return;
+    }
     rpc.call("aks_thread_state", { threadId }).then((state) => {
       setMode(state.mode);
       setRole(state.role);
@@ -1561,6 +1575,18 @@ function AksComposerAction() {
     load();
   });
 
+  return { mode, role };
+}
+
+function AksComposerChip({
+  mode,
+  role,
+  onClick,
+}: {
+  mode: string;
+  role: string | null;
+  onClick: () => void;
+}) {
   const active = mode === "orchestrator" || mode === "worker";
   const indicator = mode === "orchestrator"
     ? { tone: "bg-emerald-500", label: "режим оркестратора включён" }
@@ -1586,13 +1612,11 @@ function AksComposerAction() {
           ? "border-violet-500/40 bg-violet-500/10 text-violet-600 hover:bg-violet-500/15 dark:text-violet-300"
           : "border-border bg-background/60 text-muted-foreground hover:border-primary/40 hover:text-foreground",
       )}
-      onClick={() => {
-        composer.experimental_openPopup("aks-panel");
-      }}
+      onClick={onClick}
     >
       <span
         aria-hidden
-        data-aks-indicator={mode === "orchestrator" || mode === "worker" ? mode : "off"}
+        data-aks-indicator={active ? mode : "off"}
         title={indicator.label}
         className={cn("size-1.5 rounded-full", indicator.tone)}
       />
@@ -1601,51 +1625,85 @@ function AksComposerAction() {
   );
 }
 
+function AksComposerAction() {
+  const composer = useComposer();
+  const { mode, role } = useAksComposerMode();
+  if (composer.isEmpty) return null;
+  return (
+    <AksComposerChip
+      mode={mode}
+      role={role}
+      onClick={() => {
+        composer.experimental_openPopup("aks-panel");
+      }}
+    />
+  );
+}
+
+function AksComposerBanner() {
+  const composer = useComposer();
+  const { mode, role } = useAksComposerMode();
+  if (!composer.isEmpty) return null;
+  return (
+    <div className="flex min-h-7 items-center" data-aks-banner="">
+      <AksComposerChip
+        mode={mode}
+        role={role}
+        onClick={() => {
+          composer.experimental_openPopup("aks-panel");
+        }}
+      />
+    </div>
+  );
+}
+
 function AksPanel() {
   const composer = useComposer();
   const rpc = useRpc<typeof rpcContract>();
   const scope = composer.scope;
-  const threadId = scope.kind === "thread" || scope.kind === "queued-message"
-    ? scope.threadId
-    : null;
+  const threadId = composerThreadId(scope);
+  const projectId = composerProjectId(scope);
   const [state, setState] = useState<ThreadState | null>(null);
+  const [projectState, setProjectState] = useState<ProjectState | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const load = useCallback(() => {
-    if (!threadId) {
-      setLoading(false);
+    setError(null);
+    if (threadId) {
+      setLoading(true);
+      rpc.call("aks_thread_state", { threadId }).then((next) => {
+        setState(next);
+      }, (cause: unknown) => {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }).finally(() => setLoading(false));
       return;
     }
-    setLoading(true);
-    rpc.call("aks_thread_state", { threadId }).then((next) => {
-      setState(next);
-      setError(null);
-    }, (cause: unknown) => {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    }).finally(() => setLoading(false));
-  }, [rpc, threadId]);
+    if (projectId) {
+      setLoading(true);
+      rpc.call("project_state", { projectId }).then((next) => {
+        setProjectState(next);
+      }, (cause: unknown) => {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }).finally(() => setLoading(false));
+      return;
+    }
+    setLoading(false);
+  }, [projectId, rpc, threadId]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
   useRealtime("aks-thread-state", () => {
-    void load();
+    if (threadId) void load();
   });
-
-  if (!threadId) {
-    return (
-      <div className="p-4 text-sm text-muted-foreground">
-        Откройте тред в проекте, чтобы включить AKS.
-      </div>
-    );
-  }
 
   const active = state?.mode === "orchestrator" || state?.mode === "worker";
   const toggleMode = () => {
+    if (!threadId) return;
     const nextMode = active ? "off" : "orchestrator";
     setBusy(true);
     setNotice(null);
@@ -1658,13 +1716,15 @@ function AksPanel() {
     }).finally(() => setBusy(false));
   };
 
+  const project = state?.project ?? projectState;
   const adoptProject = () => {
-    if (!state?.project?.id) return;
+    const targetProjectId = project?.id ?? projectId;
+    if (!targetProjectId) return;
     setBusy(true);
     setNotice(null);
     setError(null);
     rpc.call("project_adopt", {
-      projectId: state.project.id,
+      projectId: targetProjectId,
       ...(threadId ? { threadId } : {}),
     }).then((result) => {
       if (result.ok) setNotice(result.message);
@@ -1675,7 +1735,7 @@ function AksPanel() {
     }).finally(() => setBusy(false));
   };
 
-  const quality = state?.project?.quality ?? null;
+  const quality = project?.quality ?? null;
   const gates = quality?.gates ?? {};
   const warnings = quality?.warnings ?? [];
   const gatesReady = Boolean(quality?.hasQualityFile && gates.tdd && gates.dor && gates.dod);
@@ -1688,16 +1748,22 @@ function AksPanel() {
           <div className="flex flex-wrap items-center gap-1.5">
             <Icon name="Brain" className="size-4 text-muted-foreground" aria-hidden />
             <span className="font-semibold">AKS</span>
-            <Badge tone={active ? "violet" : "neutral"}>{state?.mode ?? "…"}</Badge>
+            {threadId ? (
+              <Badge tone={active ? "violet" : "neutral"}>{state?.mode ?? "…"}</Badge>
+            ) : (
+              <Badge tone="info">новый тред</Badge>
+            )}
             {state?.role ? <Badge tone="info">{state.role}</Badge> : null}
             {state?.taskId ? <Badge tone="success">{state.taskId}</Badge> : null}
           </div>
           <p className="mt-1 text-xs text-muted-foreground">
-            {state?.mode === "orchestrator"
-              ? "Режим оркестратора: задачи, ворота, проектные навыки и worker-треды BB"
-              : state?.mode === "worker"
-                ? "Worker-тред создан оркестратором; роль и задача заданы в metadata"
-                : "Обычный BB-агент: доступна только память AKS, задачи и ворота не создаются"}
+            {threadId
+              ? state?.mode === "orchestrator"
+                ? "Режим оркестратора: задачи, ворота, проектные навыки и worker-треды BB"
+                : state?.mode === "worker"
+                  ? "Worker-тред создан оркестратором; роль и задача заданы в metadata"
+                  : "Обычный BB-агент: доступна только память AKS, задачи и ворота не создаются"
+              : "Режим AKS включится в треде. Здесь можно проверить проект и внедрить AKS заранее."}
           </p>
         </div>
         <Button variant="ghost" size="sm" onClick={() => composer.experimental_closePopup()}>
@@ -1716,36 +1782,38 @@ function AksPanel() {
         </div>
       ) : null}
 
-      <section className="rounded-lg border border-border/70 bg-background/40 p-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Режим треда</span>
-          <Button variant={active ? "outline" : "default"} size="sm" onClick={toggleMode} disabled={busy || loading}>
-            {active ? "Выключить AKS" : "Включить AKS"}
-          </Button>
-        </div>
-        {loading && !state ? <p className="mt-1 text-xs text-muted-foreground">Загрузка состояния…</p> : null}
-        {state?.mode === "worker" ? (
-          <p className="mt-1 text-xs text-muted-foreground">
-            Режим worker задаёт оркестратор через aks_spawn_worker; выключение вернёт тред в обычный режим.
-          </p>
-        ) : null}
-      </section>
+      {threadId ? (
+        <section className="rounded-lg border border-border/70 bg-background/40 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Режим треда</span>
+            <Button variant={active ? "outline" : "default"} size="sm" onClick={toggleMode} disabled={busy || loading}>
+              {active ? "Выключить AKS" : "Включить AKS"}
+            </Button>
+          </div>
+          {loading && !state ? <p className="mt-1 text-xs text-muted-foreground">Загрузка состояния…</p> : null}
+          {state?.mode === "worker" ? (
+            <p className="mt-1 text-xs text-muted-foreground">
+              Режим worker задаёт оркестратор через aks_spawn_worker; выключение вернёт тред в обычный режим.
+            </p>
+          ) : null}
+        </section>
+      ) : null}
 
       <section className="rounded-lg border border-border/70 bg-background/40 p-3">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Проект</span>
-          {state?.project ? (
+          {project ? (
             <>
-              <span className="min-w-0 truncate font-medium">{state.project.name}</span>
-              {state.project.code ? <Badge tone="violet">{state.project.code}</Badge> : null}
+              <span className="min-w-0 truncate font-medium">{project.name}</span>
+              {project.code ? <Badge tone="violet">{project.code}</Badge> : null}
               {quality?.hasQualityFile ? <Badge tone="info">quality.yml</Badge> : <Badge tone="warn">нет quality.yml</Badge>}
             </>
           ) : null}
         </div>
-        {state?.project ? (
+        {project ? (
           <div className="mt-1 space-y-1.5">
-            <div className="truncate font-mono text-[11px] text-muted-foreground" title={state.project.path ?? undefined}>
-              {state.project.path ?? state.project.id}
+            <div className="truncate font-mono text-[11px] text-muted-foreground" title={project.path ?? undefined}>
+              {project.path ?? project.id}
             </div>
             <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
               <span>Гейты:</span>
@@ -1785,7 +1853,9 @@ function AksPanel() {
           </div>
         ) : (
           <p className="mt-1 text-xs text-muted-foreground">
-            Проект не определён или AKS ещё не готов. Откройте тред в проекте и проверьте привязку.
+            {loading
+              ? "Загрузка проекта…"
+              : "Проект не определён или AKS ещё не готов. Выберите проект в композере и проверьте привязку."}
           </p>
         )}
       </section>
@@ -1804,8 +1874,9 @@ export default definePluginApp((app) => {
   });
   app.composer.customize({
     id: "aks-workflow",
-    scopes: ["thread"],
+    scopes: ["thread", "new-thread", "queued-message"],
     actions: [{ id: "aks", component: AksComposerAction }],
+    banners: [{ id: "aks-compact", chrome: "bare", component: AksComposerBanner }],
     experimental_popups: [
       { id: "aks-panel", label: "AKS", component: AksPanel },
     ],
