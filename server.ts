@@ -106,6 +106,62 @@ export const settingsSchema = z.object({
   autoHealProjects: z.boolean(),
 });
 
+const graphNodeSchema = z.object({
+  id: z.string(),
+  kind: z.string(),
+  label: z.string(),
+  subtitle: z.string().optional(),
+  project_id: z.string().nullable().optional(),
+  scope: z.string().optional(),
+  channel: z.string().optional(),
+  type: z.string().optional(),
+  status: z.string().optional(),
+  confidence: z.number().optional(),
+  evidence_count: z.number().optional(),
+  pinned: z.boolean().optional(),
+  created_at: z.number().nullable().optional(),
+  updated_at: z.number().nullable().optional(),
+  size: z.number().optional(),
+  flags: z.array(z.string()).optional(),
+  metadata: z.record(z.string(), z.unknown()).nullable().optional(),
+}).passthrough();
+
+const graphEdgeSchema = z.object({
+  id: z.string(),
+  source: z.string(),
+  target: z.string(),
+  relation: z.string(),
+  weight: z.number().optional(),
+  status: z.string().optional(),
+}).passthrough();
+
+export const graphSchema = z.object({
+  nodes: z.array(graphNodeSchema),
+  edges: z.array(graphEdgeSchema),
+  stats: z.record(z.string(), z.unknown()),
+  meta: z.record(z.string(), z.unknown()),
+}).passthrough();
+export type GraphData = z.infer<typeof graphSchema>;
+
+export const semanticStatusSchema = z.object({
+  enabled: z.boolean(),
+  provider: z.string(),
+  cmd: z.string(),
+  model: z.string(),
+  dimensions: z.number(),
+  minScore: z.number(),
+  embeddings: z.number().optional(),
+}).passthrough();
+export type SemanticStatus = z.infer<typeof semanticStatusSchema>;
+
+const semanticReindexSchema = z.object({
+  model: z.string(),
+  indexed: z.number(),
+  skipped: z.number(),
+  errors: z.array(z.object({ memory_id: z.number(), error: z.string() })),
+  total: z.number(),
+}).passthrough();
+
 const dashboardSchema = z.object({
   generatedAt: z.string(),
   activation: activationStatusSchema,
@@ -344,6 +400,41 @@ export const rpcContract = defineRpcContract({
       settings: settingsSchema,
       activation: activationStatusSchema,
     }),
+  },
+  graph: {
+    input: z.object({
+      projectIds: z.array(z.string()).optional(),
+      scopes: z.string().optional(),
+      types: z.string().optional(),
+      statuses: z.string().optional(),
+      channels: z.string().optional(),
+      agentId: z.string().optional(),
+      days: z.number().optional(),
+      pinnedOnly: z.boolean().optional(),
+      conflictsOnly: z.boolean().optional(),
+      search: z.string().optional(),
+      limit: z.number().optional(),
+    }).strict(),
+    output: graphSchema,
+  },
+  semantic_status: {
+    input: z.null(),
+    output: semanticStatusSchema,
+  },
+  semantic_update: {
+    input: z.object({
+      enabled: z.boolean().optional(),
+      provider: z.string().optional(),
+      cmd: z.string().optional(),
+      model: z.string().optional(),
+      dimensions: z.number().optional(),
+      minScore: z.number().optional(),
+    }).strict(),
+    output: semanticStatusSchema,
+  },
+  semantic_reindex: {
+    input: z.object({ force: z.boolean().optional(), limit: z.number().optional() }).strict(),
+    output: semanticReindexSchema,
   },
   skills_sync: {
     input: z.object({ dryRun: z.boolean().optional(), offline: z.boolean().optional(), update: z.boolean().optional() }).strict(),
@@ -2329,6 +2420,18 @@ export default async function plugin(bb: BbPluginApi) {
         activation: publicStatus(activation),
       };
     },
+    graph: async (input, context) => (
+      await globalKnowledge({ operation: "graph", input }, context?.experimental_signal)
+    ) as GraphData,
+    semantic_status: async (_input, context) => (
+      await globalKnowledge({ operation: "semantic_status", input: {} }, context?.experimental_signal)
+    ) as SemanticStatus,
+    semantic_update: async (input, context) => (
+      await globalKnowledge({ operation: "semantic_update", input }, context?.experimental_signal)
+    ) as SemanticStatus,
+    semantic_reindex: async (input, context) => (
+      await globalKnowledge({ operation: "semantic_reindex", input }, context?.experimental_signal)
+    ) as { model: string; indexed: number; skipped: number; errors: Array<{ memory_id: number; error: string }>; total: number },
     skills_sync: async (input, context) => {
       try {
         const report = await globalKnowledge(

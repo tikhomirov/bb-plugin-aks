@@ -10,7 +10,7 @@ const knowledgeRequest = z.object({
     "project_status", "project_bind", "project_rebind", "project_resolve", "project_reconcile",
     "skills_list", "skills_search", "skills_get", "skills_draft", "skills_sync", "skills_transition",
     "project_skills_list", "project_skill_get", "project_skill_draft", "project_skill_transition",
-    "project_skills_sync", "project_adopt",
+    "project_skills_sync", "project_adopt", "graph", "semantic_status", "semantic_update", "semantic_reindex",
   ]),
   input: z.record(z.string(), z.unknown()).optional(),
   serverId: z.string().min(1).max(512).optional(),

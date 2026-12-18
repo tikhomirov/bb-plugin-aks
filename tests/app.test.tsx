@@ -163,6 +163,13 @@ describe("AKS Memory page", () => {
       activation: dashboard().activation,
     }));
     const skillsSync = vi.fn(() => ({ ok: true, message: "Синхронизация навыков: установлено 0, обновлено 0, актуально 0" }));
+    const semanticStatus = vi.fn(async () => ({
+      enabled: false, provider: "command", cmd: "", model: "", dimensions: 0, minScore: 0.25, embeddings: 0,
+    }));
+    const semanticUpdate = vi.fn(async () => ({
+      enabled: true, provider: "command", cmd: "node embed.mjs", model: "m", dimensions: 2, minScore: 0.25, embeddings: 2,
+    }));
+    const semanticReindex = vi.fn(async () => ({ model: "m", indexed: 2, skipped: 0, errors: [], total: 2 }));
     const slot = renderSlot(
       loaded.navPanels[0]!,
       { subPath: "" },
@@ -172,6 +179,9 @@ describe("AKS Memory page", () => {
           settings_update: settingsUpdate,
           activation_refresh: () => dashboard().activation,
           skills_sync: skillsSync,
+          semantic_status: semanticStatus,
+          semantic_update: semanticUpdate,
+          semantic_reindex: semanticReindex,
         },
         context: { projectId: null, threadId: null },
         realtimeConnectionState: "connected",
@@ -204,6 +214,88 @@ describe("AKS Memory page", () => {
     fireEvent.click(save);
     await vi.waitFor(() => expect(settingsUpdate).toHaveBeenCalledTimes(1));
     expect(settingsUpdate.mock.calls[0]![0]).toMatchObject({ autoDisableConflicts: false });
+    slot.lifecycle.unmount();
+  });
+
+  it("renders memory cloud, filters by project and saves optional semantic settings", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const graph = {
+      nodes: [
+        {
+          id: "m_1", kind: "memory", label: "Demo memory", subtitle: "project/fact · demo.key",
+          project_id: "p_demo", scope: "project", channel: "shared", type: "fact", status: "active",
+          confidence: 0.8, evidence_count: 2, pinned: true, size: 2, flags: ["pinned"], metadata: {},
+        },
+        {
+          id: "task:DEM-1", kind: "task", label: "DEM-1 Dashboard task", subtitle: "done",
+          project_id: "p_demo", status: "done", size: 1.4, flags: [], metadata: {},
+        },
+        {
+          id: "project:p_demo", kind: "project", label: "Demo", subtitle: "DEM",
+          project_id: "p_demo", status: "active", size: 1, flags: [], metadata: {},
+        },
+      ],
+      edges: [
+        { id: "project:p_demo->m_1:contains", source: "project:p_demo", target: "m_1", relation: "contains", weight: 1 },
+        { id: "project:p_demo->task:DEM-1:contains", source: "project:p_demo", target: "task:DEM-1", relation: "contains", weight: 1 },
+      ],
+      stats: {
+        memory: {
+          total: 2, active: 1, proposed: 1, disputed: 0, stale: 0, pinned: 1,
+          conflictsOpen: 0, claimsActive: 0, embeddings: 0, byType: { fact: 2 }, byScope: { project: 2 },
+        },
+        tasks: { total: 1, byStatus: { done: 1 } },
+        cycles: { total: 0, open: 0 },
+        skills: { total: 0 },
+        projects: 1,
+        byProject: [{ id: "p_demo", name: "Demo", code: "DEM", memories: 2, active: 1, tasks: 1, done: 1, conflicts: 0, cycles: 0 }],
+      },
+      meta: { generated_at: 1, nodes: 3, edges: 2, truncated: false, limit: 300 },
+    };
+    const graphCall = vi.fn(async () => graph);
+    const semanticStatus = vi.fn(async () => ({
+      enabled: false, provider: "command", cmd: "", model: "", dimensions: 0, minScore: 0.25, embeddings: 0,
+    }));
+    const semanticUpdate = vi.fn(async () => ({
+      enabled: true, provider: "command", cmd: "node embed.mjs", model: "local-2d", dimensions: 2, minScore: 0.25, embeddings: 2,
+    }));
+    const semanticReindex = vi.fn(async () => ({ model: "local-2d", indexed: 2, skipped: 0, errors: [], total: 2 }));
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: {
+          dashboard: () => base,
+          activation_refresh: () => base.activation,
+          graph: graphCall,
+          semantic_status: semanticStatus,
+          semantic_update: semanticUpdate,
+          semantic_reindex: semanticReindex,
+        },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    await slot.findByText("AKS Memory");
+    fireEvent.click(slot.getByRole("tab", { name: /Облако/ }));
+    const node = await slot.findByRole("button", { name: /память: Demo memory/ });
+    expect(graphCall).toHaveBeenCalledWith(expect.objectContaining({ limit: 300 }));
+    fireEvent.click(node);
+    await slot.findByText("Связи");
+    fireEvent.click(slot.getByRole("checkbox", { name: /Demo/ }));
+    await vi.waitFor(() => expect(graphCall).toHaveBeenCalledWith(expect.objectContaining({
+      projectIds: ["p_demo"],
+    })));
+
+    fireEvent.click(slot.getByRole("tab", { name: /Настройки/ }));
+    await slot.findByText("Семантический поиск (опционально)");
+    fireEvent.change(slot.getByPlaceholderText("node /path/to/embed.mjs"), { target: { value: "node embed.mjs" } });
+    fireEvent.change(slot.getByPlaceholderText("local-embed-768"), { target: { value: "local-2d" } });
+    fireEvent.click(slot.getByRole("button", { name: "Сохранить семантику" }));
+    await vi.waitFor(() => expect(semanticUpdate).toHaveBeenCalledWith(expect.objectContaining({
+      cmd: "node embed.mjs", model: "local-2d", provider: "command",
+    })));
     slot.lifecycle.unmount();
   });
 

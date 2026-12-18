@@ -58,7 +58,7 @@ AKS — это не только память. Это ещё и слой док�
 Настрой AKS Memory (Agent Knowledge System) для BB и сконфигурируй его для проектов.
 
 1. Установи плагин и перезагрузи его:
-   bb plugin install git:github.com/tikhomirov/bb-plugin-aks@v0.3.0 --yes
+   bb plugin install git:github.com/tikhomirov/bb-plugin-aks@v0.4.0 --yes
    bb plugin reload aks
 2. Проверь активацию: `bb aks status --json` должен показать `ready: true` и `coreApiVersion`. Если state — ошибка, покажи её мне и остановись.
 3. Выбери узел памяти. Оставь `memoryHostId` пустым для основного узла BB; иначе укажи подключённый узел, который будет владельцем единой базы AKS:
@@ -179,7 +179,7 @@ AKS работает с навыками на двух уровнях:
 Из GitHub:
 
 ```sh
-bb plugin install git:github.com/tikhomirov/bb-plugin-aks@v0.3.0 --yes
+bb plugin install git:github.com/tikhomirov/bb-plugin-aks@v0.4.0 --yes
 ```
 
 Из локальной копии:
@@ -296,6 +296,12 @@ bb plugin publish --check --source github
 - `app.tsx` — страница AKS Memory и кнопка/панель AKS в composer (чип текущего режима/роли, выбор режима и роли worker для треда или нового треда, компактная карточка проекта и гейты, внедрение AKS в проект).
 - `vendor/aks-core.json` — вендоренное ядро AKS, внутренние источники навыков и pure-JS `yaml`. Обновление: `node scripts/vendor-core.mjs /path/to/aks`.
 - `tests/` — unit-, runtime-, plugin harness- и UI-тесты.
+
+## Облако памяти и семантика
+
+Вкладка **«Облако»** показывает граф AKS: узлы памяти, решений, задач, проектов, навыков, стратегий, планов, циклов и агентов; связи, конфликты, claims, handoff и drift. Фильтры: проекты (мультивыбор), тип, статус, scope, канал, период, pinned, конфликты/drift, поиск. Справа — детали выбранного узла, его связи и показатели по типам, scope и проектам. Private-записи не раскрываются чужому агенту.
+
+Семантический поиск опционален и по умолчанию выключен. В **Настройки → Семантический поиск** задаются локальная команда эмбеддера (текст в stdin → JSON-вектор), модель, размерность и порог; настройки сохраняются в `config.json` узла AKS, переиндексация запускается кнопкой. Без команды AKS работает на FTS5.
 
 ## Ограничения и следующие шаги
 

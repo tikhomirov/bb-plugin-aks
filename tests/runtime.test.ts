@@ -29,6 +29,25 @@ describe("managed AKS on a clean machine", () => {
       .rejects.toThrow();
     expect(await readFile(join(config.home, "data", "aks.db"))).toBeTruthy();
   });
+  it("returns memory graph and semantic settings through the runtime", async () => {
+    const config = await fixture();
+    const call = (operation: string, input = {}) => runKnowledge(config, { operation, input });
+    await runKnowledge(config, {
+      operation: "remember", input: { text: "Graph runtime fact", key: "graph.fact" },
+      serverId: "server", externalProjectId: "graph-project", projectName: "Graph", threadId: "t",
+    });
+    const graph = await call("graph", { limit: 100 });
+    expect(graph.nodes.some((node: any) => node.label === "Graph runtime fact")).toBe(true);
+    expect(graph.stats.memory.active).toBeGreaterThanOrEqual(1);
+    const status = await call("semantic_status");
+    expect(status).toMatchObject({ enabled: false, provider: "command" });
+    const updated = await call("semantic_update", {
+      enabled: true, provider: "command", cmd: `${process.execPath} -e "process.stdout.write('[1,0]')"`, model: "m", dimensions: 2,
+    });
+    expect(updated).toMatchObject({ enabled: true, model: "m", cmd: expect.stringContaining(process.execPath) });
+    const reindexed = await call("semantic_reindex", {});
+    expect(reindexed.indexed).toBeGreaterThanOrEqual(1);
+  });
   it("reports missing Node instead of silently opening another storage", async () => {
     const config = await fixture();
     await expect(runKnowledge({ ...config, node: "/not-installed/node" }, {

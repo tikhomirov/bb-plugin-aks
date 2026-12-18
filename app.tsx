@@ -8,10 +8,12 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import type {
   DashboardData,
+  GraphData,
   PendingThreadModeState,
   PluginSettingsValues,
   ProjectState,
   rpcContract,
+  SemanticStatus,
   ThreadState,
 } from "./server";
 import { Button } from "@/components/ui/button";
@@ -25,6 +27,7 @@ type TabId =
   | "tasks"
   | "prompts"
   | "memory"
+  | "cloud"
   | "skills"
   | "context"
   | "settings";
@@ -35,6 +38,7 @@ const TABS: Array<{ id: TabId; label: string; icon: string }> = [
   { id: "tasks", label: "Задачи", icon: "ListTodo" },
   { id: "prompts", label: "Промпты", icon: "MessageSquare" },
   { id: "memory", label: "Память", icon: "Brain" },
+  { id: "cloud", label: "Облако", icon: "Network" },
   { id: "skills", label: "Навыки", icon: "Sparkles" },
   { id: "context", label: "Контекст", icon: "Layers" },
   { id: "settings", label: "Настройки", icon: "Settings" },
@@ -1255,6 +1259,629 @@ function ContextTab({ data }: { data: DashboardData }) {
   );
 }
 
+type CloudFilters = {
+  projectIds: string[];
+  search: string;
+  types: string;
+  statuses: string;
+  scopes: string;
+  channels: string;
+  days: string;
+  pinnedOnly: boolean;
+  conflictsOnly: boolean;
+};
+
+const EMPTY_CLOUD_FILTERS: CloudFilters = {
+  projectIds: [],
+  search: "",
+  types: "",
+  statuses: "",
+  scopes: "",
+  channels: "",
+  days: "",
+  pinnedOnly: false,
+  conflictsOnly: false,
+};
+
+const CLOUD_KIND_COLOR: Record<string, string> = {
+  memory: "#38bdf8",
+  decision: "#a78bfa",
+  task: "#34d399",
+  project: "#f59e0b",
+  skill: "#f472b6",
+  agent: "#facc15",
+  strategy: "#fb7185",
+  plan: "#2dd4bf",
+  cycle: "#c084fc",
+};
+
+const CLOUD_KIND_LABEL: Record<string, string> = {
+  memory: "память",
+  decision: "решение",
+  task: "задача",
+  project: "проект",
+  skill: "навык",
+  agent: "агент",
+  strategy: "стратегия",
+  plan: "план",
+  cycle: "цикл",
+};
+
+function cloudEdgeColor(relation: string, status?: string) {
+  if (status === "open") return "#ef4444";
+  if (relation === "conflicts") return "#ef4444";
+  if (relation === "drift") return "#f59e0b";
+  if (relation === "handoff") return "#34d399";
+  if (relation === "claims") return "#facc15";
+  if (relation === "supersedes") return "#a78bfa";
+  return "#94a3b8";
+}
+
+function cloudLayout(nodes: GraphData["nodes"], edges: GraphData["edges"]): Map<string, { x: number; y: number }> {
+  const width = 900;
+  const height = 560;
+  const points = new Map<string, { x: number; y: number }>();
+  if (!nodes.length) return points;
+  const centerX = width / 2;
+  const centerY = height / 2;
+  const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+  const positions = nodes.map((_, index) => {
+    if (nodes.length === 1) return { x: centerX, y: centerY };
+    const angle = index * goldenAngle;
+    const radius = Math.min(width, height) * 0.36 * Math.sqrt((index + 1) / nodes.length);
+    return { x: centerX + Math.cos(angle) * radius, y: centerY + Math.sin(angle) * radius };
+  });
+  const indexById = new Map(nodes.map((node, index) => [node.id, index]));
+  const pairs: Array<[number, number]> = [];
+  for (const edge of edges) {
+    const source = indexById.get(edge.source);
+    const target = indexById.get(edge.target);
+    if (source !== undefined && target !== undefined && source !== target) pairs.push([source, target]);
+  }
+  const iterations = nodes.length <= 300 ? 45 : 0;
+  for (let iteration = 0; iteration < iterations; iteration += 1) {
+    const forceX = new Array<number>(nodes.length).fill(0);
+    const forceY = new Array<number>(nodes.length).fill(0);
+    for (let i = 0; i < nodes.length; i += 1) {
+      for (let j = i + 1; j < nodes.length; j += 1) {
+        let dx = positions[i]!.x - positions[j]!.x;
+        let dy = positions[i]!.y - positions[j]!.y;
+        let distance = Math.sqrt(dx * dx + dy * dy);
+        if (distance < 1) { dx = (i - j) * 0.1 + 0.01; dy = 0.01; distance = 1; }
+        if (distance < 170) {
+          const push = (170 - distance) * 0.012 / distance;
+          forceX[i]! += dx * push;
+          forceY[i]! += dy * push;
+          forceX[j]! -= dx * push;
+          forceY[j]! -= dy * push;
+        }
+      }
+    }
+    for (const [source, target] of pairs) {
+      const dx = positions[target]!.x - positions[source]!.x;
+      const dy = positions[target]!.y - positions[source]!.y;
+      const distance = Math.sqrt(dx * dx + dy * dy) || 1;
+      const pull = (distance - 70) * 0.0015;
+      forceX[source]! += dx * pull;
+      forceY[source]! += dy * pull;
+      forceX[target]! -= dx * pull;
+      forceY[target]! -= dy * pull;
+    }
+    for (let i = 0; i < nodes.length; i += 1) {
+      forceX[i]! += (centerX - positions[i]!.x) * 0.002;
+      forceY[i]! += (centerY - positions[i]!.y) * 0.002;
+      positions[i]!.x = Math.min(width - 45, Math.max(45, positions[i]!.x + forceX[i]!));
+      positions[i]!.y = Math.min(height - 45, Math.max(45, positions[i]!.y + forceY[i]!));
+    }
+  }
+  nodes.forEach((node, index) => {
+    points.set(node.id, {
+      x: Math.round(positions[index]!.x),
+      y: Math.round(positions[index]!.y),
+    });
+  });
+  return points;
+}
+
+function CloudTab({ data }: { data: DashboardData }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [filters, setFilters] = useState<CloudFilters>(EMPTY_CLOUD_FILTERS);
+  const [graph, setGraph] = useState<GraphData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  const load = useCallback((next: CloudFilters) => {
+    setLoading(true);
+    setError(null);
+    const input = {
+      limit: 300,
+      ...(next.projectIds.length ? { projectIds: next.projectIds } : {}),
+      ...(next.scopes ? { scopes: next.scopes } : {}),
+      ...(next.types ? { types: next.types } : {}),
+      ...(next.statuses ? { statuses: next.statuses } : {}),
+      ...(next.channels ? { channels: next.channels } : {}),
+      ...(next.days ? { days: Number(next.days) } : {}),
+      ...(next.pinnedOnly ? { pinnedOnly: true } : {}),
+      ...(next.conflictsOnly ? { conflictsOnly: true } : {}),
+      ...(next.search.trim() ? { search: next.search.trim() } : {}),
+    };
+    rpc.call("graph", input).then((result) => {
+      setGraph(result);
+      setSelectedId((current) => (
+        current && result.nodes.some((node) => node.id === current) ? current : null
+      ));
+    }, (cause: unknown) => {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }).finally(() => setLoading(false));
+  }, [rpc]);
+
+  useEffect(() => {
+    load(filters);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const apply = (next: CloudFilters) => {
+    setFilters(next);
+    load(next);
+  };
+  const positions = useMemo(() => cloudLayout(graph?.nodes ?? [], graph?.edges ?? []), [graph]);
+  const stats = (graph?.stats ?? {}) as Record<string, unknown>;
+  const memoryStats = (stats.memory ?? {}) as {
+    total?: number; active?: number; proposed?: number; disputed?: number; stale?: number;
+    pinned?: number; conflictsOpen?: number; claimsActive?: number; embeddings?: number;
+    decisionsOpen?: number; driftOpen?: number;
+    byType?: Record<string, number>; byScope?: Record<string, number>;
+  };
+  const taskStats = (stats.tasks ?? {}) as { total?: number; byStatus?: Record<string, number> };
+  const cycleStats = (stats.cycles ?? {}) as { total?: number; open?: number };
+  const skillStats = (stats.skills ?? {}) as { total?: number };
+  const byProject = (stats.byProject ?? []) as Array<{
+    id: string; name: string; code: string | null; memories: number; active: number;
+    tasks: number; done: number; conflicts: number; cycles: number;
+  }>;
+  const typeEntries = Object.entries(memoryStats.byType ?? {}).sort((a, b) => b[1] - a[1]);
+  const scopeEntries = Object.entries(memoryStats.byScope ?? {}).sort((a, b) => b[1] - a[1]);
+  const selected = graph?.nodes.find((node) => node.id === selectedId) ?? null;
+  const neighbors = selected && graph
+    ? graph.edges
+      .filter((edge) => edge.source === selected.id || edge.target === selected.id)
+      .map((edge) => {
+        const otherId = edge.source === selected.id ? edge.target : edge.source;
+        const node = graph.nodes.find((entry) => entry.id === otherId);
+        return node ? { relation: edge.relation, node } : null;
+      })
+      .filter((entry): entry is { relation: string; node: GraphData["nodes"][number] } => Boolean(entry))
+      .slice(0, 12)
+    : [];
+
+  const toggleProject = (projectId: string) => {
+    const nextIds = filters.projectIds.includes(projectId)
+      ? filters.projectIds.filter((id) => id !== projectId)
+      : [...filters.projectIds, projectId];
+    apply({ ...filters, projectIds: nextIds });
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <StatCard label="Память" value={formatNumber(memoryStats.total ?? 0)} hint={`активных ${memoryStats.active ?? 0}, предложено ${memoryStats.proposed ?? 0}, спорных ${memoryStats.disputed ?? 0}`} icon="Brain" />
+        <StatCard label="Конфликты и claims" value={`${memoryStats.conflictsOpen ?? 0} / ${memoryStats.claimsActive ?? 0}`} hint={`pinned ${memoryStats.pinned ?? 0}, embeddings ${memoryStats.embeddings ?? 0}`} icon="AlertTriangle" />
+        <StatCard label="Задачи и циклы" value={`${taskStats.total ?? 0} / ${cycleStats.total ?? 0}`} hint={`циклов открыто ${cycleStats.open ?? 0}; решений ${memoryStats.decisionsOpen ?? 0}; drift ${memoryStats.driftOpen ?? 0}`} icon="ListTodo" />
+        <StatCard label="Знания и проекты" value={`${skillStats.total ?? 0} / ${stats.projects ?? 0}`} hint={`узлов ${graph?.meta?.nodes ?? graph?.nodes.length ?? 0}, связей ${graph?.meta?.edges ?? graph?.edges.length ?? 0}`} icon="Sparkles" />
+      </div>
+
+      <div className="grid gap-4 xl:grid-cols-[230px_minmax(0,1fr)_290px]">
+        <aside className="space-y-3 rounded-xl border border-border/80 bg-background/30 p-3" aria-label="Фильтры облака">
+          <div>
+            <div className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Проекты</div>
+            <div className="space-y-1">
+              {data.projects.map((project) => (
+                <label key={project.id} className="flex cursor-pointer items-center gap-2 rounded-md px-1 py-0.5 text-xs hover:bg-muted/40">
+                  <input
+                    type="checkbox"
+                    checked={filters.projectIds.includes(project.id)}
+                    onChange={() => toggleProject(project.id)}
+                  />
+                  <span className="min-w-0 flex-1 truncate">{project.name}</span>
+                  {project.code ? <span className="font-mono text-[10px] text-muted-foreground">{project.code}</span> : null}
+                </label>
+              ))}
+              {data.projects.length === 0 ? <p className="text-xs text-muted-foreground">Проектов нет.</p> : null}
+            </div>
+            {filters.projectIds.length > 0 ? (
+              <Button variant="ghost" size="sm" className="mt-1" onClick={() => apply({ ...filters, projectIds: [] })}>
+                Все проекты
+              </Button>
+            ) : null}
+          </div>
+          <div className="space-y-2 text-xs">
+            <label className="block space-y-1">
+              <span className="text-muted-foreground">Тип записи</span>
+              <select
+                value={filters.types}
+                onChange={(event) => apply({ ...filters, types: event.target.value })}
+                aria-label="Фильтр по типу"
+                className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+              >
+                <option value="">Все типы</option>
+                {["fact", "rule", "decision", "preference", "lesson", "state", "feedback", "reference", "negative"].map((type) => (
+                  <option key={type} value={type}>{type}</option>
+                ))}
+              </select>
+            </label>
+            <label className="block space-y-1">
+              <span className="text-muted-foreground">Статус</span>
+              <select
+                value={filters.statuses}
+                onChange={(event) => apply({ ...filters, statuses: event.target.value })}
+                aria-label="Фильтр по статусу"
+                className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+              >
+                <option value="">Все статусы</option>
+                {Object.keys(MEMORY_STATUS_LABEL).map((status) => (
+                  <option key={status} value={status}>{MEMORY_STATUS_LABEL[status]}</option>
+                ))}
+              </select>
+            </label>
+            <label className="block space-y-1">
+              <span className="text-muted-foreground">Scope</span>
+              <select
+                value={filters.scopes}
+                onChange={(event) => apply({ ...filters, scopes: event.target.value })}
+                aria-label="Фильтр по scope"
+                className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+              >
+                <option value="">Все scope</option>
+                {Object.entries(SCOPE_LABEL).map(([value, label]) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="block space-y-1">
+              <span className="text-muted-foreground">Канал</span>
+              <select
+                value={filters.channels}
+                onChange={(event) => apply({ ...filters, channels: event.target.value })}
+                aria-label="Фильтр по каналу"
+                className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+              >
+                <option value="">Все каналы</option>
+                <option value="shared">shared</option>
+                <option value="handoff">handoff</option>
+                <option value="private">private</option>
+              </select>
+            </label>
+            <label className="block space-y-1">
+              <span className="text-muted-foreground">Период</span>
+              <select
+                value={filters.days}
+                onChange={(event) => apply({ ...filters, days: event.target.value })}
+                aria-label="Фильтр по периоду"
+                className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
+              >
+                <option value="">Всё время</option>
+                <option value="7">7 дней</option>
+                <option value="30">30 дней</option>
+                <option value="90">90 дней</option>
+                <option value="365">год</option>
+              </select>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2">
+              <input type="checkbox" checked={filters.pinnedOnly} onChange={(event) => apply({ ...filters, pinnedOnly: event.target.checked })} />
+              <span>Только pinned</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2">
+              <input type="checkbox" checked={filters.conflictsOnly} onChange={(event) => apply({ ...filters, conflictsOnly: event.target.checked })} />
+              <span>Только конфликты и drift</span>
+            </label>
+            <form
+              className="flex gap-1.5 pt-1"
+              onSubmit={(event) => {
+                event.preventDefault();
+                apply(filters);
+              }}
+            >
+              <Input
+                value={filters.search}
+                onChange={(event) => setFilters({ ...filters, search: event.target.value })}
+                placeholder="Поиск в облаке"
+                aria-label="Поиск в облаке"
+                className="h-8 text-xs"
+              />
+              <Button type="submit" size="sm" variant="outline">Найти</Button>
+            </form>
+            <Button size="sm" variant="ghost" onClick={() => apply(EMPTY_CLOUD_FILTERS)}>Сбросить фильтры</Button>
+          </div>
+        </aside>
+
+        <div className="min-w-0 space-y-3">
+          {error ? (
+            <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              Не удалось загрузить облако: {error}
+            </div>
+          ) : null}
+          {loading && !graph ? (
+            <div className="flex h-[420px] items-center justify-center rounded-xl border border-border/80 bg-background/30 text-sm text-muted-foreground">
+              Загрузка облака памяти…
+            </div>
+          ) : null}
+          {!loading && !error && graph && graph.nodes.length === 0 ? (
+            <EmptyState>По выбранным фильтрам узлов нет. Сбросьте фильтры или добавьте память.</EmptyState>
+          ) : null}
+          {graph && graph.nodes.length > 0 ? (
+            <div className="overflow-hidden rounded-xl border border-border/80 bg-[radial-gradient(circle_at_50%_45%,rgba(56,189,248,0.10),transparent_55%),linear-gradient(160deg,rgba(148,163,184,0.08),rgba(15,23,42,0.04))]">
+              <svg viewBox="0 0 900 560" className="h-[520px] w-full" role="img" aria-label="Облако памяти AKS">
+                <g aria-hidden="true">
+                  {graph.edges.map((edge) => {
+                    const from = positions.get(edge.source);
+                    const to = positions.get(edge.target);
+                    if (!from || !to) return null;
+                    return (
+                      <line
+                        key={edge.id}
+                        x1={from.x}
+                        y1={from.y}
+                        x2={to.x}
+                        y2={to.y}
+                        stroke={cloudEdgeColor(edge.relation, edge.status)}
+                        strokeWidth={edge.relation === "conflicts" || edge.relation === "conflict" ? 1.8 : 1}
+                        strokeDasharray={edge.status === "proposed" || edge.status === "open" ? "4 3" : undefined}
+                        opacity={0.45}
+                      />
+                    );
+                  })}
+                </g>
+                <g>
+                  {graph.nodes.map((node) => {
+                    const point = positions.get(node.id);
+                    if (!point) return null;
+                    const color = CLOUD_KIND_COLOR[node.kind] ?? "#94a3b8";
+                    const radius = Math.min(19, 5 + Math.log1p(Math.max(0, Number(node.size) || 1)) * 3);
+                    const active = selectedId === node.id;
+                    const conflict = node.flags?.includes("conflict") || node.status === "disputed";
+                    return (
+                      <g
+                        key={node.id}
+                        data-node-id={node.id}
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`${CLOUD_KIND_LABEL[node.kind] ?? node.kind}: ${node.label}`}
+                        transform={`translate(${point.x},${point.y})`}
+                        className="cursor-pointer outline-none"
+                        onClick={() => setSelectedId(node.id)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            setSelectedId(node.id);
+                          }
+                        }}
+                      >
+                        <title>{`${node.label}${node.subtitle ? ` — ${node.subtitle}` : ""}`}</title>
+                        {active ? <circle r={radius + 5} fill="none" stroke={color} strokeWidth={1.5} opacity={0.65} /> : null}
+                        <circle
+                          r={radius}
+                          fill={color}
+                          fillOpacity={node.status === "stale" || node.status === "archived" ? 0.35 : 0.82}
+                          stroke={conflict ? "#ef4444" : node.pinned ? "#f8fafc" : color}
+                          strokeWidth={conflict || node.pinned ? 2 : 1}
+                          strokeDasharray={node.status === "proposed" ? "3 2" : undefined}
+                        />
+                        {node.pinned ? (
+                          <text y={-radius - 4} textAnchor="middle" fontSize="10" fill="#f8fafc" aria-hidden="true">★</text>
+                        ) : null}
+                        <text y={radius + 11} textAnchor="middle" fontSize="9" fill="currentColor" opacity={0.8} pointerEvents="none">
+                          {node.label.length > 22 ? `${node.label.slice(0, 21)}…` : node.label}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </g>
+              </svg>
+            </div>
+          ) : null}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+            {Object.entries(CLOUD_KIND_LABEL).map(([kind, label]) => (
+              <span key={kind} className="inline-flex items-center gap-1.5">
+                <span className="inline-block size-2.5 rounded-full" style={{ backgroundColor: CLOUD_KIND_COLOR[kind] }} />
+                {label}
+              </span>
+            ))}
+            <span className="inline-flex items-center gap-1.5"><span className="inline-block h-0.5 w-4 bg-destructive" /> конфликт</span>
+            <span className="inline-flex items-center gap-1.5"><span className="inline-block h-0.5 w-4 bg-emerald-500" /> handoff</span>
+            {graph?.meta?.truncated === true ? <Badge tone="warn">показано не всё — увеличьте лимит или уточните фильтры</Badge> : null}
+          </div>
+        </div>
+
+        <aside className="space-y-3">
+          <SectionCard title="Детали узла" hint="Кликните по узлу облака">
+            {selected ? (
+              <div className="space-y-2 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge tone="info">{CLOUD_KIND_LABEL[selected.kind] ?? selected.kind}</Badge>
+                  {selected.status ? <Badge tone={memoryTone(selected.status)}>{selected.status}</Badge> : null}
+                  {selected.pinned ? <Badge tone="violet">pinned</Badge> : null}
+                </div>
+                <div className="break-words text-sm font-medium">{selected.label}</div>
+                {selected.subtitle ? <div className="text-muted-foreground">{selected.subtitle}</div> : null}
+                <dl className="space-y-1 text-[11px] text-muted-foreground">
+                  {selected.project_id ? <div>проект: <span className="font-mono">{selected.project_id}</span></div> : null}
+                  {selected.scope ? <div>scope: {SCOPE_LABEL[selected.scope] ?? selected.scope}; type: {selected.type ?? "—"}; channel: {selected.channel ?? "shared"}</div> : null}
+                  {selected.confidence !== undefined ? <div>confidence: {selected.confidence.toFixed(2)}; evidence: {selected.evidence_count ?? 0}</div> : null}
+                  {selected.flags?.length ? <div>флаги: {selected.flags.join(", ")}</div> : null}
+                </dl>
+                {neighbors.length ? (
+                  <div className="pt-1">
+                    <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Связи</div>
+                    <ul className="space-y-1">
+                      {neighbors.map(({ relation, node }) => (
+                        <li key={`${relation}-${node.id}`}>
+                          <button
+                            type="button"
+                            className="w-full rounded-md border border-border/60 px-2 py-1 text-left text-[11px] hover:bg-muted/40"
+                            onClick={() => setSelectedId(node.id)}
+                          >
+                            <span className="text-muted-foreground">{relation}</span> · {node.label}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+              </div>
+            ) : <p className="text-xs text-muted-foreground">Выберите узел, чтобы увидеть его связи, статус и метаданные.</p>}
+          </SectionCard>
+
+          <SectionCard title="Показатели" hint="Память по типам и проектам">
+            <div className="space-y-2 text-xs">
+              {typeEntries.length ? (
+                <div>
+                  <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">По типам</div>
+                  {typeEntries.map(([type, count]) => (
+                    <div key={type} className="flex items-center justify-between gap-2">
+                      <span className="text-muted-foreground">{type}</span>
+                      <span className="tabular-nums">{count}</span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+              {scopeEntries.length ? (
+                <div>
+                  <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">По scope</div>
+                  {scopeEntries.map(([scope, count]) => (
+                    <div key={scope} className="flex items-center justify-between gap-2">
+                      <span className="text-muted-foreground">{SCOPE_LABEL[scope] ?? scope}</span>
+                      <span className="tabular-nums">{count}</span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+              {byProject.length ? (
+                <div>
+                  <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">По проектам</div>
+                  <ul className="space-y-1.5">
+                    {byProject.map((project) => (
+                      <li key={project.id} className="rounded-md border border-border/60 px-2 py-1.5">
+                        <div className="flex items-center justify-between gap-2 font-medium">
+                          <span className="truncate">{project.name}</span>
+                          {project.code ? <span className="font-mono text-[10px] text-muted-foreground">{project.code}</span> : null}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-muted-foreground">
+                          память {project.memories} (актив. {project.active}) · задачи {project.done}/{project.tasks} · конфликты {project.conflicts} · циклы {project.cycles}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              {taskStats.byStatus ? (
+                <div>
+                  <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Задачи</div>
+                  {Object.entries(taskStats.byStatus).map(([status, count]) => (
+                    <div key={status} className="flex items-center justify-between gap-2">
+                      <span className="text-muted-foreground">{TASK_STATUS_LABEL[status] ?? status}</span>
+                      <span className="tabular-nums">{count}</span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          </SectionCard>
+        </aside>
+      </div>
+    </div>
+  );
+}
+
+function SemanticSettings() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [status, setStatus] = useState<SemanticStatus | null>(null);
+  const [form, setForm] = useState({ enabled: false, cmd: "", model: "", dimensions: 0, minScore: 0.25 });
+  const [saving, setSaving] = useState(false);
+  const [reindexing, setReindexing] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadStatus = useCallback(() => {
+    rpc.call("semantic_status", null).then((next) => {
+      setStatus(next);
+      setForm({
+        enabled: next.enabled,
+        cmd: next.cmd,
+        model: next.model,
+        dimensions: next.dimensions,
+        minScore: next.minScore,
+      });
+    }, (cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)));
+  }, [rpc]);
+
+  useEffect(() => {
+    loadStatus();
+  }, [loadStatus]);
+
+  const save = () => {
+    setSaving(true);
+    setError(null);
+    setMessage(null);
+    rpc.call("semantic_update", { ...form, provider: "command" }).then((next) => {
+      setStatus(next);
+      setMessage("Настройки семантики сохранены");
+    }, (cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+      .finally(() => setSaving(false));
+  };
+
+  const reindex = () => {
+    setReindexing(true);
+    setError(null);
+    setMessage(null);
+    rpc.call("semantic_reindex", {}).then((result) => {
+      setMessage(`Индекс обновлён: ${result.indexed} новых, ${result.skipped} без изменений, ошибок ${result.errors.length}`);
+      loadStatus();
+    }, (cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+      .finally(() => setReindexing(false));
+  };
+
+  return (
+    <SectionCard
+      title="Семантический поиск (опционально)"
+      hint="По умолчанию выключен: AKS работает на FTS5. Включённая локальная команда эмбеддера получает текст в stdin и возвращает JSON-вектор."
+      actions={status ? <Badge tone={status.enabled ? "success" : "neutral"}>{status.enabled ? "включён" : "выключен"}</Badge> : null}
+    >
+      <div className="space-y-3">
+        <SettingRow label="Включить семантический поиск" hint="Настройки хранятся в config.json узла памяти AKS" htmlFor="aks-semantic-enabled">
+          <Switch
+            id="aks-semantic-enabled"
+            checked={form.enabled}
+            onChange={(checked) => setForm({ ...form, enabled: checked })}
+            label="Включить семантический поиск"
+          />
+        </SettingRow>
+        <SettingRow label="Команда локального эмбеддера" hint="Например: node /path/to/embed.mjs; модель передаётся в AKS_EMBED_MODEL" htmlFor="aks-semantic-cmd">
+          <Input id="aks-semantic-cmd" className="w-full font-mono text-xs" value={form.cmd} onChange={(event) => setForm({ ...form, cmd: event.target.value })} placeholder="node /path/to/embed.mjs" />
+        </SettingRow>
+        <SettingRow label="Модель" hint="Имя локальной модели для хранения и выбора embeddings" htmlFor="aks-semantic-model">
+          <Input id="aks-semantic-model" className="w-full font-mono text-xs" value={form.model} onChange={(event) => setForm({ ...form, model: event.target.value })} placeholder="local-embed-768" />
+        </SettingRow>
+        <SettingRow label="Размерность и порог" hint="0 — не проверять размерность; порог cosine от 0 до 1" htmlFor="aks-semantic-dims">
+          <div className="flex gap-2">
+            <Input id="aks-semantic-dims" type="number" min={0} className="w-28 font-mono text-xs" value={form.dimensions} onChange={(event) => setForm({ ...form, dimensions: Number(event.target.value) || 0 })} aria-label="Размерность embedding" />
+            <Input type="number" min={0} max={1} step={0.05} className="w-28 font-mono text-xs" value={form.minScore} onChange={(event) => setForm({ ...form, minScore: Number(event.target.value) || 0 })} aria-label="Минимальный cosine" />
+          </div>
+        </SettingRow>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" onClick={save} disabled={saving || !status}>{saving ? "Сохранение…" : "Сохранить семантику"}</Button>
+          <Button size="sm" variant="outline" onClick={reindex} disabled={reindexing || !form.enabled || !form.cmd.trim()}>
+            {reindexing ? "Индексация…" : "Переиндексировать память"}
+          </Button>
+          {status ? <span className="text-xs text-muted-foreground">embeddings: {status.embeddings ?? 0}</span> : null}
+          {message ? <span className="text-xs text-emerald-600 dark:text-emerald-400">{message}</span> : null}
+          {error ? <span className="text-xs text-destructive" role="alert">{error}</span> : null}
+        </div>
+      </div>
+    </SectionCard>
+  );
+}
+
 function SettingsTab({
   data,
   onSaved,
@@ -1407,6 +2034,8 @@ function SettingsTab({
         </div>
       </SectionCard>
 
+      <SemanticSettings />
+
       <SectionCard title="Диагностика" hint="Текущее состояние подключения и хранилища">
         <dl className="grid gap-2 text-sm sm:grid-cols-2">
           <div className="flex gap-2"><dt className="w-44 text-muted-foreground">Состояние</dt><dd><Badge tone={data.activation.ready ? "success" : "danger"}>{data.activation.ready ? "AKS готов" : data.activation.state}</Badge></dd></div>
@@ -1475,7 +2104,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
 
   const groups: Array<{ label: string; ids: TabId[] }> = [
     { label: "Обзор", ids: ["overview", "projects", "tasks", "prompts"] },
-    { label: "Знания", ids: ["memory", "skills", "context"] },
+    { label: "Знания", ids: ["memory", "cloud", "skills", "context"] },
     { label: "Управление", ids: ["settings"] },
   ];
   const tabMeta = (id: TabId) => TABS.find((item) => item.id === id)!;
@@ -1607,6 +2236,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
                   {tab === "tasks" && "Задачи AKS по проектам, статусам и оценкам качества"}
                   {tab === "prompts" && "Промпты из истории BB: частота, размер, проекты и время"}
                   {tab === "memory" && "Последние записи долговременной памяти"}
+                  {tab === "cloud" && "Живое облако памяти, задач, решений и стратегий: связи, фильтры по проектам и показатели"}
                   {tab === "skills" && "Реестр навыков AKS и их состояние"}
                   {tab === "context" && "Сколько контекста добавляется агенту и лимиты выборки"}
                   {tab === "settings" && "Живые настройки узла памяти и диагностика"}
@@ -1626,6 +2256,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
               {tab === "tasks" ? <TasksTab data={data} initialProjectId={taskProjectId} /> : null}
               {tab === "prompts" ? <PromptsTab data={data} /> : null}
               {tab === "memory" ? <MemoryTab data={data} /> : null}
+              {tab === "cloud" ? <CloudTab data={data} /> : null}
               {tab === "skills" ? (
                 <SkillsTab data={data} onChanged={() => { void load({ silent: true }); }} />
               ) : null}
