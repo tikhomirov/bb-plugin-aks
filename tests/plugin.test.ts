@@ -1237,6 +1237,98 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     expect(String(status)).not.toContain("Duplicate");
   });
 
+  it("dedupes a worktree project into the canonical code project and archives empty duplicates", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-dedupe-talasus-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "talasus");
+    const worktree = join(
+      tempRoot,
+      ".bb/plugins/environment-git-worktree/host-data/worktrees/thr_wt-1/talasus",
+    );
+    const ctx = await setup({
+      bbProjects: [{
+        id: "proj_tal",
+        name: "talasus",
+        sources: [{ path: workspace }],
+        gitRemoteUrl: "git@gitlab.lanatm.ru:internal_it/talasus-group/talasus.git",
+      }],
+    });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_work", name: "talasus", path: worktree });
+    insertProject(ctx.root, { id: "p_empty", name: "talasus", path: `${worktree}-2` });
+    insertProject(ctx.root, {
+      id: "p_canon",
+      name: "talasus",
+      code: "TAL",
+      path: workspace,
+      remote: "git@gitlab.lanatm.ru:internal_it/talasus-group/talasus.git",
+    });
+    const db = new DatabaseSync(join(ctx.root, "aks-home", "data", "aks.db"));
+    try {
+      db.prepare("INSERT INTO integration_projects(server_id, external_project_id, project_id) VALUES(?,?,?)")
+        .run("srv_test", "proj_tal", "p_work");
+      const now = Date.now();
+      for (const key of ["tal.memory.one", "tal.memory.two"]) {
+        db.prepare(`INSERT INTO memories(scope, project_id, type, key, title, body, status, confidence,
+          evidence_count, success_count, failure_count, created_at, updated_at, revision, hash)
+          VALUES('project', ?, 'fact', ?, ?, 'body', 'active', 0.9, 1, 0, 0, ?, ?, 1, ?)`)
+          .run("p_work", key, key, now, now, key);
+      }
+      db.prepare(`INSERT INTO tasks(id, project_id, number, description, status, created_at, updated_at, revision)
+        VALUES('TAL-1', 'p_work', 1, 'Talos task', 'done', ?, ?, 1)`).run(now, now);
+    } finally {
+      db.close();
+    }
+
+    const preview = await ctx.harness.behavior.callRpc("projects_binding", {
+      action: "dedupe",
+      projectId: "proj_tal",
+      dryRun: true,
+    }) as Record<string, any>;
+    expect(preview.ok).toBe(true);
+    expect(preview.message).toContain("перенести память 2, задачи 1");
+    expect(preview.message).toContain("TAL talasus (p_canon)");
+    expect(preview.message).toContain("архивировать дублей: 2");
+    const check = new DatabaseSync(join(ctx.root, "aks-home", "data", "aks.db"));
+    try {
+      expect((check.prepare("SELECT project_id FROM integration_projects WHERE server_id='srv_test' AND external_project_id='proj_tal'").get() as { project_id: string }).project_id).toBe("p_work");
+      expect((check.prepare("SELECT COUNT(*) AS n FROM memories WHERE project_id='p_work'").get() as { n: number }).n).toBe(2);
+    } finally {
+      check.close();
+    }
+
+    const applied = await ctx.harness.behavior.callRpc("projects_binding", {
+      action: "dedupe",
+      projectId: "proj_tal",
+    }) as Record<string, any>;
+    expect(applied.ok).toBe(true);
+    expect(applied.message).toContain("Дубль убран: перенесено память 2, задачи 1");
+    expect(applied.message).toContain("архивировано дублей: 2");
+
+    const verify = new DatabaseSync(join(ctx.root, "aks-home", "data", "aks.db"));
+    try {
+      expect((verify.prepare("SELECT project_id FROM integration_projects WHERE server_id='srv_test' AND external_project_id='proj_tal'").get() as { project_id: string }).project_id).toBe("p_canon");
+      expect((verify.prepare("SELECT COUNT(*) AS n FROM memories WHERE project_id='p_canon'").get() as { n: number }).n).toBe(2);
+      expect((verify.prepare("SELECT COUNT(*) AS n FROM tasks WHERE project_id='p_canon'").get() as { n: number }).n).toBe(1);
+      const work = verify.prepare("SELECT archived_at FROM projects WHERE id='p_work'").get() as { archived_at: number | null };
+      const empty = verify.prepare("SELECT archived_at FROM projects WHERE id='p_empty'").get() as { archived_at: number | null };
+      const canon = verify.prepare("SELECT archived_at FROM projects WHERE id='p_canon'").get() as { archived_at: number | null };
+      expect(work.archived_at).toBeTruthy();
+      expect(empty.archived_at).toBeTruthy();
+      expect(canon.archived_at).toBeNull();
+    } finally {
+      verify.close();
+    }
+
+    const state = await ctx.harness.behavior.callRpc("project_state", { projectId: "proj_tal" }) as Record<string, any>;
+    expect(state).toMatchObject({
+      aksProjectId: "p_canon",
+      code: "TAL",
+      path: workspace,
+      duplicates: [],
+    });
+  });
+
   it("serializes duplicate projects without a code as null JSON", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-dup-code-"));
     cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));

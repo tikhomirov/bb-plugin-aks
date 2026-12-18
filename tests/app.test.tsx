@@ -21,6 +21,7 @@ function dashboard(overrides: Record<string, unknown> = {}) {
       extraConflictingPlugins: "",
       memoryHostId: "",
       aksHome: "",
+      autoHealProjects: true,
     },
     loadError: null,
     storage: {
@@ -315,18 +316,17 @@ describe("AKS Memory page", () => {
       if (input.dryRun) {
         return {
           ok: true,
-          action: "rebind",
-          message: "Проверка привязки: p_canon",
+          action: "dedupe",
+          message: "Проверка: перенести память 3, задачи 2 → CAN Canon (p_canon); архивировать дублей: 1",
           projects: [],
           bbProjects: [],
           duplicates: [],
-          result: { plan: { memories: 3, tasks: 2 } },
         };
       }
       return {
         ok: true,
-        action: "rebind",
-        message: "Привязка обновлена: p_dup → p_canon",
+        action: "dedupe",
+        message: "Дубль убран: перенесено память 3, задачи 2 → CAN Canon (p_canon); архивировано дублей: 1",
         projects: [],
         bbProjects: [],
         duplicates: [],
@@ -354,22 +354,19 @@ describe("AKS Memory page", () => {
     // Step 1: the button previews the move without touching data.
     fireEvent.click(slot.getByRole("button", { name: "Убрать дубль" }));
     await vi.waitFor(() => expect(rebind).toHaveBeenCalledWith({
-      action: "rebind",
+      action: "dedupe",
       projectId: "proj_dup",
-      aksProjectId: "p_canon",
       dryRun: true,
     }));
-    await slot.findByText(/Канон: CAN Canon \(p_canon\)/);
-    await slot.findByText(/память 3, задачи 2/);
+    await slot.findByText(/перенести память 3, задачи 2/);
 
-    // Step 2: confirmation performs the rebind.
+    // Step 2: confirmation performs the dedupe.
     fireEvent.click(slot.getByRole("button", { name: "Перенести и убрать дубль" }));
     await vi.waitFor(() => expect(rebind).toHaveBeenCalledWith({
-      action: "rebind",
+      action: "dedupe",
       projectId: "proj_dup",
-      aksProjectId: "p_canon",
     }));
-    await slot.findByText(/Привязка обновлена/);
+    await slot.findByText(/Дубль убран/);
     slot.lifecycle.unmount();
   });
 
@@ -403,18 +400,17 @@ describe("AKS Memory page", () => {
       if (input.dryRun) {
         return {
           ok: true,
-          action: "rebind",
-          message: "Проверка привязки: p_canon",
+          action: "dedupe",
+          message: "Проверка: перенести память 1, задачи 0 → CAN Canon (p_canon); архивировать дублей: 1",
           projects: [],
           bbProjects: [],
           duplicates: [],
-          result: { plan: { memories: 1, tasks: 0 } },
         };
       }
       return {
         ok: true,
-        action: "rebind",
-        message: "Привязка обновлена: p_dup → p_canon",
+        action: "dedupe",
+        message: "Дубль убран: перенесено память 1, задачи 0 → CAN Canon (p_canon); архивировано дублей: 1",
         projects: [],
         bbProjects: [],
         duplicates: [],
@@ -440,19 +436,63 @@ describe("AKS Memory page", () => {
 
     fireEvent.click(slot.getByRole("button", { name: "Убрать дубль" }));
     await vi.waitFor(() => expect(rebind).toHaveBeenCalledWith({
-      action: "rebind",
+      action: "dedupe",
       projectId: "proj_dup",
-      aksProjectId: "p_canon",
       dryRun: true,
     }));
-    await slot.findByText(/Канон: CAN Canon \(p_canon\)/);
+    await slot.findByText(/перенести память 1, задачи 0/);
     fireEvent.click(slot.getByRole("button", { name: "Перенести и убрать дубль" }));
     await vi.waitFor(() => expect(rebind).toHaveBeenCalledWith({
-      action: "rebind",
+      action: "dedupe",
       projectId: "proj_dup",
-      aksProjectId: "p_canon",
     }));
-    await slot.findByText(/Привязка обновлена/);
+    await slot.findByText(/Дубль убран/);
+    slot.lifecycle.unmount();
+  });
+
+  it("keeps a project adoption error visible after the failed attempt", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const customization = loaded.composerCustomizations[0]!;
+    const popup = customization.experimental_popups![0]!;
+    const projectState = vi.fn(async () => ({
+      id: "proj_dead",
+      name: "Dead path",
+      aksProjectId: "p_dead",
+      code: null,
+      path: "/home/alex/.bb/plugins/environment-git-worktree/host-data/worktrees/thr_x-1/dead",
+      bbProjectId: "proj_dead",
+      duplicates: [],
+      quality: {
+        hasQualityFile: false,
+        qualityFile: null,
+        adopted: false,
+        gates: { tdd: false, dor: false, dod: false },
+        warnings: ["quality.yml not found (.ai/quality.yml)"],
+      },
+    }));
+    const adopt = vi.fn(async () => ({
+      ok: false,
+      message: "Project path does not exist: /home/alex/.bb/plugins/environment-git-worktree/host-data/worktrees/thr_x-1/dead",
+    }));
+    const slot = renderSlot({ component: popup.component }, {}, {
+      context: { projectId: "proj_dead" },
+      composer: { scope: { kind: "new-thread" as const, projectId: "proj_dead" } },
+      rpc: {
+        project_state: projectState,
+        project_adopt: adopt,
+        aks_thread_pending_state: vi.fn(async () => ({
+          projectId: "proj_dead",
+          mode: "off",
+          role: null,
+          updatedAt: null,
+        })),
+      },
+    });
+    await slot.findByText("Dead path");
+    fireEvent.click(slot.getByRole("button", { name: "Внедрить AKS в проект" }));
+    await vi.waitFor(() => expect(adopt).toHaveBeenCalledWith({ projectId: "proj_dead" }));
+    const alert = await slot.findByRole("alert");
+    expect(alert.textContent).toContain("Project path does not exist");
     slot.lifecycle.unmount();
   });
 

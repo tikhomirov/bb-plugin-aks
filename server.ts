@@ -103,6 +103,7 @@ export const settingsSchema = z.object({
   extraConflictingPlugins: z.string(),
   memoryHostId: z.string(),
   aksHome: z.string(),
+  autoHealProjects: z.boolean(),
 });
 
 const dashboardSchema = z.object({
@@ -358,7 +359,7 @@ export const rpcContract = defineRpcContract({
   projects_binding: {
     input: z.object({
       projectId: z.string().trim().min(1).max(512).optional(),
-      action: z.enum(["list", "bind", "rebind"]).optional(),
+      action: z.enum(["list", "bind", "rebind", "dedupe", "reconcile"]).optional(),
       aksProjectId: z.string().trim().max(512).optional(),
       dryRun: z.boolean().optional(),
     }).strict(),
@@ -964,6 +965,11 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Mirror AKS tasks into the native BB Tasks tracker (AKS stays the source of truth)",
       default: false,
     },
+    autoHealProjects: {
+      type: "boolean",
+      label: "Automatically repair AKS project bindings and duplicate projects (worktree copies, empty duplicates)",
+      default: true,
+    },
   });
 
   const host = bb.hosts.experimental_client({ contract: hostContract });
@@ -1015,6 +1021,7 @@ export default async function plugin(bb: BbPluginApi) {
       extraConflictingPlugins: values.extraConflictingPlugins,
       memoryHostId: values.memoryHostId,
       aksHome: values.aksHome,
+      autoHealProjects: values.autoHealProjects,
     };
   }
 
@@ -1295,7 +1302,7 @@ export default async function plugin(bb: BbPluginApi) {
   ] as const;
   const ORCHESTRATOR_TOOLS = [
     ...ALL_MEMORY_TOOLS,
-    "aks_project_status", "aks_project_adopt", "aks_project_skills_sync",
+    "aks_project_status", "aks_project_adopt", "aks_project_skills_sync", "aks_project_reconcile",
     "aks_task_start", "aks_task_set_dor", "aks_task_record_test", "aks_task_metrics", "aks_task_check",
     "aks_task_report", "aks_task_repair", "aks_task_unblock",
     "aks_task_reopen", "aks_task_done", "aks_task_get", "aks_task_list", "aks_task_assign",
@@ -1553,7 +1560,7 @@ export default async function plugin(bb: BbPluginApi) {
     input: {
       projectId?: string;
       externalProjectId?: string;
-      action?: "list" | "bind" | "rebind";
+      action?: "list" | "bind" | "rebind" | "dedupe" | "reconcile";
       aksProjectId?: string;
       dryRun?: boolean;
     },
@@ -1574,7 +1581,7 @@ export default async function plugin(bb: BbPluginApi) {
         };
       }
       if (!input.projectId && !input.externalProjectId) {
-        throw new Error("projectId is required for bind/rebind");
+        throw new Error("projectId is required for bind/rebind/dedupe");
       }
       await requireReady();
       const target = await hostTarget();
@@ -1594,7 +1601,10 @@ export default async function plugin(bb: BbPluginApi) {
         domains: project.domains,
         aksProjectId,
       };
-      const callHost = async (operation: "project_bind" | "project_rebind", extra: Record<string, unknown>) => {
+      const callHost = async (
+        operation: "project_bind" | "project_rebind" | "project_reconcile",
+        extra: Record<string, unknown>,
+      ) => {
         const response = await host.call(
           "knowledge",
           {
@@ -1612,6 +1622,50 @@ export default async function plugin(bb: BbPluginApi) {
         );
         return response.result;
       };
+      if (action === "dedupe" || action === "reconcile") {
+        const result = await callHost(
+          "project_reconcile",
+          omitUndefined({
+            aksProjectId: input.aksProjectId?.trim() || undefined,
+            preferredPath: project.path,
+            dryRun: input.dryRun,
+          }),
+        ) as Record<string, unknown> | null;
+        const payload = asRecord(result);
+        const targetProject = asRecord(payload.target);
+        const counts = asRecord(payload.counts);
+        const memories = Number(counts.memories ?? 0) || 0;
+        const tasks = Number(counts.tasks ?? 0) || 0;
+        const archivedCount = Number(counts.archived ?? (Array.isArray(payload.archived) ? payload.archived.length : 0)) || 0;
+        const targetLabel = `${targetProject.code ? `${String(targetProject.code)} ` : ""}${String(targetProject.name ?? payload.to ?? "?")} (${String(targetProject.id ?? payload.to ?? "?")})`;
+        const actions = Array.isArray(payload.actions) ? payload.actions : [];
+        const conflicts = (Array.isArray(payload.conflicts) ? payload.conflicts : [])
+          .map((entry) => String(asRecord(entry).projectId ?? asRecord(entry).taskId ?? "?"));
+        const skippedActions = actions
+          .filter((entry) => asRecord(entry).type === "skip")
+          .map((entry) => String(asRecord(entry).projectId ?? asRecord(entry).from ?? "?"));
+        const attention = [...new Set([...conflicts, ...skippedActions])];
+        const skippedText = attention.length
+          ? `; требуют внимания: ${attention.join(", ")}`
+          : "";
+        const message = input.dryRun
+          ? `Проверка: перенести память ${memories}, задачи ${tasks} → ${targetLabel}; архивировать дублей: ${archivedCount}${skippedText}`
+          : `Дубль убран: перенесено память ${memories}, задачи ${tasks} → ${targetLabel}`
+            + `${archivedCount ? `; архивировано дублей: ${archivedCount}` : ""}${skippedText}`;
+        if (!input.dryRun) {
+          projectBindingCache.clear();
+          invalidateProjectSnapshots();
+        }
+        return {
+          ok: true,
+          action,
+          message,
+          projects: [],
+          bbProjects: [],
+          duplicates: [],
+          result,
+        };
+      }
       const operation: "project_bind" | "project_rebind" = action === "bind" ? "project_bind" : "project_rebind";
       const result = await callHost(
         operation,
@@ -1645,6 +1699,55 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   let skillTextCache: string | undefined;
+  async function runProjectReconcile(
+    input: { projectId?: string | null; all?: boolean; dryRun?: boolean },
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    await requireReady();
+    const target = await hostTarget();
+    const config = await bb.sdk.system.config() as { serverId?: string };
+    if (!config.serverId) throw new Error("BB server identity is unavailable");
+    let request: Record<string, unknown>;
+    if (input.all) {
+      const projects = await (bb.sdk.projects.list() as Promise<unknown[]>).catch(() => []);
+      const preferredPaths: Record<string, string> = {};
+      for (const item of projects) {
+        const record = asRecord(item);
+        if (typeof record.id !== "string" || !record.id) continue;
+        const path = firstProjectSourcePath(record);
+        if (path) preferredPaths[record.id] = path;
+      }
+      request = {
+        operation: "project_reconcile",
+        input: omitUndefined({ all: true, dryRun: input.dryRun, preferredPaths }),
+      };
+    } else {
+      const projectId = input.projectId?.trim();
+      if (!projectId) throw new Error("projectId is required for project reconcile");
+      const project = await bbProjectContext(projectId);
+      request = omitUndefined({
+        operation: "project_reconcile",
+        serverId: config.serverId,
+        externalProjectId: projectId,
+        path: project.path,
+        input: omitUndefined({ preferredPath: project.path, dryRun: input.dryRun }),
+      });
+    }
+    const response = await host.call(
+      "knowledge",
+      { home: target.home, request } as never,
+      { hostId: target.hostId, ...(signal ? { signal } : {}) },
+    );
+    const report = asRecord(response.result);
+    if (!input.dryRun) {
+      projectBindingCache.clear();
+      invalidateProjectSnapshots();
+      const totals = asRecord(report.totals);
+      const changed = (Number(totals.archived ?? 0) + Number(totals.memories ?? 0) + Number(totals.tasks ?? 0)) > 0;
+      if (changed) publishDashboardChanged();
+    }
+    return report;
+  }
   async function readSkillText(): Promise<string> {
     if (skillTextCache !== undefined) return skillTextCache;
     for (const candidate of [
@@ -2381,6 +2484,20 @@ export default async function plugin(bb: BbPluginApi) {
           } catch { /* handled below */ }
         }
         if (!projectId) throw new Error("projectId or a threadId with a project is required");
+        let healedNote = "";
+        try {
+          const values = await settings.get();
+          if (values.autoHealProjects) {
+            const report = await runProjectReconcile({ projectId }, context?.experimental_signal);
+            const healed = asRecord(report.counts);
+            const memories = Number(healed.memories ?? 0) || 0;
+            const tasks = Number(healed.tasks ?? 0) || 0;
+            const archived = Number(healed.archived ?? 0) || 0;
+            if (memories || tasks || archived) {
+              healedNote = `; авто-исправление: перенесено память ${memories}, задачи ${tasks}, архивировано дублей ${archived}`;
+            }
+          }
+        } catch { /* auto-heal is best effort; adopt reports its own errors */ }
         const prompts = await collectProjectPromptTexts(bb.sdk, projectId, context?.experimental_signal).catch(() => []);
         const result = await knowledge(
           { operation: "project_adopt", input: { prompts } },
@@ -2413,7 +2530,7 @@ export default async function plugin(bb: BbPluginApi) {
           `гейты TDD=${gates.tdd ? "да" : "нет"} · DoR=${gates.dor ? "да" : "нет"} · DoD=${gates.dod ? "да" : "нет"}`,
           `${createdDocs ? `файлов проекта создано ${createdDocs}; ` : ""}навыки проекта: зарегистрировано ${listCount(skillsSync, "registered")}, обновлено ${listCount(skillsSync, "updated")}`,
           historyPart,
-        ].join("; ");
+        ].join("; ") + healedNote;
         return { ok: true, message, result };
       } catch (error) {
         return { ok: false, message: messageOf(error) };
@@ -3395,6 +3512,35 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   registerAgentTool({
+    name: "aks_project_reconcile",
+    description: "Repair AKS project conflicts for the current project: choose the canonical project, move memories/tasks from duplicate or transient git-worktree records, rebind the BB project and archive empty duplicates. Safe dry-run is available.",
+    instructions: TOOL_INSTRUCTIONS.project,
+    presentation: {
+      label: { pending: "Reconciling AKS project", completed: "Reconciled AKS project" },
+    },
+    parameters: z.object({
+      dryRun: z.boolean().optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_project_reconcile", ctx);
+      const report = await runProjectReconcile({
+        projectId: ctx.projectId,
+        dryRun: input.dryRun,
+      }, ctx.signal);
+      const payload = asRecord(report);
+      const target = asRecord(payload.target);
+      const counts = asRecord(payload.counts);
+      const conflicts = Array.isArray(payload.conflicts) ? payload.conflicts.length : 0;
+      return bounded(
+        `${input.dryRun ? "Проверка" : "Сверка"}: ${String(payload.from ?? "?")} → `
+        + `${target.code ? `${String(target.code)} ` : ""}${String(target.name ?? "?")} (${String(target.id ?? payload.to ?? "?")}); `
+        + `память ${String(counts.memories ?? 0)}, задачи ${String(counts.tasks ?? 0)}, архив ${String(counts.archived ?? 0)}`
+        + `${conflicts ? `; конфликтов: ${conflicts}` : ""}`,
+      );
+    },
+  });
+
+  registerAgentTool({
     name: "aks_task_assign",
     description: "Assign an AKS task to a role (orchestrator|test-writer|implementer|verifier|human) and/or an assignee thread/agent id. Used by the orchestrator before spawning or when switching roles.",
     instructions: TOOL_INSTRUCTIONS.lifecycle,
@@ -3956,6 +4102,7 @@ export default async function plugin(bb: BbPluginApi) {
     "  bb aks retro [--project ID] [--json]",
     "  bb aks project status [--project ID] [--json]",
     "  bb aks project rebind --to <aksProjectId> [--external ID] [--dry-run] [--project ID] [--json]",
+    "  bb aks project reconcile [--all] [--dry-run] [--project ID] [--json]",
     "  bb aks skills list [--all] [--json]",
     "  bb aks skills search <query> [--online] [--json]",
     "  bb aks skills get <name> [--json]",
@@ -4467,8 +4614,9 @@ export default async function plugin(bb: BbPluginApi) {
               return { exitCode: 0, stdout: jsonOutput ? json(result) : formatProjectStatus(result) };
             }
             if (action === "rebind") {
-              const external = values.external ?? ctx.projectId ?? values.project ?? null;
-              const projectId = ctx.projectId ?? values.project ?? values.external ?? null;
+              const explicitProject = values.project ?? null;
+              const projectId = explicitProject ?? ctx.projectId ?? values.external ?? null;
+              const external = values.external ?? explicitProject ?? ctx.projectId ?? null;
               if (!external && !projectId) {
                 throw new Error("project rebind requires project context or --external <id>");
               }
@@ -4487,6 +4635,44 @@ export default async function plugin(bb: BbPluginApi) {
                 };
               }
               return { exitCode: 0, stdout: jsonOutput ? json(result) : result.message };
+            }
+            if (action === "reconcile" || action === "repair") {
+              const all = flags.has("all");
+              const dryRun = flags.has("dry-run");
+              const projectId = values.project ?? ctx.projectId ?? null;
+              if (!all && !projectId) {
+                throw new Error("project reconcile requires --all or a project context/--project <id>");
+              }
+              const report = await runProjectReconcile(
+                { projectId: all ? null : projectId, all, dryRun },
+                ctx.signal,
+              );
+              if (jsonOutput) return { exitCode: 0, stdout: json(report) };
+              const totals = asRecord(report.totals);
+              const projects = Array.isArray(report.projects)
+                ? report.projects as Array<Record<string, unknown>>
+                : [];
+              const interesting = projects.filter((entry) => {
+                const counts = asRecord(entry.counts);
+                return Number(counts.memories ?? 0) + Number(counts.tasks ?? 0) + Number(counts.archived ?? 0) > 0
+                  || (Array.isArray(entry.conflicts) && entry.conflicts.length > 0)
+                  || Boolean(entry.error);
+              });
+              const lines = [
+                `${dryRun ? "Проверка" : "Сверка"} проектов AKS: проверено ${Number(totals.projects ?? projects.length)}; перенесено память ${Number(totals.memories ?? 0)}, задачи ${Number(totals.tasks ?? 0)}; архивировано дублей ${Number(totals.archived ?? 0)}; конфликтов ${Number(totals.conflicts ?? 0)}`,
+              ];
+              for (const entry of (all ? interesting : projects)) {
+                const target = asRecord(entry.target);
+                const counts = asRecord(entry.counts);
+                const conflicts = Array.isArray(entry.conflicts) ? entry.conflicts.length : 0;
+                lines.push(
+                  `- ${String(entry.projectId ?? "?")}: ${String(entry.from ?? "?")} → `
+                  + `${target.code ? `${String(target.code)} ` : ""}${String(target.name ?? entry.to ?? "?")} (${String(target.id ?? entry.to ?? "?")})`
+                  + `; память ${Number(counts.memories ?? 0)}, задачи ${Number(counts.tasks ?? 0)}, архив ${Number(counts.archived ?? 0)}`
+                  + `${conflicts ? `; конфликтов: ${conflicts}` : ""}${entry.error ? `; ошибка: ${String(entry.error)}` : ""}`,
+                );
+              }
+              return { exitCode: 0, stdout: lines.join("\n") };
             }
             throw new Error(`Unknown project action: ${action}`);
           }
@@ -4669,6 +4855,25 @@ export default async function plugin(bb: BbPluginApi) {
         };
       }
     },
+  });
+
+  // --- Automatic project conflict sweep: repairs worktree duplicates,
+  // stale bindings and empty duplicate records every five minutes without
+  // user interaction. Safe by design: task conflicts are reported, not forced. ---
+  bb.background.schedule("aks-project-reconcile", "*/5 * * * *", async () => {
+    try {
+      const values = await settings.get();
+      if (values.autoHealProjects === false) return;
+      const state = await ensureActivation();
+      if (state.state !== "ready") return;
+      const report = await runProjectReconcile({ all: true });
+      const totals = asRecord(report.totals);
+      if (Number(totals.archived ?? 0) || Number(totals.memories ?? 0) || Number(totals.tasks ?? 0)) {
+        bb.log.info(`project reconcile sweep: ${JSON.stringify(totals)}`);
+      }
+    } catch (error) {
+      bb.log.warn(`project reconcile sweep failed: ${messageOf(error)}`);
+    }
   });
 
   bb.onDispose(() => {

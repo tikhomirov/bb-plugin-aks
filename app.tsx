@@ -464,48 +464,37 @@ function ProjectsTab({
   const [bindingBusy, setBindingBusy] = useState<string | null>(null);
   const [bindingNotice, setBindingNotice] = useState<string | null>(null);
   const [bindingError, setBindingError] = useState<string | null>(null);
-  const [fixPreview, setFixPreview] = useState<Record<string, { targetId: string; message: string }>>({});
+  const [fixPreview, setFixPreview] = useState<Record<string, string>>({});
   const [fixBusy, setFixBusy] = useState<string | null>(null);
 
-  const previewFixDuplicate = (project: DashboardData["projects"][number], duplicateId: string) => {
-    if (!project.bbProjectId || !duplicateId) return;
+  const previewFixDuplicate = (project: DashboardData["projects"][number]) => {
+    if (!project.bbProjectId) return;
     setFixBusy(project.id);
     setBindingError(null);
     setBindingNotice(null);
     rpc.call("projects_binding", {
-      action: "rebind",
+      action: "dedupe",
       projectId: project.bbProjectId,
-      aksProjectId: duplicateId,
       dryRun: true,
     }).then((result) => {
       if (!result.ok) {
         setBindingError(result.message || "Не удалось проверить перенос");
         return;
       }
-      const duplicate = project.health?.duplicates?.find((entry) => entry.id === duplicateId);
-      const plan = (result as { result?: { plan?: { memories?: unknown; tasks?: unknown } } }).result?.plan;
-      setFixPreview((current) => ({
-        ...current,
-        [project.id]: {
-          targetId: duplicateId,
-          message: `Канон: ${duplicate?.code ? `${duplicate.code} ` : ""}${duplicate?.name ?? duplicateId} (${duplicateId}).`
-            + ` Переедет: память ${plan?.memories ?? 0}, задачи ${plan?.tasks ?? 0}.`,
-        },
-      }));
+      setFixPreview((current) => ({ ...current, [project.id]: result.message }));
     }, (cause: unknown) => {
       setBindingError(cause instanceof Error ? cause.message : String(cause));
     }).finally(() => setFixBusy(null));
   };
 
-  const confirmFixDuplicate = (project: DashboardData["projects"][number], duplicateId: string) => {
-    if (!project.bbProjectId || !duplicateId) return;
+  const confirmFixDuplicate = (project: DashboardData["projects"][number]) => {
+    if (!project.bbProjectId) return;
     setFixBusy(project.id);
     setBindingError(null);
     setBindingNotice(null);
     rpc.call("projects_binding", {
-      action: "rebind",
+      action: "dedupe",
       projectId: project.bbProjectId,
-      aksProjectId: duplicateId,
     }).then((result) => {
       if (result.ok) {
         setBindingNotice(result.message || "Дубль убран");
@@ -652,12 +641,12 @@ function ProjectsTab({
                 {health?.duplicate && project.bbProjectId ? (
                   fixPreview[project.id] ? (
                     <div className="mt-2 rounded-lg border border-primary/40 bg-primary/10 px-3 py-2 text-xs">
-                      <p className="font-medium">{fixPreview[project.id].message}</p>
+                      <p className="font-medium">{fixPreview[project.id]}</p>
                       <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                         <Button
                           size="sm"
                           disabled={fixBusy === project.id}
-                          onClick={() => void confirmFixDuplicate(project, fixPreview[project.id].targetId)}
+                          onClick={() => void confirmFixDuplicate(project)}
                         >
                           {fixBusy === project.id ? "Переношу…" : "Перенести и убрать дубль"}
                         </Button>
@@ -681,7 +670,7 @@ function ProjectsTab({
                       size="sm"
                       className="mt-2"
                       disabled={fixBusy === project.id}
-                      onClick={() => void previewFixDuplicate(project, project.health?.duplicates?.[0]?.id ?? "")}
+                      onClick={() => void previewFixDuplicate(project)}
                     >
                       {fixBusy === project.id ? "Проверяю…" : "Убрать дубль"}
                     </Button>
@@ -1294,6 +1283,7 @@ function SettingsTab({
       extraConflictingPlugins: form.extraConflictingPlugins,
       memoryHostId: form.memoryHostId,
       aksHome: form.aksHome,
+      autoHealProjects: form.autoHealProjects,
     }).then(() => {
       setDirty(false);
       setMessage("Настройки сохранены, активация перепроверена");
@@ -1325,6 +1315,22 @@ function SettingsTab({
                   setForm({ ...form, autoDisableConflicts: checked });
                 }}
                 label="Автоматически отключать конфликтующие плагины памяти"
+              />
+            </SettingRow>
+
+            <SettingRow
+              label="Автоматически исправлять конфликты проектов AKS"
+              hint="Фоновая сверка переносит данные из дублей и git-worktree копий в канонический проект, перепривязывает BB-проект и архивирует пустые дубли. Конфликты задач не форсируются."
+              htmlFor="aks-auto-heal"
+            >
+              <Switch
+                id="aks-auto-heal"
+                checked={form.autoHealProjects}
+                onChange={(checked) => {
+                  setDirty(true);
+                  setForm({ ...form, autoHealProjects: checked });
+                }}
+                label="Автоматически исправлять конфликты проектов AKS"
               />
             </SettingRow>
 
@@ -1928,44 +1934,38 @@ function AksPanel() {
 
   const project = state?.project ?? projectState;
   const duplicates = project?.duplicates ?? [];
-  const duplicateTarget = duplicates[0] ?? null;
+  const hasDuplicates = duplicates.length > 0;
   const [fixPreview, setFixPreview] = useState<string | null>(null);
   const [fixBusy, setFixBusy] = useState(false);
 
   const previewFixDuplicate = () => {
-    if (!project?.bbProjectId || !duplicateTarget) return;
+    if (!project?.bbProjectId) return;
     setFixBusy(true);
     setNotice(null);
     setError(null);
     rpc.call("projects_binding", {
-      action: "rebind",
+      action: "dedupe",
       projectId: project.bbProjectId,
-      aksProjectId: duplicateTarget.id,
       dryRun: true,
     }).then((result) => {
       if (!result.ok) {
         setError(result.message || "Не удалось проверить перенос");
         return;
       }
-      const plan = (result as { result?: { plan?: { memories?: unknown; tasks?: unknown } } }).result?.plan;
-      setFixPreview(
-        `Канон: ${duplicateTarget.code ? `${duplicateTarget.code} ` : ""}${duplicateTarget.name} (${duplicateTarget.id}).`
-        + ` Переедет: память ${plan?.memories ?? 0}, задачи ${plan?.tasks ?? 0}.`,
-      );
+      setFixPreview(result.message);
     }, (cause: unknown) => {
       setError(errorMessage(cause));
     }).finally(() => setFixBusy(false));
   };
 
   const confirmFixDuplicate = () => {
-    if (!project?.bbProjectId || !duplicateTarget) return;
+    if (!project?.bbProjectId) return;
     setFixBusy(true);
     setNotice(null);
     setError(null);
     rpc.call("projects_binding", {
-      action: "rebind",
+      action: "dedupe",
       projectId: project.bbProjectId,
-      aksProjectId: duplicateTarget.id,
     }).then((result) => {
       if (!result.ok) {
         setError(result.message || "Не удалось убрать дубль");
@@ -1980,7 +1980,7 @@ function AksPanel() {
   };
 
   const adoptProject = () => {
-    const targetProjectId = project?.id ?? projectId;
+    const targetProjectId = project?.bbProjectId ?? project?.id ?? projectId;
     if (!targetProjectId) return;
     setBusy(true);
     setNotice(null);
@@ -1989,9 +1989,12 @@ function AksPanel() {
       projectId: targetProjectId,
       ...(threadId ? { threadId } : {}),
     }).then((result) => {
-      if (result.ok) setNotice(result.message);
-      else setError(result.message);
-      load();
+      if (result.ok) {
+        setNotice(result.message);
+        load();
+      } else {
+        setError(result.message || "Не удалось внедрить AKS в проект");
+      }
     }, (cause: unknown) => {
       setError(errorMessage(cause));
     }).finally(() => setBusy(false));
@@ -2190,7 +2193,7 @@ function AksPanel() {
                 {warnings.slice(0, 3).map((warning) => <li key={warning}>⚠ {warning}</li>)}
               </ul>
             ) : null}
-            {duplicateTarget && project?.bbProjectId ? (
+            {hasDuplicates && project?.bbProjectId ? (
               fixPreview ? (
                 <div className="rounded-md border border-primary/40 bg-primary/10 px-2 py-1.5 text-[11px]">
                   <p className="font-medium">{fixPreview}</p>

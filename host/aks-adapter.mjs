@@ -75,36 +75,60 @@ function projectBrief(row) {
   };
 }
 
+function isWorktreeProjectPath(value) {
+  const normalized = String(value ?? '').replaceAll('\\', '/');
+  return /(?:^|\/)\.bb\/plugins\/[^/]*worktree[^/]*\//u.test(normalized)
+    || /(?:^|\/)worktrees\/thr_[^/]+\//u.test(normalized);
+}
+
 function duplicateProjectMap(rows) {
-  const groups = new Map();
-  const add = (key, row) => {
-    if (!key) return;
-    const list = groups.get(key) ?? [];
-    list.push(row);
-    groups.set(key, list);
+  const active = rows.filter((row) => (
+    row && !String(row.id ?? '').startsWith('legacy_') && !row.archived_at
+  ));
+  const samePath = (a, b) => Boolean(a.path && b.path && a.path === b.path);
+  const remoteOf = (row) => String(row.remote ?? '').trim().toLowerCase().replace(/\.git$/u, '');
+  const sameRemote = (a, b) => {
+    const ra = remoteOf(a);
+    return Boolean(ra && ra === remoteOf(b));
   };
-  for (const row of rows) {
-    if (String(row.id ?? '').startsWith('legacy_')) continue;
-    if (row.path) add(`path:${row.path}`, row);
-    const name = String(row.name ?? '').trim().toLowerCase();
-    if (name) add(`name:${name}`, row);
-  }
+  const sameName = (a, b) => {
+    const na = String(a.name ?? '').trim().toLowerCase();
+    return Boolean(na && na === String(b.name ?? '').trim().toLowerCase());
+  };
+  const isDuplicatePair = (a, b) => {
+    if (samePath(a, b) || sameRemote(a, b)) return true;
+    // A transient git-worktree copy or a record without a path is a duplicate
+    // of its source project by name; two real projects with different paths
+    // that merely share a name are not.
+    return sameName(a, b)
+      && (isWorktreeProjectPath(a.path) || isWorktreeProjectPath(b.path) || !a.path || !b.path);
+  };
   const result = new Map();
-  for (const list of groups.values()) {
-    const unique = [...new Map(list.map((row) => [row.id, row])).values()];
-    if (unique.length < 2) continue;
-    for (const row of unique) {
-      const existing = result.get(row.id) ?? [];
-      for (const other of unique) {
-        if (other.id === row.id) continue;
-        if (!existing.some((entry) => entry.id === other.id)) {
-          existing.push({ id: other.id, name: other.name, code: other.code ?? null, path: other.path ?? null });
-        }
-      }
-      result.set(row.id, existing);
+  for (const row of active) {
+    const duplicates = [];
+    for (const other of active) {
+      if (other.id === row.id || !isDuplicatePair(row, other)) continue;
+      duplicates.push({
+        id: other.id,
+        name: other.name,
+        code: other.code ?? null,
+        path: other.path ?? null,
+        archived_at: other.archived_at ?? null,
+      });
     }
+    if (duplicates.length) result.set(row.id, duplicates);
   }
   return result;
+}
+
+function projectRowsForDuplicates(db) {
+  let rows = [];
+  try {
+    rows = db.prepare('SELECT id, name, code, path, remote, domains, archived_at FROM projects').all();
+  } catch {
+    rows = db.prepare('SELECT id, name, code, path, remote, domains FROM projects').all();
+  }
+  return rows.filter((row) => !row.archived_at);
 }
 
 function qualityGateState(quality) {
@@ -166,10 +190,11 @@ function readDashboard(home) {
   const config = loadConfig(p);
   const db = new DatabaseSync(p.memoryDb, { readOnly: true });
   try {
-    const projectRows = db.prepare(`
-      SELECT id, name, code, path, remote, domains, created_at, last_seen
+    const rawProjectRows = db.prepare(`
+      SELECT id, name, code, path, remote, domains, created_at, last_seen, archived_at
       FROM projects
     `).all();
+    const projectRows = rawProjectRows.filter((row) => !row.archived_at);
     const bindingRows = db.prepare(`
       SELECT server_id, external_project_id, project_id FROM integration_projects
     `).all();
@@ -1231,6 +1256,11 @@ function bindProjectCanonical(store, db, request) {
   }
   if (!targetProject && request.path) {
     const normalizedPath = normalizePath(request.path);
+    if (isWorktreeProjectPath(normalizedPath)) {
+      throw new Error(
+        `Refusing to register a transient git worktree as an AKS project: ${normalizedPath}. Bind the BB project source path instead.`,
+      );
+    }
     const code = request.code ? String(request.code).trim().toUpperCase() : null;
     if (code) {
       const owner = db.prepare('SELECT id FROM projects WHERE code = ?').get(code);
@@ -1523,6 +1553,300 @@ function fallbackProjectResolve(db, request) {
   };
 }
 
+function canonicalDuplicateScore(db, row, preferredPath) {
+  let score = 0;
+  const path = typeof row.path === 'string' ? row.path : '';
+  if (path && preferredPath) {
+    try {
+      if (normalizePath(path) === normalizePath(preferredPath)) score += 1000;
+    } catch { /* invalid path loses the preference */ }
+  }
+  if (row.code) score += 200;
+  if (path && !isWorktreeProjectPath(path)) score += 100;
+  if (path && fs.existsSync(path)) score += 40;
+  try {
+    const data = Number(db.prepare('SELECT COUNT(*) AS count FROM memories WHERE project_id=?').get(row.id)?.count ?? 0)
+      + Number(db.prepare('SELECT COUNT(*) AS count FROM tasks WHERE project_id=?').get(row.id)?.count ?? 0);
+    score += Math.min(80, data / 10);
+  } catch { /* data weight is best effort */ }
+  return score;
+}
+
+function projectDataCounts(db, id) {
+  const count = (table) => {
+    try { return Number(db.prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE project_id=?`).get(id)?.count ?? 0); }
+    catch { return 0; }
+  };
+  return {
+    memories: count('memories'),
+    tasks: count('tasks'),
+    skills: count('project_skills'),
+    bindings: count('integration_projects'),
+  };
+}
+
+function projectTaskConflicts(db, sourceId, targetId) {
+  const conflicts = [];
+  try {
+    const source = db.prepare('SELECT id, number FROM tasks WHERE project_id=?').all(sourceId);
+    const target = db.prepare('SELECT id, number FROM tasks WHERE project_id=?').all(targetId);
+    const ids = new Set(target.map((row) => row.id));
+    const numbers = new Set(target.map((row) => Number(row.number)));
+    for (const row of source) {
+      if (ids.has(row.id)) conflicts.push({ type: 'task_id', taskId: row.id });
+      if (numbers.has(Number(row.number))) conflicts.push({ type: 'task_number', taskId: row.id, number: Number(row.number) });
+    }
+  } catch { /* no tasks table */ }
+  return conflicts;
+}
+
+function moveProjectSkills(db, sourceId, targetId) {
+  let moved = 0;
+  const skipped = [];
+  try {
+    const targetNames = new Set(db.prepare('SELECT name FROM project_skills WHERE project_id=?').all(targetId).map((row) => row.name));
+    const update = db.prepare('UPDATE project_skills SET project_id=? WHERE id=?');
+    for (const row of db.prepare('SELECT id, name FROM project_skills WHERE project_id=?').all(sourceId)) {
+      if (targetNames.has(row.name)) {
+        skipped.push(row.name);
+        continue;
+      }
+      update.run(targetId, row.id);
+      targetNames.add(row.name);
+      moved += 1;
+    }
+  } catch { /* older database without project_skills */ }
+  return { moved, skipped };
+}
+
+function mergeDuplicateProject(db, sourceId, targetId, dryRun) {
+  const conflicts = projectTaskConflicts(db, sourceId, targetId);
+  if (conflicts.length) return { ok: false, conflicts, counts: { memories: 0, tasks: 0, skills: 0 }, skippedSkills: [] };
+  const counts = projectDataCounts(db, sourceId);
+  let skippedSkills = [];
+  if (!dryRun) {
+    transaction(db, () => {
+      db.prepare('UPDATE memories SET project_id=? WHERE project_id=?').run(targetId, sourceId);
+      db.prepare('UPDATE tasks SET project_id=? WHERE project_id=?').run(targetId, sourceId);
+      skippedSkills = moveProjectSkills(db, sourceId, targetId).skipped;
+    });
+  }
+  return {
+    ok: true,
+    conflicts: [],
+    counts: { memories: counts.memories, tasks: counts.tasks, skills: counts.skills },
+    skippedSkills,
+  };
+}
+
+function archiveProjectRow(db, id, stamp) {
+  try { db.prepare('UPDATE projects SET archived_at = ? WHERE id = ?').run(stamp, id); }
+  catch { /* archived column absent in very old databases */ }
+}
+
+function reconcileOneProject(db, store, options) {
+  const {
+    serverId,
+    externalProjectId,
+    preferredPath = '',
+    explicitId = '',
+    dryRun = false,
+  } = options;
+  const bindingRow = db.prepare('SELECT project_id FROM integration_projects WHERE server_id=? AND external_project_id=?')
+    .get(serverId, externalProjectId);
+  const own = bindingRow ? projectById(db, bindingRow.project_id) : null;
+  if (!own) throw new Error(`Project binding not found for ${serverId}/${externalProjectId}`);
+  const rows = projectRowsForDuplicates(db);
+  const duplicates = duplicateProjectMap(rows).get(own.id) ?? [];
+  const groupIds = new Set([own.id, ...duplicates.map((entry) => entry.id)]);
+  const group = rows.filter((row) => groupIds.has(row.id));
+  let target = explicitId
+    ? group.find((row) => row.id === explicitId) ?? projectById(db, explicitId)
+    : null;
+  if (!target) {
+    target = [...group].sort((a, b) => (
+      canonicalDuplicateScore(db, b, preferredPath) - canonicalDuplicateScore(db, a, preferredPath)
+      || String(a.id).localeCompare(String(b.id))
+    ))[0] ?? own;
+  }
+  const actions = [];
+  const conflicts = [];
+  const archived = [];
+  let movedMemories = 0;
+  let movedTasks = 0;
+  const stamp = now();
+
+  const moveOwnToTarget = () => {
+    if (target.id === own.id) return;
+    const ownConflicts = projectTaskConflicts(db, own.id, target.id);
+    if (ownConflicts.length) {
+      conflicts.push({ projectId: own.id, targetId: target.id, conflicts: ownConflicts });
+      actions.push({ type: 'skip', reason: 'task-conflict', from: own.id, to: target.id, conflicts: ownConflicts });
+      return;
+    }
+    const ownCounts = projectDataCounts(db, own.id);
+    let rebind = null;
+    if (!dryRun) {
+      try {
+        if (typeof store.rebindProject === 'function') {
+          rebind = store.rebindProject({ serverId, externalProjectId, aksProjectId: target.id, dryRun: false });
+        } else {
+          rebind = fallbackProjectRebind(db, {
+            serverId,
+            externalProjectId,
+            path: preferredPath,
+            input: { aksProjectId: target.id, dryRun: false },
+          });
+        }
+        transaction(db, () => {
+          moveProjectSkills(db, own.id, target.id);
+          archiveProjectRow(db, own.id, stamp);
+        });
+      } catch (error) {
+        conflicts.push({ projectId: own.id, targetId: target.id, reason: String(error?.message ?? error) });
+        actions.push({ type: 'skip', reason: 'rebind-failed', from: own.id, to: target.id, error: String(error?.message ?? error) });
+        return;
+      }
+    }
+    archived.push({ id: own.id, name: own.name, path: own.path ?? null, reason: 'rebound-source' });
+    const counts = rebind?.counts ?? rebind?.moved ?? { memories: ownCounts.memories, tasks: ownCounts.tasks };
+    movedMemories += Number(counts.memories ?? ownCounts.memories) || 0;
+    movedTasks += Number(counts.tasks ?? ownCounts.tasks) || 0;
+    actions.push({
+      type: 'rebind',
+      from: own.id,
+      to: target.id,
+      counts: { memories: counts.memories ?? ownCounts.memories, tasks: counts.tasks ?? ownCounts.tasks },
+      dryRun,
+    });
+  };
+  moveOwnToTarget();
+
+  for (const row of group) {
+    if (row.id === target.id || row.id === own.id) continue;
+    const counts = projectDataCounts(db, row.id);
+    if (counts.bindings > 0) {
+      conflicts.push({ projectId: row.id, targetId: target.id, reason: 'bound-to-another-bb-project' });
+      actions.push({ type: 'skip', reason: 'bound-to-another-bb-project', projectId: row.id });
+      continue;
+    }
+    if (counts.memories === 0 && counts.tasks === 0 && counts.skills === 0) {
+      if (!dryRun) archiveProjectRow(db, row.id, stamp);
+      archived.push({ id: row.id, name: row.name, path: row.path ?? null, reason: 'empty-duplicate' });
+      actions.push({ type: 'archive', projectId: row.id, reason: 'empty-duplicate', dryRun });
+      continue;
+    }
+    const merged = mergeDuplicateProject(db, row.id, target.id, dryRun);
+    if (!merged.ok) {
+      conflicts.push({ projectId: row.id, targetId: target.id, conflicts: merged.conflicts });
+      actions.push({ type: 'skip', reason: 'task-conflict', projectId: row.id, conflicts: merged.conflicts });
+      continue;
+    }
+    if (!dryRun) archiveProjectRow(db, row.id, stamp);
+    archived.push({ id: row.id, name: row.name, path: row.path ?? null, reason: 'merged-duplicate' });
+    movedMemories += merged.counts.memories;
+    movedTasks += merged.counts.tasks;
+    actions.push({
+      type: 'merge',
+      projectId: row.id,
+      to: target.id,
+      counts: merged.counts,
+      skippedSkills: merged.skippedSkills,
+      dryRun,
+    });
+  }
+  if (!dryRun && target.id !== own.id) {
+    // Metadata like code/path may have been missing on the canonical record.
+    try {
+      const refreshed = projectById(db, target.id) ?? target;
+      fillProjectMetadata(db, refreshed, {
+        path: preferredPath || own.path || undefined,
+        remote: own.remote || undefined,
+        code: own.code || undefined,
+      }, { strict: false });
+    } catch { /* metadata fill is best effort */ }
+  }
+  return {
+    ok: true,
+    projectId: externalProjectId,
+    from: own.id,
+    to: target.id,
+    target: projectBrief(projectById(db, target.id) ?? target),
+    dryRun,
+    applied: !dryRun,
+    alreadyTarget: target.id === own.id,
+    actions,
+    archived,
+    conflicts,
+    counts: {
+      memories: movedMemories,
+      tasks: movedTasks,
+      archived: archived.length,
+      actions: actions.length,
+    },
+  };
+}
+
+function reconcileProjects(db, store, request) {
+  const input = request.input ?? {};
+  const dryRun = Boolean(input.dryRun);
+  const projects = [];
+  if (input.all) {
+    const bindings = db.prepare('SELECT server_id AS serverId, external_project_id AS externalProjectId FROM integration_projects ORDER BY server_id, external_project_id').all();
+    const preferred = input.preferredPaths && typeof input.preferredPaths === 'object' ? input.preferredPaths : {};
+    for (const binding of bindings) {
+      try {
+        projects.push(reconcileOneProject(db, store, {
+          serverId: binding.serverId,
+          externalProjectId: binding.externalProjectId,
+          preferredPath: typeof preferred[binding.externalProjectId] === 'string' ? preferred[binding.externalProjectId] : '',
+          dryRun,
+        }));
+      } catch (error) {
+        projects.push({
+          ok: false,
+          projectId: binding.externalProjectId,
+          error: String(error?.message ?? error),
+        });
+      }
+    }
+  } else {
+    if (!request.serverId || !request.externalProjectId) throw new Error('Trusted project context is required');
+    projects.push(reconcileOneProject(db, store, {
+      serverId: request.serverId,
+      externalProjectId: request.externalProjectId,
+      preferredPath: input.preferredPath ?? request.path ?? '',
+      explicitId: input.aksProjectId ?? '',
+      dryRun,
+    }));
+  }
+  const totals = projects.reduce((sum, entry) => {
+    sum.projects += 1;
+    sum.memories += Number(entry.counts?.memories ?? 0) || 0;
+    sum.tasks += Number(entry.counts?.tasks ?? 0) || 0;
+    sum.archived += Number(entry.counts?.archived ?? 0) || 0;
+    sum.conflicts += Array.isArray(entry.conflicts) ? entry.conflicts.length : 0;
+    return sum;
+  }, { projects: 0, memories: 0, tasks: 0, archived: 0, conflicts: 0 });
+  const first = projects[0] ?? {};
+  return {
+    ok: true,
+    dryRun,
+    applied: !dryRun,
+    projects,
+    totals,
+    ...(projects.length === 1 ? {
+      from: first.from,
+      to: first.to,
+      target: first.target,
+      actions: first.actions ?? [],
+      archived: first.archived ?? [],
+      conflicts: first.conflicts ?? [],
+      counts: first.counts ?? { memories: 0, tasks: 0, archived: 0, actions: 0 },
+    } : {}),
+  };
+}
+
 function fallbackProjectRebind(db, request) {
   const input = request.input ?? {};
   const serverId = request.serverId;
@@ -1668,15 +1992,19 @@ function fallbackProjectStatus(db, context) {
 }
 
 function normalizeProjectStatus(db, context, raw) {
-  if (raw && raw.project && raw.health) return raw;
   const own = projectById(db, context.projectId);
   if (!own) throw new Error('A registered project context is required');
   // Duplicates are a property of the AKS project record identity (its own
-  // path/name in the AKS database), not of the BB thread workspace: recompute
-  // them from the canonical row, so a thread opened in another repository
-  // cannot report a false duplicate through the workspace path override.
-  const duplicates = duplicateProjectMap(db.prepare('SELECT id, name, code, path, remote, domains FROM projects').all()).get(own.id) ?? [];
+  // path/name/remote in the AKS database), not of the BB thread workspace:
+  // recompute them from the canonical row, so a thread opened in another
+  // repository or a git worktree cannot report false duplicates, bad paths
+  // or missing quality.yml through the workspace path override.
+  const duplicates = duplicateProjectMap(projectRowsForDuplicates(db)).get(own.id) ?? [];
   const health = projectHealth(own, duplicates);
+  let quality = null;
+  try {
+    quality = own.path ? qualitySettings(own.path) : null;
+  } catch { quality = null; }
   const rawCounts = raw?.counts ?? {};
   const memoryRaw = rawCounts.memories;
   const taskRaw = rawCounts.tasks;
@@ -1699,12 +2027,22 @@ function normalizeProjectStatus(db, context, raw) {
       taskTotal = Object.values(taskRaw).reduce((sum, value) => sum + (Number(value) || 0), 0);
     }
   }
-  const bindings = raw?.bindings ?? db.prepare('SELECT server_id, external_project_id FROM integration_projects WHERE project_id=?')
+  if (memoryTotal === 0) {
+    const memoryRows = db.prepare('SELECT status, COUNT(*) AS count FROM memories WHERE project_id=? GROUP BY status').all(own.id);
+    memoryByStatus = Object.fromEntries(memoryRows.map((row) => [row.status, Number(row.count) || 0]));
+    memoryTotal = Object.values(memoryByStatus).reduce((sum, value) => sum + value, 0);
+  }
+  if (taskTotal === 0) {
+    const taskRows = db.prepare('SELECT status, COUNT(*) AS count FROM tasks WHERE project_id=? GROUP BY status').all(own.id);
+    taskByStatus = Object.fromEntries(taskRows.map((row) => [row.status, Number(row.count) || 0]));
+    taskTotal = Object.values(taskByStatus).reduce((sum, value) => sum + value, 0);
+  }
+  const bindings = db.prepare('SELECT server_id, external_project_id FROM integration_projects WHERE project_id=?')
     .all(own.id).map((row) => ({ serverId: row.server_id, externalProjectId: row.external_project_id }));
   return {
     project: projectBrief(own),
     health,
-    quality: raw?.quality ?? null,
+    quality,
     bindings,
     duplicates,
     counts: { memories: memoryTotal, memoryByStatus, tasks: taskTotal, taskByStatus },
@@ -1827,6 +2165,9 @@ try {
     result = readDashboard(request.home || undefined);
   } else if (String(request.operation).startsWith('skills_')) {
     result = handleSkills(request);
+  } else if (request.operation === 'project_reconcile') {
+    const db = dbFor(request.home);
+    result = reconcileProjects(db, store, request);
   } else if (request.operation === 'project_bind' || request.operation === 'project_rebind' || request.operation === 'project_resolve') {
     if (!request.serverId || !request.externalProjectId) {
       throw new Error('Trusted project context is required');

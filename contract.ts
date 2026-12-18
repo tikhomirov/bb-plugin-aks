@@ -7,7 +7,7 @@ const knowledgeRequest = z.object({
     "tdd_status", "task_done", "task_start", "task_set_dor", "task_record_test",
     "task_repair", "task_verify", "task_coverage", "task_mutation", "task_check", "task_unblock",
     "task_reopen", "task_report", "task_get", "task_list", "task_assign", "retro",
-    "project_status", "project_bind", "project_rebind", "project_resolve",
+    "project_status", "project_bind", "project_rebind", "project_resolve", "project_reconcile",
     "skills_list", "skills_search", "skills_get", "skills_draft", "skills_sync", "skills_transition",
     "project_skills_list", "project_skill_get", "project_skill_draft", "project_skill_transition",
     "project_skills_sync", "project_adopt",
