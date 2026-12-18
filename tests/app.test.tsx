@@ -279,10 +279,12 @@ describe("AKS Memory page", () => {
     );
     await slot.findByText("AKS Memory");
     fireEvent.click(slot.getByRole("tab", { name: /Облако/ }));
+    await slot.findByText("Карта знаний");
     const node = await slot.findByRole("button", { name: /память: Demo memory/ });
-    expect(graphCall).toHaveBeenCalledWith(expect.objectContaining({ limit: 300 }));
+    expect(graphCall).toHaveBeenCalledWith(expect.objectContaining({ limit: 600, statuses: "active" }));
     fireEvent.click(node);
     await slot.findByText("Связи");
+    fireEvent.click(slot.getByRole("button", { name: "Фильтр по проектам" }));
     fireEvent.click(slot.getByRole("checkbox", { name: /Demo/ }));
     await vi.waitFor(() => expect(graphCall).toHaveBeenCalledWith(expect.objectContaining({
       projectIds: ["p_demo"],

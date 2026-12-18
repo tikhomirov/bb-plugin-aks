@@ -1275,7 +1275,7 @@ const EMPTY_CLOUD_FILTERS: CloudFilters = {
   projectIds: [],
   search: "",
   types: "",
-  statuses: "",
+  statuses: "active",
   scopes: "",
   channels: "",
   days: "",
@@ -1318,38 +1318,66 @@ function cloudEdgeColor(relation: string, status?: string) {
 }
 
 function cloudLayout(nodes: GraphData["nodes"], edges: GraphData["edges"]): Map<string, { x: number; y: number }> {
-  const width = 900;
-  const height = 560;
+  const width = 1400;
+  const height = 800;
   const points = new Map<string, { x: number; y: number }>();
   if (!nodes.length) return points;
   const centerX = width / 2;
   const centerY = height / 2;
-  const goldenAngle = Math.PI * (3 - Math.sqrt(5));
-  const positions = nodes.map((_, index) => {
+  const projectNodes = nodes.filter((node) => node.kind === "project");
+  const projectPositions = new Map<string, { x: number; y: number }>();
+  const projectRadius = Math.min(width, height) * 0.27;
+  projectNodes.forEach((node, index) => {
+    const angle = (index / Math.max(projectNodes.length, 1)) * Math.PI * 2 - Math.PI / 2;
+    projectPositions.set(node.project_id ?? node.id.replace(/^project:/, ""), {
+      x: centerX + Math.cos(angle) * projectRadius,
+      y: centerY + Math.sin(angle) * projectRadius,
+    });
+  });
+  const positions = nodes.map((node, index) => {
     if (nodes.length === 1) return { x: centerX, y: centerY };
-    const angle = index * goldenAngle;
-    const radius = Math.min(width, height) * 0.36 * Math.sqrt((index + 1) / nodes.length);
-    return { x: centerX + Math.cos(angle) * radius, y: centerY + Math.sin(angle) * radius };
+    if (node.kind === "project") {
+      return projectPositions.get(node.project_id ?? "") ?? { x: centerX, y: centerY };
+    }
+    const anchor = node.project_id ? projectPositions.get(node.project_id) : null;
+    const angle = index * 2.399963229728653;
+    const radius = 28 + ((index * 37) % 64);
+    if (anchor) {
+      return {
+        x: anchor.x + Math.cos(angle) * radius,
+        y: anchor.y + Math.sin(angle) * radius,
+      };
+    }
+    const fallbackAngle = (index / nodes.length) * Math.PI * 2;
+    const fallbackRadius = Math.min(width, height) * 0.3;
+    return {
+      x: centerX + Math.cos(fallbackAngle) * fallbackRadius,
+      y: centerY + Math.sin(fallbackAngle) * fallbackRadius,
+    };
   });
   const indexById = new Map(nodes.map((node, index) => [node.id, index]));
-  const pairs: Array<[number, number]> = [];
+  const links: Array<[number, number]> = [];
   for (const edge of edges) {
     const source = indexById.get(edge.source);
     const target = indexById.get(edge.target);
-    if (source !== undefined && target !== undefined && source !== target) pairs.push([source, target]);
+    if (source !== undefined && target !== undefined && source !== target) links.push([source, target]);
   }
-  const iterations = nodes.length <= 300 ? 45 : 0;
+  const iterations = nodes.length <= 220 ? 110 : nodes.length <= 380 ? 60 : 25;
   for (let iteration = 0; iteration < iterations; iteration += 1) {
+    const alpha = 1 - iteration / (iterations + 1);
     const forceX = new Array<number>(nodes.length).fill(0);
     const forceY = new Array<number>(nodes.length).fill(0);
     for (let i = 0; i < nodes.length; i += 1) {
+      const current = positions[i]!;
       for (let j = i + 1; j < nodes.length; j += 1) {
-        let dx = positions[i]!.x - positions[j]!.x;
-        let dy = positions[i]!.y - positions[j]!.y;
+        const other = positions[j]!;
+        let dx = current.x - other.x;
+        let dy = current.y - other.y;
         let distance = Math.sqrt(dx * dx + dy * dy);
-        if (distance < 1) { dx = (i - j) * 0.1 + 0.01; dy = 0.01; distance = 1; }
-        if (distance < 170) {
-          const push = (170 - distance) * 0.012 / distance;
+        if (distance < 0.5) { dx = ((i - j) % 7) * 0.7 + 0.5; dy = 0.5; distance = 1; }
+        const limit = 150;
+        if (distance < limit) {
+          const push = ((limit - distance) / distance) * 0.013 * alpha;
           forceX[i]! += dx * push;
           forceY[i]! += dy * push;
           forceX[j]! -= dx * push;
@@ -1357,45 +1385,182 @@ function cloudLayout(nodes: GraphData["nodes"], edges: GraphData["edges"]): Map<
         }
       }
     }
-    for (const [source, target] of pairs) {
-      const dx = positions[target]!.x - positions[source]!.x;
-      const dy = positions[target]!.y - positions[source]!.y;
+    for (const [source, target] of links) {
+      const a = positions[source]!;
+      const b = positions[target]!;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
       const distance = Math.sqrt(dx * dx + dy * dy) || 1;
-      const pull = (distance - 70) * 0.0015;
+      const pull = ((distance - 82) / distance) * 0.0028 * alpha;
       forceX[source]! += dx * pull;
       forceY[source]! += dy * pull;
       forceX[target]! -= dx * pull;
       forceY[target]! -= dy * pull;
     }
     for (let i = 0; i < nodes.length; i += 1) {
-      forceX[i]! += (centerX - positions[i]!.x) * 0.002;
-      forceY[i]! += (centerY - positions[i]!.y) * 0.002;
-      positions[i]!.x = Math.min(width - 45, Math.max(45, positions[i]!.x + forceX[i]!));
-      positions[i]!.y = Math.min(height - 45, Math.max(45, positions[i]!.y + forceY[i]!));
+      const current = positions[i]!;
+      forceX[i]! += (centerX - current.x) * 0.0012 * alpha;
+      forceY[i]! += (centerY - current.y) * 0.0012 * alpha;
+      current.x = Math.min(width - 34, Math.max(34, current.x + forceX[i]!));
+      current.y = Math.min(height - 28, Math.max(28, current.y + forceY[i]!));
     }
   }
   nodes.forEach((node, index) => {
-    points.set(node.id, {
-      x: Math.round(positions[index]!.x),
-      y: Math.round(positions[index]!.y),
-    });
+    points.set(node.id, { x: Math.round(positions[index]!.x), y: Math.round(positions[index]!.y) });
   });
   return points;
 }
 
+function ProjectFilterPicker({
+  projects,
+  selected,
+  onChange,
+}: {
+  projects: Array<{ id: string; name: string; code: string | null }>;
+  selected: string[];
+  onChange: (ids: string[]) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const rootRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+  const selectedProjects = selected
+    .map((id) => projects.find((project) => project.id === id))
+    .filter((project): project is { id: string; name: string; code: string | null } => Boolean(project));
+  const label = selected.length === 0
+    ? "Все проекты"
+    : selected.length === 1
+      ? selectedProjects[0]?.name ?? selected[0]
+      : `Проекты: ${selected.length}`;
+  const needle = query.trim().toLowerCase();
+  const visible = needle
+    ? projects.filter((project) => `${project.name} ${project.code ?? ""}`.toLowerCase().includes(needle))
+    : projects;
+  return (
+    <div ref={rootRef} className="relative">
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-label="Фильтр по проектам"
+        onClick={() => setOpen((value) => !value)}
+        className="inline-flex h-9 max-w-64 items-center gap-2 rounded-lg border border-white/15 bg-slate-900/80 px-2.5 text-xs text-slate-100 shadow-lg backdrop-blur transition-colors hover:border-white/25 hover:bg-slate-800/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
+      >
+        <Icon name="Folder" className="size-3.5 shrink-0 text-sky-300" aria-hidden />
+        <span className="min-w-0 truncate">{label}</span>
+        {selected.length > 1 ? <span className="rounded bg-white/10 px-1 text-[10px] tabular-nums text-slate-300">{selected.length}</span> : null}
+        <Icon name="ChevronDown" className="size-3.5 shrink-0 text-slate-400" aria-hidden />
+      </button>
+      {open ? (
+        <div
+          role="dialog"
+          aria-label="Выбор проектов"
+          className="absolute left-0 top-11 z-50 w-72 rounded-xl border border-white/15 bg-slate-950/95 p-2 text-slate-100 shadow-2xl shadow-black/50 backdrop-blur"
+        >
+          <Input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Найти проект…"
+            aria-label="Поиск проекта"
+            className="h-8 w-full border-white/15 bg-slate-900 text-xs text-slate-100 placeholder:text-slate-500"
+          />
+          <div className="mt-2 max-h-64 space-y-0.5 overflow-y-auto pr-1">
+            <button
+              type="button"
+              onClick={() => onChange([])}
+              className={cn(
+                "flex min-h-8 w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-colors",
+                selected.length === 0 ? "bg-sky-500/20 text-sky-200" : "text-slate-300 hover:bg-white/10",
+              )}
+            >
+              <Icon name="Layers" className="size-3.5" aria-hidden />
+              Все проекты
+            </button>
+            {visible.map((project) => (
+              <label key={project.id} className="flex min-h-8 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-slate-200 transition-colors hover:bg-white/10">
+                <input
+                  type="checkbox"
+                  className="size-3.5 accent-sky-400"
+                  checked={selected.includes(project.id)}
+                  onChange={() => {
+                    onChange(selected.includes(project.id)
+                      ? selected.filter((id) => id !== project.id)
+                      : [...selected, project.id]);
+                  }}
+                />
+                <span className="min-w-0 flex-1 truncate">{project.name}</span>
+                {project.code ? <span className="shrink-0 font-mono text-[10px] text-slate-500">{project.code}</span> : null}
+              </label>
+            ))}
+            {visible.length === 0 ? <p className="px-2 py-3 text-center text-[11px] text-slate-500">Проекты не найдены</p> : null}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function ObsidianSelect({
+  label,
+  value,
+  onChange,
+  options,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  options: Array<{ value: string; label: string }>;
+}) {
+  return (
+    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-400">
+      <span>{label}</span>
+      <select
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        aria-label={`Фильтр: ${label}`}
+        className="h-8 rounded-lg border border-white/15 bg-slate-900 px-2 text-xs text-slate-100 outline-none transition-colors focus-visible:border-sky-400/60 focus-visible:ring-2 focus-visible:ring-sky-400/30"
+      >
+        {options.map((option) => (
+          <option key={option.value} value={option.value}>{option.label}</option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
 function CloudTab({ data }: { data: DashboardData }) {
   const rpc = useRpc<typeof rpcContract>();
-  const [filters, setFilters] = useState<CloudFilters>(EMPTY_CLOUD_FILTERS);
+  const [filters, setFilters] = useState<CloudFilters>({ ...EMPTY_CLOUD_FILTERS, statuses: "active" });
   const [graph, setGraph] = useState<GraphData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [showTasks, setShowTasks] = useState(false);
+  const [showSkills, setShowSkills] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [panel, setPanel] = useState<"details" | "metrics" | null>(null);
 
   const load = useCallback((next: CloudFilters) => {
     setLoading(true);
     setError(null);
     const input = {
-      limit: 300,
+      limit: 600,
       ...(next.projectIds.length ? { projectIds: next.projectIds } : {}),
       ...(next.scopes ? { scopes: next.scopes } : {}),
       ...(next.types ? { types: next.types } : {}),
@@ -1425,370 +1590,574 @@ function CloudTab({ data }: { data: DashboardData }) {
     setFilters(next);
     load(next);
   };
-  const positions = useMemo(() => cloudLayout(graph?.nodes ?? [], graph?.edges ?? []), [graph]);
+  const resetFilters = () => apply({ ...EMPTY_CLOUD_FILTERS, statuses: "active" });
+
+  const rawNodes = graph?.nodes ?? [];
+  const rawEdges = graph?.edges ?? [];
+  const visibleNodes = useMemo(() => {
+    const base = rawNodes.filter((node) => (
+      (showTasks || node.kind !== "task") && (showSkills || node.kind !== "skill")
+    ));
+    const baseIds = new Set(base.map((node) => node.id));
+    const linked = new Set<string>();
+    for (const edge of rawEdges) {
+      if (baseIds.has(edge.source) && baseIds.has(edge.target)) {
+        linked.add(edge.source);
+        linked.add(edge.target);
+      }
+    }
+    return base.filter((node) => node.kind !== "project" || linked.has(node.id) || base.length === 1);
+  }, [rawNodes, rawEdges, showTasks, showSkills]);
+  const visibleNodeIds = useMemo(() => new Set(visibleNodes.map((node) => node.id)), [visibleNodes]);
+  const visibleEdges = useMemo(() => (
+    rawEdges.filter((edge) => visibleNodeIds.has(edge.source) && visibleNodeIds.has(edge.target))
+  ), [rawEdges, visibleNodeIds]);
+  const positions = useMemo(() => cloudLayout(visibleNodes, visibleEdges), [visibleNodes, visibleEdges]);
+
   const stats = (graph?.stats ?? {}) as Record<string, unknown>;
   const memoryStats = (stats.memory ?? {}) as {
     total?: number; active?: number; proposed?: number; disputed?: number; stale?: number;
-    pinned?: number; conflictsOpen?: number; claimsActive?: number; embeddings?: number;
-    decisionsOpen?: number; driftOpen?: number;
-    byType?: Record<string, number>; byScope?: Record<string, number>;
+    archived?: number; pinned?: number; conflictsOpen?: number; claimsActive?: number; embeddings?: number;
+    decisionsOpen?: number; driftOpen?: number; byType?: Record<string, number>; byScope?: Record<string, number>;
   };
   const taskStats = (stats.tasks ?? {}) as { total?: number; byStatus?: Record<string, number> };
   const cycleStats = (stats.cycles ?? {}) as { total?: number; open?: number };
   const skillStats = (stats.skills ?? {}) as { total?: number };
-  const byProject = (stats.byProject ?? []) as Array<{
+  const byProject = useMemo(() => (stats.byProject ?? []) as Array<{
     id: string; name: string; code: string | null; memories: number; active: number;
     tasks: number; done: number; conflicts: number; cycles: number;
-  }>;
+  }>, [stats.byProject]);
+  const meta = (graph?.meta ?? {}) as { nodes?: number; edges?: number; truncated?: boolean; limit?: number };
   const typeEntries = Object.entries(memoryStats.byType ?? {}).sort((a, b) => b[1] - a[1]);
   const scopeEntries = Object.entries(memoryStats.byScope ?? {}).sort((a, b) => b[1] - a[1]);
-  const selected = graph?.nodes.find((node) => node.id === selectedId) ?? null;
-  const neighbors = selected && graph
-    ? graph.edges
+  const maxType = Math.max(1, ...typeEntries.map(([, count]) => count));
+  const maxScope = Math.max(1, ...scopeEntries.map(([, count]) => count));
+
+  const projectOptions = useMemo(() => {
+    const map = new Map<string, { id: string; name: string; code: string | null }>();
+    for (const project of data.projects) {
+      if (project.memoryCount > 0 || project.taskCount > 0 || filters.projectIds.includes(project.id)) {
+        map.set(project.id, { id: project.id, name: project.name, code: project.code });
+      }
+    }
+    for (const project of byProject) map.set(project.id, { id: project.id, name: project.name, code: project.code });
+    for (const id of filters.projectIds) {
+      if (!map.has(id)) {
+        const matched = data.projects.find((project) => project.id === id);
+        if (matched) map.set(id, { id, name: matched.name, code: matched.code });
+      }
+    }
+    return [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }, [byProject, data.projects, filters.projectIds]);
+
+  const selected = visibleNodes.find((node) => node.id === selectedId) ?? null;
+  const neighbors = selected
+    ? visibleEdges
       .filter((edge) => edge.source === selected.id || edge.target === selected.id)
       .map((edge) => {
         const otherId = edge.source === selected.id ? edge.target : edge.source;
-        const node = graph.nodes.find((entry) => entry.id === otherId);
+        const node = visibleNodes.find((entry) => entry.id === otherId);
         return node ? { relation: edge.relation, node } : null;
       })
       .filter((entry): entry is { relation: string; node: GraphData["nodes"][number] } => Boolean(entry))
-      .slice(0, 12)
+      .slice(0, 14)
     : [];
+  const focusId = hoveredId ?? selectedId;
+  const focusNeighbors = useMemo(() => {
+    if (!focusId || !graph) return null;
+    const set = new Set<string>([focusId]);
+    for (const edge of visibleEdges) {
+      if (edge.source === focusId) set.add(edge.target);
+      if (edge.target === focusId) set.add(edge.source);
+    }
+    return set;
+  }, [focusId, graph, visibleEdges]);
+  const degrees = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const edge of visibleEdges) {
+      map.set(edge.source, (map.get(edge.source) ?? 0) + 1);
+      map.set(edge.target, (map.get(edge.target) ?? 0) + 1);
+    }
+    return map;
+  }, [visibleEdges]);
+  const hasFilters = Boolean(
+    filters.projectIds.length || filters.search.trim() || filters.types || filters.statuses !== "active"
+    || filters.scopes || filters.channels || filters.days || filters.pinnedOnly || filters.conflictsOnly,
+  );
+  const activeFilterCount = [
+    filters.projectIds.length > 0, filters.types !== "", filters.statuses !== "active",
+    filters.scopes !== "", filters.channels !== "", filters.days !== "", filters.pinnedOnly, filters.conflictsOnly,
+  ].filter(Boolean).length;
 
-  const toggleProject = (projectId: string) => {
-    const nextIds = filters.projectIds.includes(projectId)
-      ? filters.projectIds.filter((id) => id !== projectId)
-      : [...filters.projectIds, projectId];
-    apply({ ...filters, projectIds: nextIds });
-  };
+  const viewWidth = 1400 / zoom;
+  const viewHeight = 800 / zoom;
+  const viewX = (1400 - viewWidth) / 2;
+  const viewY = (800 - viewHeight) / 2;
 
   return (
-    <div className="space-y-4">
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <StatCard label="Память" value={formatNumber(memoryStats.total ?? 0)} hint={`активных ${memoryStats.active ?? 0}, предложено ${memoryStats.proposed ?? 0}, спорных ${memoryStats.disputed ?? 0}`} icon="Brain" />
-        <StatCard label="Конфликты и claims" value={`${memoryStats.conflictsOpen ?? 0} / ${memoryStats.claimsActive ?? 0}`} hint={`pinned ${memoryStats.pinned ?? 0}, embeddings ${memoryStats.embeddings ?? 0}`} icon="AlertTriangle" />
-        <StatCard label="Задачи и циклы" value={`${taskStats.total ?? 0} / ${cycleStats.total ?? 0}`} hint={`циклов открыто ${cycleStats.open ?? 0}; решений ${memoryStats.decisionsOpen ?? 0}; drift ${memoryStats.driftOpen ?? 0}`} icon="ListTodo" />
-        <StatCard label="Знания и проекты" value={`${skillStats.total ?? 0} / ${stats.projects ?? 0}`} hint={`узлов ${graph?.meta?.nodes ?? graph?.nodes.length ?? 0}, связей ${graph?.meta?.edges ?? graph?.edges.length ?? 0}`} icon="Sparkles" />
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+          <h3 className="mr-1 text-sm font-semibold tracking-tight text-foreground">Карта знаний</h3>
+          <span className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-card/60 px-2.5 py-1">
+            <Icon name="Brain" className="size-3 text-sky-500" aria-hidden />
+            память <strong className="font-semibold tabular-nums text-foreground">{formatNumber(memoryStats.active ?? 0)}</strong>
+            {memoryStats.archived ? <span className="text-muted-foreground/70">/ архив {formatNumber(memoryStats.archived)}</span> : null}
+          </span>
+          <span className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-card/60 px-2.5 py-1">
+            конфликты <strong className="font-semibold tabular-nums text-foreground">{memoryStats.conflictsOpen ?? 0}</strong>
+            <span className="text-muted-foreground/70">· claims {memoryStats.claimsActive ?? 0}</span>
+          </span>
+          <span className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-card/60 px-2.5 py-1">
+            задачи <strong className="font-semibold tabular-nums text-foreground">{taskStats.total ?? 0}</strong>
+            <span className="text-muted-foreground/70">· циклы {cycleStats.total ?? 0} · навыки {skillStats.total ?? 0}</span>
+          </span>
+          <span className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-card/60 px-2.5 py-1">
+            проекты <strong className="font-semibold tabular-nums text-foreground">{projectOptions.length}</strong>
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Button variant="outline" size="sm" onClick={() => setPanel((value) => value === "metrics" ? null : "metrics")}>
+            <Icon name="ChartColumn" className="size-3.5" aria-hidden />
+            Показатели
+          </Button>
+        </div>
       </div>
 
-      <div className="grid gap-4 xl:grid-cols-[230px_minmax(0,1fr)_290px]">
-        <aside className="space-y-3 rounded-xl border border-border/80 bg-background/30 p-3" aria-label="Фильтры облака">
-          <div>
-            <div className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Проекты</div>
-            <div className="space-y-1">
-              {data.projects.map((project) => (
-                <label key={project.id} className="flex cursor-pointer items-center gap-2 rounded-md px-1 py-0.5 text-xs hover:bg-muted/40">
-                  <input
-                    type="checkbox"
-                    checked={filters.projectIds.includes(project.id)}
-                    onChange={() => toggleProject(project.id)}
+      <section className="relative overflow-hidden rounded-2xl border border-slate-800/80 bg-[#0b0f19] shadow-2xl shadow-black/20">
+        <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_25%_20%,rgba(56,189,248,0.12),transparent_45%),radial-gradient(ellipse_at_75%_75%,rgba(168,85,247,0.10),transparent_45%)]" aria-hidden />
+        <div className="pointer-events-none absolute inset-0 opacity-[0.35] [background-image:radial-gradient(circle_at_1px_1px,rgba(148,163,184,0.18)_1px,transparent_0)] [background-size:26px_26px]" aria-hidden />
+
+        <div className="relative flex h-[calc(100vh-250px)] min-h-[580px] w-full flex-col">
+          <div className="pointer-events-none absolute inset-x-3 top-3 z-20 flex flex-wrap items-start justify-between gap-2">
+            <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-2 rounded-xl border border-white/10 bg-slate-950/80 p-1.5 shadow-2xl shadow-black/40 backdrop-blur-md">
+              <form
+                className="flex items-center"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  apply(filters);
+                }}
+              >
+                <div className="relative">
+                  <Icon name="Search" className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-slate-400" aria-hidden />
+                  <Input
+                    value={filters.search}
+                    onChange={(event) => setFilters({ ...filters, search: event.target.value })}
+                    placeholder="Найти узел…"
+                    aria-label="Поиск в облаке"
+                    className="h-9 w-52 border-white/15 bg-slate-900/80 pl-8 text-xs text-slate-100 placeholder:text-slate-500"
                   />
-                  <span className="min-w-0 flex-1 truncate">{project.name}</span>
-                  {project.code ? <span className="font-mono text-[10px] text-muted-foreground">{project.code}</span> : null}
-                </label>
-              ))}
-              {data.projects.length === 0 ? <p className="text-xs text-muted-foreground">Проектов нет.</p> : null}
-            </div>
-            {filters.projectIds.length > 0 ? (
-              <Button variant="ghost" size="sm" className="mt-1" onClick={() => apply({ ...filters, projectIds: [] })}>
-                Все проекты
-              </Button>
-            ) : null}
-          </div>
-          <div className="space-y-2 text-xs">
-            <label className="block space-y-1">
-              <span className="text-muted-foreground">Тип записи</span>
-              <select
-                value={filters.types}
-                onChange={(event) => apply({ ...filters, types: event.target.value })}
-                aria-label="Фильтр по типу"
-                className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
-              >
-                <option value="">Все типы</option>
-                {["fact", "rule", "decision", "preference", "lesson", "state", "feedback", "reference", "negative"].map((type) => (
-                  <option key={type} value={type}>{type}</option>
-                ))}
-              </select>
-            </label>
-            <label className="block space-y-1">
-              <span className="text-muted-foreground">Статус</span>
-              <select
-                value={filters.statuses}
-                onChange={(event) => apply({ ...filters, statuses: event.target.value })}
-                aria-label="Фильтр по статусу"
-                className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
-              >
-                <option value="">Все статусы</option>
-                {Object.keys(MEMORY_STATUS_LABEL).map((status) => (
-                  <option key={status} value={status}>{MEMORY_STATUS_LABEL[status]}</option>
-                ))}
-              </select>
-            </label>
-            <label className="block space-y-1">
-              <span className="text-muted-foreground">Scope</span>
-              <select
-                value={filters.scopes}
-                onChange={(event) => apply({ ...filters, scopes: event.target.value })}
-                aria-label="Фильтр по scope"
-                className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
-              >
-                <option value="">Все scope</option>
-                {Object.entries(SCOPE_LABEL).map(([value, label]) => (
-                  <option key={value} value={value}>{label}</option>
-                ))}
-              </select>
-            </label>
-            <label className="block space-y-1">
-              <span className="text-muted-foreground">Канал</span>
-              <select
-                value={filters.channels}
-                onChange={(event) => apply({ ...filters, channels: event.target.value })}
-                aria-label="Фильтр по каналу"
-                className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
-              >
-                <option value="">Все каналы</option>
-                <option value="shared">shared</option>
-                <option value="handoff">handoff</option>
-                <option value="private">private</option>
-              </select>
-            </label>
-            <label className="block space-y-1">
-              <span className="text-muted-foreground">Период</span>
-              <select
-                value={filters.days}
-                onChange={(event) => apply({ ...filters, days: event.target.value })}
-                aria-label="Фильтр по периоду"
-                className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs"
-              >
-                <option value="">Всё время</option>
-                <option value="7">7 дней</option>
-                <option value="30">30 дней</option>
-                <option value="90">90 дней</option>
-                <option value="365">год</option>
-              </select>
-            </label>
-            <label className="flex cursor-pointer items-center gap-2">
-              <input type="checkbox" checked={filters.pinnedOnly} onChange={(event) => apply({ ...filters, pinnedOnly: event.target.checked })} />
-              <span>Только pinned</span>
-            </label>
-            <label className="flex cursor-pointer items-center gap-2">
-              <input type="checkbox" checked={filters.conflictsOnly} onChange={(event) => apply({ ...filters, conflictsOnly: event.target.checked })} />
-              <span>Только конфликты и drift</span>
-            </label>
-            <form
-              className="flex gap-1.5 pt-1"
-              onSubmit={(event) => {
-                event.preventDefault();
-                apply(filters);
-              }}
-            >
-              <Input
-                value={filters.search}
-                onChange={(event) => setFilters({ ...filters, search: event.target.value })}
-                placeholder="Поиск в облаке"
-                aria-label="Поиск в облаке"
-                className="h-8 text-xs"
-              />
-              <Button type="submit" size="sm" variant="outline">Найти</Button>
-            </form>
-            <Button size="sm" variant="ghost" onClick={() => apply(EMPTY_CLOUD_FILTERS)}>Сбросить фильтры</Button>
-          </div>
-        </aside>
-
-        <div className="min-w-0 space-y-3">
-          {error ? (
-            <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-              Не удалось загрузить облако: {error}
-            </div>
-          ) : null}
-          {loading && !graph ? (
-            <div className="flex h-[420px] items-center justify-center rounded-xl border border-border/80 bg-background/30 text-sm text-muted-foreground">
-              Загрузка облака памяти…
-            </div>
-          ) : null}
-          {!loading && !error && graph && graph.nodes.length === 0 ? (
-            <EmptyState>По выбранным фильтрам узлов нет. Сбросьте фильтры или добавьте память.</EmptyState>
-          ) : null}
-          {graph && graph.nodes.length > 0 ? (
-            <div className="overflow-hidden rounded-xl border border-border/80 bg-[radial-gradient(circle_at_50%_45%,rgba(56,189,248,0.10),transparent_55%),linear-gradient(160deg,rgba(148,163,184,0.08),rgba(15,23,42,0.04))]">
-              <svg viewBox="0 0 900 560" className="h-[520px] w-full" role="img" aria-label="Облако памяти AKS">
-                <g aria-hidden="true">
-                  {graph.edges.map((edge) => {
-                    const from = positions.get(edge.source);
-                    const to = positions.get(edge.target);
-                    if (!from || !to) return null;
-                    return (
-                      <line
-                        key={edge.id}
-                        x1={from.x}
-                        y1={from.y}
-                        x2={to.x}
-                        y2={to.y}
-                        stroke={cloudEdgeColor(edge.relation, edge.status)}
-                        strokeWidth={edge.relation === "conflicts" || edge.relation === "conflict" ? 1.8 : 1}
-                        strokeDasharray={edge.status === "proposed" || edge.status === "open" ? "4 3" : undefined}
-                        opacity={0.45}
-                      />
-                    );
-                  })}
-                </g>
-                <g>
-                  {graph.nodes.map((node) => {
-                    const point = positions.get(node.id);
-                    if (!point) return null;
-                    const color = CLOUD_KIND_COLOR[node.kind] ?? "#94a3b8";
-                    const radius = Math.min(19, 5 + Math.log1p(Math.max(0, Number(node.size) || 1)) * 3);
-                    const active = selectedId === node.id;
-                    const conflict = node.flags?.includes("conflict") || node.status === "disputed";
-                    return (
-                      <g
-                        key={node.id}
-                        data-node-id={node.id}
-                        role="button"
-                        tabIndex={0}
-                        aria-label={`${CLOUD_KIND_LABEL[node.kind] ?? node.kind}: ${node.label}`}
-                        transform={`translate(${point.x},${point.y})`}
-                        className="cursor-pointer outline-none"
-                        onClick={() => setSelectedId(node.id)}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter" || event.key === " ") {
-                            event.preventDefault();
-                            setSelectedId(node.id);
-                          }
-                        }}
-                      >
-                        <title>{`${node.label}${node.subtitle ? ` — ${node.subtitle}` : ""}`}</title>
-                        {active ? <circle r={radius + 5} fill="none" stroke={color} strokeWidth={1.5} opacity={0.65} /> : null}
-                        <circle
-                          r={radius}
-                          fill={color}
-                          fillOpacity={node.status === "stale" || node.status === "archived" ? 0.35 : 0.82}
-                          stroke={conflict ? "#ef4444" : node.pinned ? "#f8fafc" : color}
-                          strokeWidth={conflict || node.pinned ? 2 : 1}
-                          strokeDasharray={node.status === "proposed" ? "3 2" : undefined}
-                        />
-                        {node.pinned ? (
-                          <text y={-radius - 4} textAnchor="middle" fontSize="10" fill="#f8fafc" aria-hidden="true">★</text>
-                        ) : null}
-                        <text y={radius + 11} textAnchor="middle" fontSize="9" fill="currentColor" opacity={0.8} pointerEvents="none">
-                          {node.label.length > 22 ? `${node.label.slice(0, 21)}…` : node.label}
-                        </text>
-                      </g>
-                    );
-                  })}
-                </g>
-              </svg>
-            </div>
-          ) : null}
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-            {Object.entries(CLOUD_KIND_LABEL).map(([kind, label]) => (
-              <span key={kind} className="inline-flex items-center gap-1.5">
-                <span className="inline-block size-2.5 rounded-full" style={{ backgroundColor: CLOUD_KIND_COLOR[kind] }} />
-                {label}
-              </span>
-            ))}
-            <span className="inline-flex items-center gap-1.5"><span className="inline-block h-0.5 w-4 bg-destructive" /> конфликт</span>
-            <span className="inline-flex items-center gap-1.5"><span className="inline-block h-0.5 w-4 bg-emerald-500" /> handoff</span>
-            {graph?.meta?.truncated === true ? <Badge tone="warn">показано не всё — увеличьте лимит или уточните фильтры</Badge> : null}
-          </div>
-        </div>
-
-        <aside className="space-y-3">
-          <SectionCard title="Детали узла" hint="Кликните по узлу облака">
-            {selected ? (
-              <div className="space-y-2 text-xs">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Badge tone="info">{CLOUD_KIND_LABEL[selected.kind] ?? selected.kind}</Badge>
-                  {selected.status ? <Badge tone={memoryTone(selected.status)}>{selected.status}</Badge> : null}
-                  {selected.pinned ? <Badge tone="violet">pinned</Badge> : null}
                 </div>
-                <div className="break-words text-sm font-medium">{selected.label}</div>
-                {selected.subtitle ? <div className="text-muted-foreground">{selected.subtitle}</div> : null}
-                <dl className="space-y-1 text-[11px] text-muted-foreground">
-                  {selected.project_id ? <div>проект: <span className="font-mono">{selected.project_id}</span></div> : null}
-                  {selected.scope ? <div>scope: {SCOPE_LABEL[selected.scope] ?? selected.scope}; type: {selected.type ?? "—"}; channel: {selected.channel ?? "shared"}</div> : null}
-                  {selected.confidence !== undefined ? <div>confidence: {selected.confidence.toFixed(2)}; evidence: {selected.evidence_count ?? 0}</div> : null}
-                  {selected.flags?.length ? <div>флаги: {selected.flags.join(", ")}</div> : null}
-                </dl>
-                {neighbors.length ? (
-                  <div className="pt-1">
-                    <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Связи</div>
-                    <ul className="space-y-1">
-                      {neighbors.map(({ relation, node }) => (
-                        <li key={`${relation}-${node.id}`}>
-                          <button
-                            type="button"
-                            className="w-full rounded-md border border-border/60 px-2 py-1 text-left text-[11px] hover:bg-muted/40"
-                            onClick={() => setSelectedId(node.id)}
-                          >
-                            <span className="text-muted-foreground">{relation}</span> · {node.label}
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
+              </form>
+              <ProjectFilterPicker
+                projects={projectOptions}
+                selected={filters.projectIds}
+                onChange={(ids) => apply({ ...filters, projectIds: ids })}
+              />
+              <button
+                type="button"
+                aria-expanded={filtersOpen}
+                onClick={() => setFiltersOpen((value) => !value)}
+                className={cn(
+                  "inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs shadow-lg backdrop-blur transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60",
+                  filtersOpen || activeFilterCount > 0
+                    ? "border-sky-400/40 bg-sky-500/15 text-sky-100"
+                    : "border-white/15 bg-slate-900/80 text-slate-200 hover:border-white/25 hover:bg-slate-800/90",
+                )}
+              >
+                <Icon name="SlidersHorizontal" className="size-3.5" aria-hidden />
+                Фильтры
+                {activeFilterCount > 0 ? <span className="rounded bg-sky-400/20 px-1 text-[10px] tabular-nums">{activeFilterCount}</span> : null}
+              </button>
+              <label className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-white/15 bg-slate-900/80 px-2.5 text-xs text-slate-200 transition-colors hover:border-white/25">
+                <input type="checkbox" className="size-3.5 accent-sky-400" checked={showTasks} onChange={(event) => setShowTasks(event.target.checked)} />
+                Задачи
+              </label>
+              <label className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-white/15 bg-slate-900/80 px-2.5 text-xs text-slate-200 transition-colors hover:border-white/25">
+                <input type="checkbox" className="size-3.5 accent-sky-400" checked={showSkills} onChange={(event) => setShowSkills(event.target.checked)} />
+                Навыки
+              </label>
+              {hasFilters ? (
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="inline-flex h-9 items-center rounded-lg px-2.5 text-xs text-slate-400 transition-colors hover:bg-white/10 hover:text-slate-100"
+                >
+                  Сбросить
+                </button>
+              ) : null}
+            </div>
+
+            {filtersOpen ? (
+              <div className="pointer-events-auto w-full max-w-xl rounded-xl border border-white/10 bg-slate-950/90 p-3 text-slate-100 shadow-2xl shadow-black/50 backdrop-blur-md">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                  <ObsidianSelect
+                    label="Тип"
+                    value={filters.types}
+                    onChange={(value) => apply({ ...filters, types: value })}
+                    options={[
+                      { value: "", label: "Все" },
+                      ...["fact", "rule", "decision", "preference", "lesson", "state", "feedback", "reference", "negative"].map((type) => ({ value: type, label: type })),
+                    ]}
+                  />
+                  <ObsidianSelect
+                    label="Статус"
+                    value={filters.statuses}
+                    onChange={(value) => apply({ ...filters, statuses: value })}
+                    options={[
+                      { value: "", label: "Все" },
+                      ...Object.entries(MEMORY_STATUS_LABEL).map(([value, label]) => ({ value, label })),
+                    ]}
+                  />
+                  <ObsidianSelect
+                    label="Scope"
+                    value={filters.scopes}
+                    onChange={(value) => apply({ ...filters, scopes: value })}
+                    options={[
+                      { value: "", label: "Все" },
+                      ...Object.entries(SCOPE_LABEL).map(([value, label]) => ({ value, label })),
+                    ]}
+                  />
+                  <ObsidianSelect
+                    label="Канал"
+                    value={filters.channels}
+                    onChange={(value) => apply({ ...filters, channels: value })}
+                    options={[
+                      { value: "", label: "Все" },
+                      { value: "shared", label: "shared" },
+                      { value: "handoff", label: "handoff" },
+                      { value: "private", label: "private" },
+                    ]}
+                  />
+                  <ObsidianSelect
+                    label="Период"
+                    value={filters.days}
+                    onChange={(value) => apply({ ...filters, days: value })}
+                    options={[
+                      { value: "", label: "Всё время" },
+                      { value: "7", label: "7 дней" },
+                      { value: "30", label: "30 дней" },
+                      { value: "90", label: "90 дней" },
+                      { value: "365", label: "год" },
+                    ]}
+                  />
+                  <label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-white/15 bg-slate-900 px-2.5 text-[11px] text-slate-300 hover:border-white/25">
+                    <input type="checkbox" className="size-3.5 accent-sky-400" checked={filters.pinnedOnly} onChange={(event) => apply({ ...filters, pinnedOnly: event.target.checked })} />
+                    Только pinned
+                  </label>
+                  <label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-white/15 bg-slate-900 px-2.5 text-[11px] text-slate-300 hover:border-white/25">
+                    <input type="checkbox" className="size-3.5 accent-sky-400" checked={filters.conflictsOnly} onChange={(event) => apply({ ...filters, conflictsOnly: event.target.checked })} />
+                    Конфликты и drift
+                  </label>
+                </div>
+                {projectOptions.length > 0 ? (
+                  <p className="mt-2 text-[10px] text-slate-500">Проекты: {projectOptions.length} · выберите один или несколько в меню «Все проекты»</p>
                 ) : null}
               </div>
-            ) : <p className="text-xs text-muted-foreground">Выберите узел, чтобы увидеть его связи, статус и метаданные.</p>}
-          </SectionCard>
+            ) : null}
+          </div>
 
-          <SectionCard title="Показатели" hint="Память по типам и проектам">
-            <div className="space-y-2 text-xs">
-              {typeEntries.length ? (
-                <div>
-                  <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">По типам</div>
-                  {typeEntries.map(([type, count]) => (
-                    <div key={type} className="flex items-center justify-between gap-2">
-                      <span className="text-muted-foreground">{type}</span>
-                      <span className="tabular-nums">{count}</span>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-              {scopeEntries.length ? (
-                <div>
-                  <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">По scope</div>
-                  {scopeEntries.map(([scope, count]) => (
-                    <div key={scope} className="flex items-center justify-between gap-2">
-                      <span className="text-muted-foreground">{SCOPE_LABEL[scope] ?? scope}</span>
-                      <span className="tabular-nums">{count}</span>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-              {byProject.length ? (
-                <div>
-                  <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">По проектам</div>
-                  <ul className="space-y-1.5">
-                    {byProject.map((project) => (
-                      <li key={project.id} className="rounded-md border border-border/60 px-2 py-1.5">
-                        <div className="flex items-center justify-between gap-2 font-medium">
-                          <span className="truncate">{project.name}</span>
-                          {project.code ? <span className="font-mono text-[10px] text-muted-foreground">{project.code}</span> : null}
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-muted-foreground">
-                          память {project.memories} (актив. {project.active}) · задачи {project.done}/{project.tasks} · конфликты {project.conflicts} · циклы {project.cycles}
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ) : null}
-              {taskStats.byStatus ? (
-                <div>
-                  <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Задачи</div>
-                  {Object.entries(taskStats.byStatus).map(([status, count]) => (
-                    <div key={status} className="flex items-center justify-between gap-2">
-                      <span className="text-muted-foreground">{TASK_STATUS_LABEL[status] ?? status}</span>
-                      <span className="tabular-nums">{count}</span>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
+          {error ? (
+            <div role="alert" className="absolute inset-x-4 top-16 z-20 rounded-xl border border-red-400/30 bg-red-950/70 px-3 py-2 text-xs text-red-200 backdrop-blur">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>Не удалось загрузить облако: {error}</span>
+                <Button size="sm" variant="outline" onClick={() => load(filters)}>Повторить</Button>
+              </div>
             </div>
-          </SectionCard>
-        </aside>
-      </div>
+          ) : null}
+
+          {loading && !graph ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 text-sm text-slate-400" aria-busy="true">
+              <Icon name="Loader" className="size-5 motion-safe:animate-spin" aria-hidden />
+              Собираем облако памяти…
+            </div>
+          ) : null}
+
+          {!loading && !error && graph && visibleNodes.length === 0 ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-12 text-center text-slate-300">
+              <span className="inline-flex size-12 items-center justify-center rounded-2xl border border-white/10 bg-white/5 text-slate-400">
+                <Icon name="Cloud" className="size-5" aria-hidden />
+              </span>
+              <div className="max-w-sm space-y-1">
+                <div className="text-sm font-medium text-slate-100">Облако пустое</div>
+                <p className="text-xs text-slate-400">По выбранным фильтрам узлов нет. Сбросьте фильтры или включите задачи.</p>
+              </div>
+              {hasFilters ? <Button size="sm" variant="outline" onClick={resetFilters}>Сбросить фильтры</Button> : null}
+            </div>
+          ) : null}
+
+          {graph && visibleNodes.length > 0 ? (
+            <svg
+              viewBox={`${viewX} ${viewY} ${viewWidth} ${viewHeight}`}
+              className="h-full w-full touch-manipulation select-none"
+              role="img"
+              aria-label="Облако памяти AKS"
+              onMouseLeave={() => setHoveredId(null)}
+            >
+              <g aria-hidden="true">
+                {visibleEdges.map((edge) => {
+                  const from = positions.get(edge.source);
+                  const to = positions.get(edge.target);
+                  if (!from || !to) return null;
+                  const focused = Boolean(focusId && (edge.source === focusId || edge.target === focusId));
+                  const dimmed = Boolean(focusId && !focused);
+                  const open = edge.status === "open" || edge.status === "proposed";
+                  return (
+                    <line
+                      key={edge.id}
+                      x1={from.x}
+                      y1={from.y}
+                      x2={to.x}
+                      y2={to.y}
+                      stroke={cloudEdgeColor(edge.relation, edge.status)}
+                      strokeWidth={focused ? 1.8 : 0.7}
+                      strokeDasharray={open ? "4 3" : undefined}
+                      strokeLinecap="round"
+                      opacity={dimmed ? 0.04 : focused ? 0.75 : 0.18}
+                    />
+                  );
+                })}
+              </g>
+              <g>
+                {visibleNodes.map((node) => {
+                  const point = positions.get(node.id);
+                  if (!point) return null;
+                  const color = CLOUD_KIND_COLOR[node.kind] ?? "#94a3b8";
+                  const degree = degrees.get(node.id) ?? 0;
+                  const radius = Math.min(17, (node.kind === "project" ? 9 : 3.2) + Math.log1p(degree) * 2 + Math.log1p(Math.max(0, Number(node.size) || 1)) * 1.8);
+                  const active = selectedId === node.id;
+                  const hovered = hoveredId === node.id;
+                  const conflict = Boolean(node.flags?.includes("conflict") || node.status === "disputed");
+                  const dimmed = Boolean(focusNeighbors && !focusNeighbors.has(node.id));
+                  const showLabel = active || hovered || node.kind === "project" || node.pinned
+                    || visibleNodes.length <= 70 || radius >= 11 || zoom >= 1.35;
+                  const common = {
+                    fill: color,
+                    fillOpacity: node.status === "stale" || node.status === "archived" ? 0.35 : 0.92,
+                    stroke: conflict ? "#ef4444" : node.pinned ? "#e2e8f0" : color,
+                    strokeWidth: conflict || node.pinned ? 2 : 1,
+                    strokeDasharray: node.status === "proposed" ? "3 2" : undefined,
+                  };
+                  return (
+                    <g
+                      key={node.id}
+                      data-node-id={node.id}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`${CLOUD_KIND_LABEL[node.kind] ?? node.kind}: ${node.label}`}
+                      transform={`translate(${point.x},${point.y})`}
+                      className="cursor-pointer focus-visible:outline-none"
+                      opacity={dimmed ? 0.16 : 1}
+                      onClick={() => {
+                        setSelectedId(node.id);
+                        setPanel("details");
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          setSelectedId(node.id);
+                          setPanel("details");
+                        }
+                      }}
+                      onMouseEnter={() => setHoveredId(node.id)}
+                      onMouseLeave={() => setHoveredId((current) => current === node.id ? null : current)}
+                      onFocus={() => setHoveredId(node.id)}
+                      onBlur={() => setHoveredId((current) => current === node.id ? null : current)}
+                    >
+                      <title>{`${node.label}${node.subtitle ? ` — ${node.subtitle}` : ""}`}</title>
+                      <circle r={radius + 8} fill={color} opacity={active ? 0.24 : 0.10} pointerEvents="none" />
+                      {active || hovered ? (
+                        <circle r={radius + 5} fill="none" stroke={color} strokeWidth={1.4} opacity={active ? 0.9 : 0.5} pointerEvents="none" />
+                      ) : null}
+                      <circle r={radius} {...common} />
+                      {node.pinned ? <circle r={radius + 2.5} fill="none" stroke="#e2e8f0" strokeWidth={0.8} opacity={0.7} pointerEvents="none" /> : null}
+                      {showLabel ? (
+                        <text
+                          y={radius + 13}
+                          textAnchor="middle"
+                          fontSize={active || node.kind === "project" ? 11 : 9.5}
+                          fill="#e2e8f0"
+                          stroke="#0b0f19"
+                          strokeWidth={3}
+                          paintOrder="stroke"
+                          opacity={active || hovered ? 1 : 0.82}
+                          fontWeight={active || node.kind === "project" ? 600 : 400}
+                          pointerEvents="none"
+                        >
+                          {node.label.length > 30 ? `${node.label.slice(0, 29)}…` : node.label}
+                        </text>
+                      ) : null}
+                    </g>
+                  );
+                })}
+              </g>
+            </svg>
+          ) : null}
+
+          {panel ? (
+            <div className="absolute bottom-3 right-3 top-16 z-30 flex w-[min(340px,calc(100%-24px))] flex-col overflow-hidden rounded-xl border border-white/12 bg-slate-950/90 text-slate-100 shadow-2xl shadow-black/50 backdrop-blur-md">
+              <div className="flex items-center justify-between border-b border-white/10 px-3 py-2">
+                <div className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                  {panel === "metrics" ? "Показатели" : "Детали узла"}
+                </div>
+                <button
+                  type="button"
+                  aria-label="Закрыть панель"
+                  onClick={() => setPanel(null)}
+                  className="rounded-md p-1 text-slate-400 transition-colors hover:bg-white/10 hover:text-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
+                >
+                  <Icon name="X" className="size-3.5" aria-hidden />
+                </button>
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto p-3">
+                {panel === "details" ? (
+                  selected ? (
+                    <div className="space-y-3 text-xs">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="rounded-full border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 text-[10px] text-sky-200">{CLOUD_KIND_LABEL[selected.kind] ?? selected.kind}</span>
+                          {selected.status ? <span className="rounded-full border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-slate-300">{selected.status}</span> : null}
+                          {selected.pinned ? <span className="rounded-full border border-amber-400/30 bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-200">pinned</span> : null}
+                          {selected.flags?.map((flag) => (
+                            <span key={flag} className={cn(
+                              "rounded-full border px-2 py-0.5 text-[10px]",
+                              flag === "conflict" || flag === "blocking"
+                                ? "border-red-400/30 bg-red-500/15 text-red-200"
+                                : flag === "drift"
+                                  ? "border-amber-400/30 bg-amber-500/15 text-amber-200"
+                                  : "border-white/15 bg-white/5 text-slate-300",
+                            )}>{flag}</span>
+                          ))}
+                        </div>
+                        <div className="mt-2 break-words text-sm font-semibold leading-snug text-slate-50">{selected.label}</div>
+                        {selected.subtitle ? <div className="mt-0.5 break-words font-mono text-[10px] text-slate-400">{selected.subtitle}</div> : null}
+                      </div>
+                      <dl className="grid grid-cols-2 gap-x-3 gap-y-2 rounded-lg border border-white/10 bg-white/5 p-2.5 text-[11px]">
+                        <div><dt className="text-slate-500">confidence</dt><dd className="font-medium tabular-nums">{selected.confidence !== undefined ? selected.confidence.toFixed(2) : "—"}</dd></div>
+                        <div><dt className="text-slate-500">evidence</dt><dd className="font-medium tabular-nums">{selected.evidence_count ?? "—"}</dd></div>
+                        <div><dt className="text-slate-500">scope</dt><dd className="font-medium">{selected.scope ? SCOPE_LABEL[selected.scope] ?? selected.scope : "—"}</dd></div>
+                        <div><dt className="text-slate-500">канал</dt><dd className="font-medium">{selected.channel ?? "shared"}</dd></div>
+                        <div className="col-span-2"><dt className="text-slate-500">проект</dt><dd className="truncate font-mono text-[10px]">{selected.project_id ?? "—"}</dd></div>
+                      </dl>
+                      {neighbors.length ? (
+                        <div>
+                          <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">Связи</div>
+                          <ul className="space-y-1">
+                            {neighbors.map(({ relation, node }) => (
+                              <li key={`${relation}-${node.id}`}>
+                                <button
+                                  type="button"
+                                  className="flex w-full items-center gap-2 rounded-lg border border-white/10 bg-white/5 px-2 py-1.5 text-left text-[11px] transition-colors hover:border-sky-400/40 hover:bg-white/10"
+                                  onClick={() => setSelectedId(node.id)}
+                                >
+                                  <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] text-slate-400">{relation}</span>
+                                  <span className="min-w-0 truncate text-slate-200">{node.label}</span>
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ) : <p className="text-[11px] text-slate-500">У выбранного узла пока нет связей.</p>}
+                    </div>
+                  ) : <p className="text-[11px] text-slate-400">Кликните по узлу графа, чтобы открыть его детали и связи.</p>
+                ) : (
+                  <div className="space-y-4 text-xs">
+                    {typeEntries.length ? (
+                      <div>
+                        <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">По типам</div>
+                        <div className="space-y-1.5">
+                          {typeEntries.map(([type, count]) => (
+                            <div key={type} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1">
+                              <span className="truncate text-slate-300">{type}</span>
+                              <span className="tabular-nums text-slate-200">{count}</span>
+                              <div className="col-span-2 h-1.5 overflow-hidden rounded-full bg-white/10">
+                                <div className="h-full rounded-full bg-sky-400/80" style={{ width: `${Math.max(4, (count / maxType) * 100)}%` }} />
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+                    {scopeEntries.length ? (
+                      <div>
+                        <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">По scope</div>
+                        <div className="space-y-1.5">
+                          {scopeEntries.map(([scope, count]) => (
+                            <div key={scope} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1">
+                              <span className="truncate text-slate-300">{SCOPE_LABEL[scope] ?? scope}</span>
+                              <span className="tabular-nums text-slate-200">{count}</span>
+                              <div className="col-span-2 h-1.5 overflow-hidden rounded-full bg-white/10">
+                                <div className="h-full rounded-full bg-emerald-400/80" style={{ width: `${Math.max(4, (count / maxScope) * 100)}%` }} />
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+                    {byProject.length ? (
+                      <div>
+                        <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">По проектам</div>
+                        <ul className="space-y-1.5">
+                          {byProject.map((project) => (
+                            <li key={project.id} className="rounded-lg border border-white/10 bg-white/5 p-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="min-w-0 truncate font-medium text-slate-100">{project.name}</span>
+                                {project.code ? <span className="shrink-0 font-mono text-[9px] text-slate-500">{project.code}</span> : null}
+                              </div>
+                              <div className="mt-1 flex flex-wrap gap-x-2 text-[10px] text-slate-400">
+                                <span>память {project.memories}</span>
+                                <span>актив. {project.active}</span>
+                                <span>задачи {project.done}/{project.tasks}</span>
+                                <span>конфликты {project.conflicts}</span>
+                                <span>циклы {project.cycles}</span>
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ) : null}
+                    {taskStats.byStatus ? (
+                      <div>
+                        <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">Задачи</div>
+                        <div className="space-y-1">
+                          {Object.entries(taskStats.byStatus).map(([status, count]) => (
+                            <div key={status} className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="text-slate-400">{TASK_STATUS_LABEL[status] ?? status}</span>
+                              <span className="tabular-nums text-slate-200">{count}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : null}
+
+          <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex flex-wrap items-end justify-between gap-2">
+            <div className="pointer-events-auto flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-xl border border-white/10 bg-slate-950/75 px-3 py-2 text-[10px] text-slate-300 shadow-xl backdrop-blur-md">
+              {Object.entries(CLOUD_KIND_LABEL).map(([kind, label]) => (
+                <span key={kind} className="inline-flex items-center gap-1.5">
+                  <span className="inline-block size-2 rounded-full" style={{ backgroundColor: CLOUD_KIND_COLOR[kind] }} />
+                  {label}
+                </span>
+              ))}
+              <span className="inline-flex items-center gap-1.5"><span className="inline-block h-0.5 w-3.5 rounded bg-red-400" /> конфликт</span>
+              <span className="inline-flex items-center gap-1.5"><span className="inline-block h-0.5 w-3.5 rounded bg-emerald-400" /> handoff</span>
+              {meta.truncated === true ? <span className="rounded-full border border-amber-400/30 bg-amber-500/15 px-2 py-0.5 text-amber-200">показано не всё</span> : null}
+            </div>
+            <div className="pointer-events-auto flex items-center gap-1 rounded-xl border border-white/10 bg-slate-950/75 p-1 text-slate-200 shadow-xl backdrop-blur-md">
+              <button type="button" aria-label="Отдалить облако" onClick={() => setZoom((value) => Math.max(0.5, Number((value - 0.25).toFixed(2))))} className="inline-flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">−</button>
+              <button type="button" aria-label="Сбросить масштаб" onClick={() => setZoom(1)} className="min-w-11 px-1 text-[11px] tabular-nums text-slate-300 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">{Math.round(zoom * 100)}%</button>
+              <button type="button" aria-label="Приблизить облако" onClick={() => setZoom((value) => Math.min(2, Number((value + 0.25).toFixed(2))))} className="inline-flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">+</button>
+              <button type="button" aria-label="Обновить облако памяти" onClick={() => load(filters)} disabled={loading} className="inline-flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">
+                <Icon name="RefreshCw" className={cn("size-3.5", loading && "motion-safe:animate-spin")} aria-hidden />
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
   );
 }
@@ -2123,7 +2492,10 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
 
   return (
     <div className="h-full min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto box-border w-full max-w-6xl px-4 pb-10 pt-5 md:px-6">
+      <div className={cn(
+        "mx-auto box-border w-full px-4 pb-10 pt-5 md:px-6",
+        tab === "cloud" ? "max-w-none" : "max-w-6xl",
+      )}>
         <header className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2.5">

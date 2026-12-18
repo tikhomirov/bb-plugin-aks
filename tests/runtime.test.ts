@@ -2,6 +2,7 @@ import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { DatabaseSync } from "node:sqlite";
 import { runKnowledge } from "../lib/runtime";
 
 const dirs: string[] = [];
@@ -47,6 +48,23 @@ describe("managed AKS on a clean machine", () => {
     expect(updated).toMatchObject({ enabled: true, model: "m", cmd: expect.stringContaining(process.execPath) });
     const reindexed = await call("semantic_reindex", {});
     expect(reindexed.indexed).toBeGreaterThanOrEqual(1);
+  });
+  it("normalizes legacy ISO timestamps in graph nodes", async () => {
+    const config = await fixture();
+    const saved = await runKnowledge(config, {
+      operation: "remember", input: { text: "ISO graph fact", key: "graph.iso" },
+      serverId: "server", externalProjectId: "graph-project", projectName: "Graph", threadId: "t",
+    }) as { memory?: { project_id?: string } };
+    const projectId = saved.memory?.project_id;
+    expect(projectId).toBeTruthy();
+    const db = new DatabaseSync(join(config.home, "data", "aks.db"));
+    db.prepare("INSERT INTO tasks(id, project_id, number, description, status, created_at, updated_at) VALUES(?,?,?,?,?,?,?)")
+      .run("GRA-ISO-1", projectId, 9901, "ISO task", "done", "2026-12-15T10:00:00Z", "2026-12-16T10:00:00Z");
+    db.close();
+    const graph = await runKnowledge(config, { operation: "graph", input: { limit: 100 } }) as { nodes: Array<{ id: string; updated_at: unknown }> };
+    const node = graph.nodes.find((entry) => entry.id === "task:GRA-ISO-1");
+    expect(node).toBeTruthy();
+    expect(typeof node?.updated_at).toBe("number");
   });
   it("reports missing Node instead of silently opening another storage", async () => {
     const config = await fixture();
