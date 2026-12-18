@@ -58,7 +58,7 @@ Copy the prompt below into a BB thread, replace `<project IDs or paths>` with yo
 Set up AKS Memory (Agent Knowledge System) for BB and configure it per project.
 
 1. Install the plugin and reload it:
-   bb plugin install git:github.com/tikhomirov/bb-plugin-aks@v0.2.0 --yes
+   bb plugin install git:github.com/tikhomirov/bb-plugin-aks@v0.3.0 --yes
    bb plugin reload aks
 2. Verify activation: `bb aks status --json` must show `ready: true` and `coreApiVersion`. If it is an error, show me the error and stop.
 3. Choose the memory host. Leave `memoryHostId` empty to use BB's primary host; otherwise set the connected host that should own the single shared AKS database:
@@ -179,7 +179,7 @@ Result: project knowledge stays isolated, bounded and visible in the AKS Memory 
 From GitHub:
 
 ```sh
-bb plugin install git:github.com/tikhomirov/bb-plugin-aks@v0.2.0 --yes
+bb plugin install git:github.com/tikhomirov/bb-plugin-aks@v0.3.0 --yes
 ```
 
 From a local checkout:

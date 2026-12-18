@@ -58,7 +58,7 @@ AKS — это не только память. Это ещё и слой док�
 Настрой AKS Memory (Agent Knowledge System) для BB и сконфигурируй его для проектов.
 
 1. Установи плагин и перезагрузи его:
-   bb plugin install git:github.com/tikhomirov/bb-plugin-aks@v0.2.0 --yes
+   bb plugin install git:github.com/tikhomirov/bb-plugin-aks@v0.3.0 --yes
    bb plugin reload aks
 2. Проверь активацию: `bb aks status --json` должен показать `ready: true` и `coreApiVersion`. Если state — ошибка, покажи её мне и остановись.
 3. Выбери узел памяти. Оставь `memoryHostId` пустым для основного узла BB; иначе укажи подключённый узел, который будет владельцем единой базы AKS:
@@ -179,7 +179,7 @@ AKS работает с навыками на двух уровнях:
 Из GitHub:
 
 ```sh
-bb plugin install git:github.com/tikhomirov/bb-plugin-aks@v0.2.0 --yes
+bb plugin install git:github.com/tikhomirov/bb-plugin-aks@v0.3.0 --yes
 ```
 
 Из локальной копии:

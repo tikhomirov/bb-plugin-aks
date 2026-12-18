@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-aks",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "AKS (Agent Knowledge System) для BB: память, задачи, история, навыки, дашборд и автоустановка без конфликтов.",
   "author": "Aleksei Tikhomirov",
