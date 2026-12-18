@@ -7,6 +7,7 @@ coverage/
 .ai/
 AGENTS.md
 Reports/
+.bb/
 
 # OS & editor
 .DS_Store
