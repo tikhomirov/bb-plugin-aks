@@ -286,6 +286,41 @@ describe("AKS plugin activation", () => {
     expect(installed).toContain('"name": "yaml"');
   });
 
+  it("disables the duplicate standalone AKS MCP for OpenCode provider threads when ready", async () => {
+    const ctx = await setup();
+    const status = await ctx.harness.behavior.callRpc("activation_status", null);
+    expect(status.ready).toBe(true);
+    const env = await ctx.harness.inspection.resolveProviderEnv("acp-opencode", {
+      threadId: "thr_mcp",
+      projectId: "proj_mcp",
+      hostId: "host_primary",
+    });
+    expect(env).toEqual([
+      expect.objectContaining({
+        name: "AKS_MCP_DISABLE",
+        value: "1",
+      }),
+    ]);
+    const other = await ctx.harness.inspection.resolveProviderEnv("claude-code", {
+      threadId: "thr_mcp",
+      projectId: "proj_mcp",
+      hostId: "host_primary",
+    });
+    expect(other).toEqual([]);
+  });
+
+  it("does not disable the standalone AKS MCP when activation failed", async () => {
+    const ctx = await setup({ failPrepare: () => new Error("host offline") });
+    const status = await ctx.harness.behavior.callRpc("activation_status", null);
+    expect(status.ready).toBe(false);
+    const env = await ctx.harness.inspection.resolveProviderEnv("acp-opencode", {
+      threadId: "thr_mcp",
+      projectId: "proj_mcp",
+      hostId: "host_primary",
+    });
+    expect(env).toEqual([]);
+  });
+
   it("leaves memory enabled when runtime preparation fails, then retries successfully", async () => {
     let offline = true;
     const ctx = await setup({

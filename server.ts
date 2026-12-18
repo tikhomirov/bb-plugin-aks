@@ -1166,6 +1166,19 @@ export default async function plugin(bb: BbPluginApi) {
     return state;
   }
 
+  // OpenCode inside BB receives AKS tools through bb-bridge. Disable the
+  // standalone AKS MCP server inherited from the user's opencode.json so the
+  // thread has one tool surface, one project context and no duplicate schemas.
+  bb.providers.experimental_contributeEnv("acp-opencode", async () => {
+    const state = await ensureActivation();
+    if (state.state !== "ready") return [];
+    return [{
+      name: "AKS_MCP_DISABLE",
+      value: "1",
+      reason: "AKS tools are provided by bb-bridge in BB threads; the standalone AKS MCP server is disabled to avoid duplicate tools.",
+    }];
+  });
+
   async function hostTarget(): Promise<{ hostId: string; home?: string }> {
     const values = await settings.get();
     const config = await bb.sdk.system.config() as { primaryHostId?: string | null };
