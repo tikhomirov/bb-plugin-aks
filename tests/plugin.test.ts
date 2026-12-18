@@ -982,6 +982,25 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     expect(bindingFor(ctx.root, "proj_ws")?.project_id).toBe("p_ws");
   });
 
+  it("serializes duplicate projects without a code as null JSON", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-dup-code-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "dup-code");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_dup_code", name: "Dup Code BB", sources: [{ path: workspace }] }],
+      threadProjectId: "proj_dup_code",
+    });
+    ctx.setThreadMode("thr_dup_code", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_dup_main", name: "Dup Code", path: workspace, code: "DPC" });
+    insertProject(ctx.root, { id: "p_dup_copy", name: "Dup Code", path: null, code: null });
+
+    const state = await ctx.harness.behavior.callRpc("aks_thread_state", { threadId: "thr_dup_code" }) as Record<string, any>;
+    expect(state.project.duplicates).toEqual([{ id: "p_dup_copy", name: "Dup Code", code: null }]);
+    const project = await ctx.harness.behavior.callRpc("project_state", { projectId: "proj_dup_code" }) as Record<string, any>;
+    expect(project.duplicates).toEqual([{ id: "p_dup_copy", name: "Dup Code", code: null }]);
+  });
+
   it("reports a pathless binding clearly and refuses gated task operations", async () => {
     const ctx = await setup();
     ctx.setThreadMode("thr_pathless", "orchestrator");

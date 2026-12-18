@@ -98,7 +98,7 @@ function duplicateProjectMap(rows) {
       for (const other of unique) {
         if (other.id === row.id) continue;
         if (!existing.some((entry) => entry.id === other.id)) {
-          existing.push({ id: other.id, name: other.name, path: other.path ?? null });
+          existing.push({ id: other.id, name: other.name, code: other.code ?? null, path: other.path ?? null });
         }
       }
       result.set(row.id, existing);

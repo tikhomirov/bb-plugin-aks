@@ -262,6 +262,11 @@ export const projectStateSchema = z.object({
   aksProjectId: z.string().nullable().optional(),
   code: z.string().nullable().optional(),
   path: z.string().nullable().optional(),
+  duplicates: z.array(z.object({
+    id: z.string(),
+    name: z.string(),
+    code: z.string().nullable().optional(),
+  })).optional(),
   quality: z.object({
     hasQualityFile: z.boolean().optional(),
     qualityFile: z.string().nullable().optional(),
@@ -1873,6 +1878,13 @@ export default async function plugin(bb: BbPluginApi) {
         aksProjectId: typeof hostProject.id === "string" ? hostProject.id : null,
         code: typeof hostProject.code === "string" ? hostProject.code : null,
         path: typeof hostProject.path === "string" ? hostProject.path : project.path,
+        duplicates: Array.isArray(statusObj.duplicates)
+          ? (statusObj.duplicates as Array<Record<string, unknown>>).map((entry) => ({
+            id: typeof entry.id === "string" ? entry.id : "",
+            name: typeof entry.name === "string" ? entry.name : "",
+            code: typeof entry.code === "string" ? entry.code : null,
+          })).filter((entry) => entry.id)
+          : [],
         quality: {
           hasQualityFile: Boolean(health.hasQualityFile),
           qualityFile: typeof health.qualityFile === "string" ? health.qualityFile : null,
