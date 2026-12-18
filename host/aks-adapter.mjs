@@ -915,6 +915,24 @@ function topicDraftBody(project, topic, hits) {
   ].join('\n');
 }
 
+// Reads the per-project/section rules managed by the bb-project-folders
+// plugin (its managed block inside AGENTS.md). Returns the rule text or null
+// when the block is absent.
+function readProjectFoldersRules(root) {
+  try {
+    const agentsFile = nodePath.join(root, 'AGENTS.md');
+    if (!fs.existsSync(agentsFile)) return null;
+    const text = fs.readFileSync(agentsFile, 'utf8');
+    const start = text.indexOf('<!-- bb-project-folders:agents:start -->');
+    if (start < 0) return null;
+    const end = text.indexOf('<!-- bb-project-folders:agents:end -->', start);
+    const body = (end >= 0 ? text.slice(start, end) : text.slice(start))
+      .replace('<!-- bb-project-folders:agents:start -->', '')
+      .trim();
+    return body || null;
+  } catch { return null; }
+}
+
 function collectProjectHistoryTexts(store, context, prompts) {
   const texts = [];
   for (const item of Array.isArray(prompts) ? prompts.slice(0, 400) : []) {
@@ -940,11 +958,20 @@ function analyzeProjectSkillNeeds(store, context, project, prompts) {
   const existing = [...(listed.global ?? []), ...(listed.project ?? [])]
     .filter((row) => row && row.status !== 'archived');
   const texts = collectProjectHistoryTexts(store, context, prompts);
+  // Per-project/section rules from the project-folders plugin are part of the
+  // project's working knowledge: let them inform the skill needs analysis.
+  let projectRules = null;
+  if (project.path) {
+    try {
+      projectRules = readProjectFoldersRules(normalizePath(project.path));
+    } catch { /* rules are supplementary */ }
+  }
+  const analysisTexts = projectRules ? texts.concat([projectRules]) : texts;
   const needs = [];
   const draftsCreated = [];
   const draftsSkipped = [];
   for (const topic of PROJECT_SKILL_TOPICS) {
-    const hits = texts.filter((text) => topic.pattern.test(text)).length;
+    const hits = analysisTexts.filter((text) => topic.pattern.test(text)).length;
     if (hits < 2) continue;
     const coveredBy = [...new Set(existing
       .filter((row) => row.name === topic.name
@@ -970,6 +997,7 @@ function analyzeProjectSkillNeeds(store, context, project, prompts) {
   }
   return {
     promptsScanned: texts.length,
+    projectRulesChars: projectRules ? projectRules.length : 0,
     existingSkills: existing.length,
     needs,
     draftsCreated,
@@ -1643,7 +1671,11 @@ function normalizeProjectStatus(db, context, raw) {
   if (raw && raw.project && raw.health) return raw;
   const own = projectById(db, context.projectId);
   if (!own) throw new Error('A registered project context is required');
-  const duplicates = raw?.duplicates ?? (duplicateProjectMap(db.prepare('SELECT id, name, code, path, remote, domains FROM projects').all()).get(own.id) ?? []);
+  // Duplicates are a property of the AKS project record identity (its own
+  // path/name in the AKS database), not of the BB thread workspace: recompute
+  // them from the canonical row, so a thread opened in another repository
+  // cannot report a false duplicate through the workspace path override.
+  const duplicates = duplicateProjectMap(db.prepare('SELECT id, name, code, path, remote, domains FROM projects').all()).get(own.id) ?? [];
   const health = projectHealth(own, duplicates);
   const rawCounts = raw?.counts ?? {};
   const memoryRaw = rawCounts.memories;

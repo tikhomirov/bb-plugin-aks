@@ -1,4 +1,5 @@
 // bb-plugin-aks — AKS as BB's single durable memory system.
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import {
@@ -67,6 +68,7 @@ const projectHealthSchema = z.object({
   duplicates: z.array(z.object({
     id: z.string(),
     name: z.string().optional(),
+    code: z.string().nullable().optional(),
     path: z.string().nullable().optional(),
   })).optional(),
   warnings: z.array(z.string()).optional(),
@@ -262,6 +264,8 @@ export const projectStateSchema = z.object({
   aksProjectId: z.string().nullable().optional(),
   code: z.string().nullable().optional(),
   path: z.string().nullable().optional(),
+  /** BB project bound to this AKS project, when known. */
+  bbProjectId: z.string().optional(),
   duplicates: z.array(z.object({
     id: z.string(),
     name: z.string(),
@@ -304,6 +308,21 @@ export const threadStateSchema = z.object({
 });
 
 export type ThreadState = z.infer<typeof threadStateSchema>;
+
+export const WORKER_ROLES = ["test-writer", "implementer", "verifier", "researcher"] as const;
+export type WorkerRole = (typeof WORKER_ROLES)[number];
+export type AksMode = "off" | "orchestrator" | "worker";
+const aksModeSchema = z.enum(["off", "orchestrator", "worker"]);
+const workerRoleSchema = z.enum(WORKER_ROLES);
+
+export const pendingThreadModeSchema = z.object({
+  projectId: z.string(),
+  mode: aksModeSchema,
+  role: z.string().nullable(),
+  updatedAt: z.number().nullable(),
+});
+
+export type PendingThreadModeState = z.infer<typeof pendingThreadModeSchema>;
 
 export const rpcContract = defineRpcContract({
   activation_status: {
@@ -393,10 +412,24 @@ export const rpcContract = defineRpcContract({
   aks_thread_mode: {
     input: z.object({
       threadId: z.string().trim().min(1).max(512),
-      mode: z.enum(["off", "orchestrator"]),
-      role: z.string().trim().min(1).max(80).optional(),
+      mode: aksModeSchema,
+      role: workerRoleSchema.optional(),
     }).strict(),
     output: z.object({ ok: z.boolean(), state: threadStateSchema }),
+  },
+  aks_thread_pending_state: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(512),
+    }).strict(),
+    output: pendingThreadModeSchema,
+  },
+  aks_thread_pending_mode: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(512),
+      mode: aksModeSchema,
+      role: workerRoleSchema.optional(),
+    }).strict(),
+    output: z.object({ ok: z.boolean(), state: pendingThreadModeSchema }),
   },
   aks_worker_execution: {
     input: z.object({
@@ -743,11 +776,42 @@ interface RawPromptEntry {
   input?: unknown;
 }
 
+function extractPromptTexts(entries: unknown[]): string[] {
+  const texts: string[] = [];
+  for (const raw of entries) {
+    const entry = asRecord(raw);
+    const input = Array.isArray(entry.input) ? entry.input as Array<Record<string, unknown>> : [];
+    const text = input
+      .filter((part) => part?.type === "text" && typeof part.text === "string")
+      .map((part) => String(part.text).trim())
+      .filter(Boolean)
+      .join("\n");
+    if (text) texts.push(text);
+  }
+  return texts;
+}
+
 async function collectProjectPromptTexts(
   sdk: BbPluginApi["sdk"],
   projectId: string,
   signal?: AbortSignal,
 ): Promise<string[]> {
+  // Prefer the per-project endpoint: it returns this project's prompts
+  // directly, without scanning and filtering the shared history (which loses
+  // old project prompts beyond the most recent shared pages).
+  try {
+    const result = await sdk.projects.promptHistory({
+      projectId,
+      limit: 400,
+      ...(signal ? { signal } : {}),
+    }) as unknown;
+    const entries = Array.isArray(result)
+      ? result
+      : Array.isArray((result as { entries?: unknown } | null)?.entries)
+        ? (result as { entries: unknown[] }).entries
+        : [];
+    return extractPromptTexts(entries).slice(0, 400);
+  } catch { /* fall back to the shared experimental history */ }
   const texts: string[] = [];
   let cursor: string | undefined;
   for (let page = 0; page < 5; page += 1) {
@@ -761,13 +825,7 @@ async function collectProjectPromptTexts(
     for (const raw of entries) {
       const entry = asRecord(raw);
       if (entry.projectId !== projectId) continue;
-      const input = Array.isArray(entry.input) ? entry.input as Array<Record<string, unknown>> : [];
-      const text = input
-        .filter((part) => part?.type === "text" && typeof part.text === "string")
-        .map((part) => String(part.text).trim())
-        .filter(Boolean)
-        .join("\n");
-      if (text) texts.push(text);
+      texts.push(...extractPromptTexts([entry]));
     }
     cursor = typeof record.nextCursor === "string" && record.nextCursor ? record.nextCursor : undefined;
     if (!cursor || texts.length >= 400) break;
@@ -866,6 +924,16 @@ function skillSummaryFromText(text: string): string {
 export default async function plugin(bb: BbPluginApi) {
   bb.log.info("loaded");
 
+  // Live updates are best-effort: after a plugin reload/disable the API
+  // handle goes stale and publish throws, even though the state change
+  // that triggered the publish already succeeded. Never let a stale
+  // handle break the caller (RPC handler, hook, deferred timer).
+  function safeRealtimePublish(channel: string, payload: unknown): void {
+    try {
+      bb.realtime.publish(channel, payload);
+    } catch { /* plugin lifetime may have ended */ }
+  }
+
   const settings = bb.settings.define({
     autoDisableConflicts: {
       type: "boolean",
@@ -890,6 +958,11 @@ export default async function plugin(bb: BbPluginApi) {
         (value) => value === "" || isAbsoluteHostPath(value),
         "AKS_HOME must be an absolute path on the memory host, or empty for standard storage",
       ),
+    },
+    mirrorBbTasks: {
+      type: "boolean",
+      label: "Mirror AKS tasks into the native BB Tasks tracker (AKS stays the source of truth)",
+      default: false,
     },
   });
 
@@ -919,7 +992,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (JSON.stringify(publicStatus(prior)) === JSON.stringify(publicStatus(next))) return;
     }
     await bb.storage.kv.set(ACTIVATION_KEY, next);
-    bb.realtime.publish("activation-changed", publicStatus(next));
+    safeRealtimePublish("activation-changed", publicStatus(next));
   }
 
   function publicStatus(state: ActivationState): ActivationStatus {
@@ -1099,17 +1172,27 @@ export default async function plugin(bb: BbPluginApi) {
     return { hostId, home };
   }
 
-  async function bbProjectContext(projectId: string) {
+  type ProjectAksBinding = { code?: string; domains?: string[]; aksProjectId?: string };
+  type BbProjectContext = {
+    id: string;
+    name: string;
+    path?: string;
+    remote?: string;
+    code?: string;
+    domains?: string[];
+    aksProjectId?: string;
+  };
+  const projectBindingCache = new Map<string, { value: ProjectAksBinding; expiresAt: number }>();
+  const PROJECT_BINDING_TTL_MS = 30_000;
+
+  async function bbProjectContext(projectId: string): Promise<BbProjectContext> {
     const project = await bb.sdk.projects.get({ projectId }) as {
       name?: string;
       gitRemoteUrl?: string;
       remote?: string;
-      code?: string;
-      aksProjectId?: string;
-      domains?: unknown;
       sources?: unknown;
     };
-    return {
+    const base: BbProjectContext = {
       id: projectId,
       name: project.name || projectId,
       path: firstProjectSourcePath(project) ?? undefined,
@@ -1118,12 +1201,48 @@ export default async function plugin(bb: BbPluginApi) {
         : typeof project.remote === "string" && project.remote.trim()
           ? project.remote.trim()
           : undefined,
-      code: typeof project.code === "string" && project.code.trim() ? project.code.trim() : undefined,
-      domains: Array.isArray(project.domains) ? project.domains.map(String) : undefined,
-      aksProjectId: typeof project.aksProjectId === "string" && project.aksProjectId.trim()
-        ? project.aksProjectId.trim()
-        : undefined,
     };
+    // The native BB project object carries no AKS fields; resolve the canonical
+    // binding (AKS project id, code, domains) from the AKS host instead.
+    const cached = projectBindingCache.get(projectId);
+    if (cached && cached.expiresAt > Date.now()) return { ...base, ...cached.value };
+    try {
+      const [target, config] = await Promise.all([
+        hostTarget(),
+        bb.sdk.system.config() as Promise<{ serverId?: string }>,
+      ]);
+      if (!config.serverId) throw new Error("BB server identity is unavailable");
+      const response = await host.call(
+        "knowledge",
+        {
+          home: target.home,
+          request: omitUndefined({
+            operation: "project_resolve",
+            serverId: config.serverId,
+            externalProjectId: projectId,
+            projectName: base.name,
+            path: base.path,
+            remote: base.remote,
+          }),
+        } as never,
+        { hostId: target.hostId },
+      );
+      const payload = asRecord(response.result);
+      const brief = asRecord(payload.project ?? payload.resolved);
+      const value: ProjectAksBinding = {
+        code: typeof brief.code === "string" && brief.code.trim() ? brief.code.trim() : undefined,
+        domains: Array.isArray(brief.domains) ? brief.domains.map(String) : undefined,
+        aksProjectId: typeof brief.id === "string" && brief.id.trim() ? brief.id.trim() : undefined,
+      };
+      if (value.aksProjectId) {
+        projectBindingCache.set(projectId, {
+          value,
+          expiresAt: Date.now() + PROJECT_BINDING_TTL_MS,
+        });
+      }
+      return { ...base, ...omitUndefined(value) };
+    } catch { /* binding resolution is best effort */ }
+    return base;
   }
 
   async function threadWorkspacePath(threadId?: string | null): Promise<string | undefined> {
@@ -1159,9 +1278,6 @@ export default async function plugin(bb: BbPluginApi) {
   // --- AKS thread modes, roles and per-mode tool sets. ---
   const MEMORY_CORE_TOOLS = ["aks_recall", "aks_remember", "aks_get", "aks_history"] as const;
   const ALL_MEMORY_TOOLS = [...MEMORY_CORE_TOOLS, "aks_skills"] as const;
-  const WORKER_ROLES = ["test-writer", "implementer", "verifier", "researcher"] as const;
-  type WorkerRole = (typeof WORKER_ROLES)[number];
-  type AksMode = "off" | "orchestrator" | "worker";
   type WorkerExecution = {
     providerId?: string;
     model?: string;
@@ -1208,8 +1324,8 @@ export default async function plugin(bb: BbPluginApi) {
     const mode: AksMode = rawMode === "orchestrator" || rawMode === "worker" ? rawMode : "off";
     let role = typeof meta.aksRole === "string" && meta.aksRole.trim() ? meta.aksRole.trim() : null;
     if (mode === "worker") {
-      if (!role || !WORKER_ROLES.includes(role as WorkerRole)) role = "researcher";
-    } else if (mode === "off") {
+      if (!role || !(WORKER_ROLES as readonly string[]).includes(role)) role = "researcher";
+    } else {
       role = null;
     }
     const taskId = typeof meta.aksTaskId === "string" && meta.aksTaskId.trim() ? meta.aksTaskId.trim() : null;
@@ -1238,7 +1354,8 @@ export default async function plugin(bb: BbPluginApi) {
   function instructionsForState(state: ThreadModeState): string {
     if (state.mode === "off") {
       return [
-        "AKS mode: off. This is an ordinary BB thread: do not create AKS tasks, roles, quality gates or workers.",
+        "AKS mode: off. This is an ordinary BB thread and you are NOT the AKS orchestrator.",
+        "Do not create AKS tasks, roles, quality gates or workers. Do not follow the AKS orchestrator task cycle or spawn workers.",
         "Only AKS memory tools are available (aks_recall, aks_remember, aks_get, aks_history, aks_skills read-only). Global skills are managed by the human.",
         "If the user explicitly asks to use AKS («используй AKS» or /aks), call aks_mode_enter.",
       ].join("\n");
@@ -1246,7 +1363,7 @@ export default async function plugin(bb: BbPluginApi) {
     const taskLine = state.taskId ? ` Current AKS task: ${JSON.stringify(state.taskId)}.` : "";
     if (state.mode === "orchestrator") {
       return [
-        "AKS mode: orchestrator. Follow the AKS task workflow; AKS is the single durable memory and task system for this project.",
+        "AKS mode: orchestrator. You are the AKS orchestrator for this thread and own the AKS task workflow; AKS is the single durable memory and task system for this project.",
         "1. Clarify first with the `grill-me` skill when available. Simple task: at most 3–5 questions; medium: 5–8; split a complex task into parts. Do not interrogate the user: offer a recommended default for each question, look up facts in the project yourself, and ask one round at a time. Stop once the goal plus DoR (acceptance_criteria, test_plan, dependencies, constraints) and kind/role are clear.",
         "2. Run aks_project_status to verify path, code and gates; fix a pathless or duplicate binding first (use project binding UI/CLI if needed).",
         "3. Start the task with aks_task_start, fill DoR with aks_task_set_dor, and keep RED/GREEN evidence in AKS.",
@@ -1257,8 +1374,8 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const role = (state.role && WORKER_ROLES.includes(state.role as WorkerRole) ? state.role : "researcher") as WorkerRole;
     const common = [
-      `AKS mode: worker, role: ${role}.${taskLine}`,
-      "You are a child thread spawned by the AKS orchestrator in BB. Do not spawn subagents, background processes or workers (no aks_spawn_worker, no provider subagents).",
+      `AKS mode: worker, role: ${role}. You are a worker child thread, NOT the AKS orchestrator.${taskLine}`,
+      "Do not take over the orchestrator task cycle: do not spawn subagents, background processes or workers (no aks_spawn_worker, no provider subagents).",
       "Use project skills through aks_skills (global skills are read-only and managed by the human). Report concisely back to the orchestrator in your final answer.",
     ];
     const duties: Record<WorkerRole, string[]> = {
@@ -1302,6 +1419,83 @@ export default async function plugin(bb: BbPluginApi) {
       ...(patch.set ? { set: patch.set as never } : {}),
       ...(patch.remove?.length ? { remove: patch.remove } : {}),
     });
+  }
+
+  // Mode chosen in the new-thread composer before the thread exists. The
+  // message.dispatch hook applies it to the first matching thread of the
+  // project and clears the pending record.
+  const PENDING_THREAD_MODE_PREFIX = "pending-thread-mode:";
+  const PENDING_THREAD_MODE_TTL_MS = 12 * 60 * 60 * 1000;
+  type StoredPendingThreadMode = {
+    mode: Exclude<AksMode, "off">;
+    role: string | null;
+    createdAt: number;
+  };
+
+  function pendingModeKey(projectId: string): string {
+    return `${PENDING_THREAD_MODE_PREFIX}${projectId}`;
+  }
+
+  function normalizeModeRole(mode: AksMode, role?: string | null): { mode: AksMode; role: string | null } {
+    if (mode === "worker") {
+      return {
+        mode,
+        role: role && (WORKER_ROLES as readonly string[]).includes(role) ? role : "researcher",
+      };
+    }
+    return { mode, role: null };
+  }
+
+  async function clearPendingThreadMode(projectId: string): Promise<void> {
+    try {
+      await bb.storage.kv.delete(pendingModeKey(projectId));
+    } catch { /* pending mode is best effort */ }
+  }
+
+  async function readPendingThreadMode(
+    projectId: string,
+  ): Promise<{ state: PendingThreadModeState; createdAt: number } | null> {
+    try {
+      const stored = await bb.storage.kv.get<StoredPendingThreadMode>(pendingModeKey(projectId));
+      if (!stored || typeof stored !== "object") return null;
+      const createdAt = typeof stored.createdAt === "number" ? stored.createdAt : 0;
+      if (!createdAt || Date.now() - createdAt > PENDING_THREAD_MODE_TTL_MS) {
+        await clearPendingThreadMode(projectId);
+        return null;
+      }
+      if (stored.mode !== "orchestrator" && stored.mode !== "worker") return null;
+      const normalized = normalizeModeRole(stored.mode, stored.role);
+      return {
+        createdAt,
+        state: {
+          projectId,
+          mode: normalized.mode,
+          role: normalized.role,
+          updatedAt: createdAt,
+        },
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function setPendingThreadMode(
+    projectId: string,
+    mode: AksMode,
+    role?: string | null,
+  ): Promise<PendingThreadModeState> {
+    if (mode === "off") {
+      await clearPendingThreadMode(projectId);
+      return { projectId, mode: "off", role: null, updatedAt: null };
+    }
+    const normalized = normalizeModeRole(mode, role);
+    const createdAt = Date.now();
+    await bb.storage.kv.set(pendingModeKey(projectId), {
+      mode: normalized.mode as StoredPendingThreadMode["mode"],
+      role: normalized.role,
+      createdAt,
+    } satisfies StoredPendingThreadMode);
+    return { projectId, mode: normalized.mode, role: normalized.role, updatedAt: createdAt };
   }
 
   async function currentThreadState(threadId: string): Promise<ThreadModeState> {
@@ -1428,6 +1622,7 @@ export default async function plugin(bb: BbPluginApi) {
       const message = input.dryRun
         ? `Проверка привязки: ${to ? String(to) : "цель не выбрана"}`
         : `Привязка обновлена: ${String(payload.from ?? "—")} → ${String(to ?? "—")}`;
+      if (!input.dryRun) projectBindingCache.clear();
       return {
         ok: true,
         action,
@@ -1878,6 +2073,7 @@ export default async function plugin(bb: BbPluginApi) {
         aksProjectId: typeof hostProject.id === "string" ? hostProject.id : null,
         code: typeof hostProject.code === "string" ? hostProject.code : null,
         path: typeof hostProject.path === "string" ? hostProject.path : project.path,
+        bbProjectId: projectId,
         duplicates: Array.isArray(statusObj.duplicates)
           ? (statusObj.duplicates as Array<Record<string, unknown>>).map((entry) => ({
             id: typeof entry.id === "string" ? entry.id : "",
@@ -2088,15 +2284,42 @@ export default async function plugin(bb: BbPluginApi) {
     aks_thread_mode: async (input, context) => {
       const set: Record<string, unknown> = { aksMode: input.mode };
       const remove: string[] = [];
-      if (input.mode === "orchestrator" && input.role) set.aksRole = input.role;
-      else remove.push("aksRole");
+      if (input.mode === "worker") {
+        set.aksRole = input.role ?? "researcher";
+      } else {
+        remove.push("aksRole");
+      }
       if (input.mode === "off") remove.push("aksTaskId");
       await updateThreadMetadata(input.threadId, { set, remove });
-      bb.realtime.publish("aks-thread-state", { threadId: input.threadId, mode: input.mode });
+      safeRealtimePublish("aks-thread-state", {
+        threadId: input.threadId,
+        mode: input.mode,
+        role: input.mode === "worker" ? set.aksRole : null,
+      });
       return {
         ok: true,
         state: await buildThreadState(input.threadId, context?.experimental_signal),
       };
+    },
+    aks_thread_pending_state: async (input) => {
+      const pending = await readPendingThreadMode(input.projectId);
+      if (pending) return pending.state;
+      return {
+        projectId: input.projectId,
+        mode: "off" as const,
+        role: null,
+        updatedAt: null,
+      };
+    },
+    aks_thread_pending_mode: async (input) => {
+      const state = await setPendingThreadMode(input.projectId, input.mode, input.role);
+      safeRealtimePublish("aks-thread-state", {
+        projectId: input.projectId,
+        mode: state.mode,
+        role: state.role,
+        updatedAt: state.updatedAt,
+      });
+      return { ok: true, state };
     },
     aks_worker_execution: async (input, context) => {
       const meta = await readThreadMetadata(input.threadId);
@@ -2114,7 +2337,7 @@ export default async function plugin(bb: BbPluginApi) {
         next = Object.keys(merged).length ? merged : null;
         if (next) await updateThreadMetadata(input.threadId, { set: { aksWorkerExecution: next } });
         else await updateThreadMetadata(input.threadId, { remove: ["aksWorkerExecution"] });
-        bb.realtime.publish("aks-thread-state", { threadId: input.threadId, executionDefaults: next });
+        safeRealtimePublish("aks-thread-state", { threadId: input.threadId, executionDefaults: next });
       }
       return {
         executionDefaults: next,
@@ -2350,7 +2573,7 @@ export default async function plugin(bb: BbPluginApi) {
     parameters: z.object({}),
     async execute(_input, ctx) {
       await updateThreadMetadata(ctx.threadId, { set: { aksMode: "orchestrator" }, remove: ["aksRole"] });
-      bb.realtime.publish("aks-thread-state", { threadId: ctx.threadId, mode: "orchestrator" });
+      safeRealtimePublish("aks-thread-state", { threadId: ctx.threadId, mode: "orchestrator" });
       return "AKS orchestrator mode enabled for this thread. Task, skills and worker orchestration tools become available; start with aks_project_status.";
     },
   });
@@ -2558,6 +2781,164 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  // --- Optional one-way mirror of AKS tasks into the native BB Tasks tracker.
+  // AKS stays the source of truth (gates, reports, scoring); BB Tasks provides
+  // the visible cards, attached worker threads and — through environment
+  // metadata — the pull request links of those threads. Opt-in via the
+  // mirrorBbTasks setting and silently skipped when the bb CLI or the tasks
+  // plugin is unavailable. ---
+  type TaskMirrorRecord = { bbKey: string; tracker: string };
+  type TrackerMirrorRecord = { prefix: string };
+  const MIRROR_BACKOFF_MS = 10 * 60_000;
+  let mirrorBackoffUntil = 0;
+  const mirrorKeys = new Map<string, TaskMirrorRecord>();
+
+  function mirrorStatus(status: unknown): string | null {
+    switch (String(status ?? "")) {
+      case "planned":
+      case "blocked": return "todo";
+      case "in_progress": return "in_progress";
+      case "done": return "done";
+      case "not_done":
+      case "cancelled": return "canceled";
+      default: return null;
+    }
+  }
+
+  async function runBbTasks(args: string[]): Promise<Record<string, unknown>> {
+    const stdout = await new Promise<string>((resolve, reject) => {
+      execFile(
+        "bb",
+        ["tasks", ...args],
+        { timeout: 20_000, maxBuffer: 4 * 1024 * 1024 },
+        (error, out) => error ? reject(error) : resolve(String(out)),
+      );
+    });
+    const text = stdout.trim();
+    if (!text) return {};
+    try { return JSON.parse(text) as Record<string, unknown>; } catch { return { raw: text }; }
+  }
+
+  async function taskMirrorReady(): Promise<boolean> {
+    if (Date.now() < mirrorBackoffUntil) return false;
+    try {
+      const values = await settings.get();
+      return values.mirrorBbTasks === true;
+    } catch { return false; }
+  }
+
+  async function mirrorTrackerPrefix(
+    projectId: string,
+    projectName: string,
+    code?: string,
+  ): Promise<string | null> {
+    const cacheKey = `mirror:tracker:${projectId}`;
+    const cached = await bb.storage.kv.get<TrackerMirrorRecord>(cacheKey);
+    if (cached?.prefix) return cached.prefix;
+    let list: Record<string, unknown>;
+    try {
+      list = await runBbTasks(["project", "list", "--json"]);
+    } catch (error) {
+      mirrorBackoffUntil = Date.now() + MIRROR_BACKOFF_MS;
+      bb.log.warn(`BB Tasks mirror unavailable: ${messageOf(error)}`);
+      return null;
+    }
+    const rows = Array.isArray(list.projects)
+      ? list.projects as Array<Record<string, unknown>>
+      : [];
+    const wantedName = `AKS ${code || projectName}`.trim();
+    const found = rows.find((row) => (
+      (typeof row.name === "string" && row.name === wantedName)
+      || (code !== undefined && typeof row.prefix === "string"
+        && row.prefix.toUpperCase() === code.toUpperCase())
+    ));
+    if (found && typeof found.prefix === "string") {
+      await bb.storage.kv.set(cacheKey, { prefix: found.prefix });
+      return found.prefix;
+    }
+    try {
+      const createArgs = ["project", "create", "--name", wantedName, "--link-bb-project", projectId, "--json"];
+      if (code && /^[A-Z][A-Z0-9]{0,9}$/u.test(code)) createArgs.push("--prefix", code);
+      const created = await runBbTasks(createArgs);
+      const project = asRecord(created.project ?? created);
+      const prefix = typeof project.prefix === "string" ? project.prefix : null;
+      if (prefix) await bb.storage.kv.set(cacheKey, { prefix });
+      return prefix;
+    } catch (error) {
+      mirrorBackoffUntil = Date.now() + MIRROR_BACKOFF_MS;
+      bb.log.warn(`BB Tasks tracker project create failed: ${messageOf(error)}`);
+      return null;
+    }
+  }
+
+  async function mirrorTaskUpsert(
+    taskId: string,
+    context: { projectId?: string | null; projectName?: string; code?: string },
+    options: { status?: string; title?: string; description?: string } = {},
+  ): Promise<TaskMirrorRecord | null> {
+    if (!(await taskMirrorReady())) return null;
+    if (!context.projectId) return null;
+    try {
+      let prefix = (await bb.storage.kv.get<TrackerMirrorRecord>(`mirror:tracker:${context.projectId}`))?.prefix ?? null;
+      if (!prefix) {
+        prefix = await mirrorTrackerPrefix(context.projectId, context.projectName ?? taskId, context.code);
+        if (!prefix) return null;
+      }
+      const cacheKey = `mirror:task:${taskId}`;
+      let record = mirrorKeys.get(taskId) ?? await bb.storage.kv.get<TaskMirrorRecord>(cacheKey) ?? null;
+      if (!record) {
+        const title = (options.title ?? `${taskId} ${options.description ?? ""}`.trim()).slice(0, 200) || taskId;
+        const createArgs = ["create", "--project", prefix, "--title", title, "--json"];
+        if (options.description) createArgs.push("--description", options.description);
+        const created = await runBbTasks(createArgs);
+        const bbTask = asRecord(created.task ?? created);
+        const bbKey = typeof bbTask.key === "string" ? bbTask.key : null;
+        if (!bbKey) throw new Error("BB Tasks create returned no task key");
+        record = { bbKey, tracker: prefix };
+        mirrorKeys.set(taskId, record);
+        await bb.storage.kv.set(cacheKey, record);
+      }
+      const status = options.status ?? null;
+      if (status) await runBbTasks(["update", record.bbKey, "--status", status, "--json"]);
+      return record;
+    } catch (error) {
+      bb.log.warn(`BB Tasks mirror skipped for ${taskId}: ${messageOf(error)}`);
+      return null;
+    }
+  }
+
+  async function mirrorTaskStatus(
+    taskId: string,
+    status: unknown,
+    comment?: string,
+  ): Promise<TaskMirrorRecord | null> {
+    if (!(await taskMirrorReady())) return null;
+    try {
+      const record = mirrorKeys.get(taskId)
+        ?? await bb.storage.kv.get<TaskMirrorRecord>(`mirror:task:${taskId}`);
+      if (!record) return null;
+      const mapped = mirrorStatus(status);
+      if (mapped) await runBbTasks(["update", record.bbKey, "--status", mapped, "--json"]);
+      if (comment) await runBbTasks(["comment", record.bbKey, "--body", comment, "--json"]);
+      return record;
+    } catch (error) {
+      bb.log.warn(`BB Tasks mirror update skipped for ${taskId}: ${messageOf(error)}`);
+      return null;
+    }
+  }
+
+  async function mirrorWorkerAttach(taskId: string, threadId: string): Promise<void> {
+    if (!(await taskMirrorReady())) return;
+    try {
+      const record = mirrorKeys.get(taskId)
+        ?? await bb.storage.kv.get<TaskMirrorRecord>(`mirror:task:${taskId}`);
+      if (!record) return;
+      await runBbTasks(["attach", record.bbKey, "--thread", threadId, "--json"]);
+    } catch (error) {
+      bb.log.warn(`BB Tasks mirror attach skipped for ${taskId}: ${messageOf(error)}`);
+    }
+  }
+
   registerAgentTool({
     name: "aks_task_done",
     description: "Close an AKS task after TDD/DoD gates pass. Rejects work without a failing test red phase, passing tests, report, verifier or required human approval. Idempotent with operationId; expectedRevision guards stale writes.",
@@ -2582,10 +2963,32 @@ export default async function plugin(bb: BbPluginApi) {
           input: omitUndefined({ ...rest, operationId: operationId ?? ctx.callId }),
         },
         ctx,
-      ) as { task?: { id?: string; status?: string; score?: number | null } };
+      ) as { task?: { id?: string; status?: string; score?: number | null; description?: string } };
       const task = result.task;
+      const taskDescription = task?.id ?? input.taskId;
+      void (async () => {
+        const mirror = await mirrorTaskStatus(
+          input.taskId,
+          task?.status,
+          task?.score === null || task?.score === undefined ? undefined : `Closed via AKS: score ${task.score}/10.`,
+        );
+        if (!mirror) {
+          const project = ctx.projectId
+            ? await bbProjectContext(ctx.projectId).catch(() => null)
+            : null;
+          await mirrorTaskUpsert(input.taskId, {
+            projectId: ctx.projectId,
+            projectName: project?.name,
+            code: project?.code,
+          }, {
+            status: "done",
+            title: `${taskDescription} ${task?.description ?? ""}`.trim().slice(0, 200),
+            description: task?.description,
+          });
+        }
+      })();
       return bounded(
-        `Task ${task?.id ?? input.taskId}: ${task?.status ?? "done"}`
+        `Task ${taskDescription}: ${task?.status ?? "done"}`
         + (task?.score === null || task?.score === undefined ? "" : `, score ${task.score}/10`),
       );
     },
@@ -2619,6 +3022,21 @@ export default async function plugin(bb: BbPluginApi) {
           expectedRevision: input.expectedRevision,
         }),
       }, ctx);
+      const task = taskRecordOf(result);
+      const taskId = typeof task.id === "string" && task.id ? task.id : null;
+      void (async () => {
+        if (!taskId) return;
+        const project = ctx.projectId ? await bbProjectContext(ctx.projectId).catch(() => null) : null;
+        await mirrorTaskUpsert(taskId, {
+          projectId: ctx.projectId,
+          projectName: project?.name,
+          code: project?.code,
+        }, {
+          status: mirrorStatus(task.status) ?? "in_progress",
+          title: `${taskId} ${input.description}`.slice(0, 200),
+          description: input.description,
+        });
+      })();
       return formatTaskDetail(result);
     },
   });
@@ -2876,6 +3294,10 @@ export default async function plugin(bb: BbPluginApi) {
         operation: "task_reopen",
         input: omitUndefined({ ...rest, operationId: operationId ?? ctx.callId }),
       }, ctx);
+      const task = taskRecordOf(result);
+      if (typeof task.id === "string" && task.id) {
+        void mirrorTaskStatus(task.id, task.status, input.note ? `Reopened via AKS: ${input.note}` : "Reopened via AKS.");
+      }
       return formatTaskDetail(result);
     },
   });
@@ -3191,6 +3613,7 @@ export default async function plugin(bb: BbPluginApi) {
           assignmentError = messageOf(error);
         }
       }
+      void mirrorWorkerAttach(input.taskId, threadId);
       return bounded(JSON.stringify({
         threadId,
         title,
@@ -3295,10 +3718,25 @@ export default async function plugin(bb: BbPluginApi) {
     parameters: z.object({}),
     async execute(_input, ctx) {
       await ensureToolAllowed("aks_worker_list", ctx);
-      const workers = await listWorkerThreads(ctx.threadId, ctx.projectId, ctx.signal);
-      if (!workers.length) return "No worker threads for this thread.";
-      return bounded(workers.map((worker) =>
-        `${worker.threadId} [${worker.status ?? "?"}]${worker.mode ? ` mode=${worker.mode}` : ""}${worker.role ? ` role=${worker.role}` : ""}${worker.taskId ? ` task=${worker.taskId}` : ""}${worker.title ? ` — ${worker.title}` : ""}`).join("\n"));
+      const [workers, summaryRaw] = await Promise.all([
+        listWorkerThreads(ctx.threadId, ctx.projectId, ctx.signal),
+        (bb.sdk.threads.childSummary({
+          threadId: ctx.threadId,
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+        }) as Promise<unknown>).catch(() => null),
+      ]);
+      const summary = asRecord(summaryRaw);
+      const descendants = typeof summary.unarchivedDescendantCount === "number"
+        ? summary.unarchivedDescendantCount
+        : null;
+      const extra = descendants !== null ? Math.max(0, descendants - workers.length) : 0;
+      if (!workers.length && !extra) return "No worker threads for this thread.";
+      const lines = workers.map((worker) =>
+        `${worker.threadId} [${worker.status ?? "?"}]${worker.mode ? ` mode=${worker.mode}` : ""}${worker.role ? ` role=${worker.role}` : ""}${worker.taskId ? ` task=${worker.taskId}` : ""}${worker.title ? ` — ${worker.title}` : ""}`);
+      if (extra > 0) {
+        lines.push(`… and ${extra} more unlisted child threads (list limit 50, total ${descendants})`);
+      }
+      return bounded(lines.join("\n"));
     },
   });
 
@@ -3312,24 +3750,173 @@ export default async function plugin(bb: BbPluginApi) {
     };
   });
 
-  // --- "/aks" or «используй AKS» switches the thread into orchestrator mode. ---
+  // --- Per-project AKS context contributed into thread instructions. ---
+  // The provider must be synchronous (it sits on the thread-start path), so it
+  // only reads pre-built snapshots; refreshes happen asynchronously.
+  type ProjectContextSnapshot = {
+    title: string;
+    code?: string;
+    path?: string;
+    gates: Record<string, unknown>;
+    activeTasks: string[];
+    builtAt: number;
+  };
+  const projectSnapshots = new Map<string, ProjectContextSnapshot>();
+  const snapshotInflight = new Map<string, Promise<void>>();
+  const SNAPSHOT_TTL_MS = 60_000;
+
+  function refreshProjectSnapshot(projectId: string): Promise<void> {
+    const cached = projectSnapshots.get(projectId);
+    if (cached && Date.now() - cached.builtAt < SNAPSHOT_TTL_MS) return Promise.resolve();
+    const inflight = snapshotInflight.get(projectId);
+    if (inflight) return inflight;
+    const run = (async () => {
+      try {
+        const statusResult = await knowledge({ operation: "project_status", input: {} }, { projectId });
+        const statusObj = asRecord(statusResult);
+        const projectRecord = asRecord(statusObj.project);
+        const health = asRecord(statusObj.health);
+        let activeTasks: string[] = [];
+        try {
+          const list = await knowledge({ operation: "task_list", input: {} }, { projectId });
+          const rows = Array.isArray(list)
+            ? list
+            : Array.isArray(asRecord(list).tasks)
+              ? asRecord(list).tasks as unknown[]
+              : [];
+          activeTasks = rows
+            .map((row) => taskRecordOf(row))
+            .filter((task) => !["done", "cancelled", "canceled"].includes(String(task.status ?? "")))
+            .map((task) => `${String(task.id ?? "?")} [${String(task.status ?? "?")}] ${String(task.description ?? "")}`.trim())
+            .slice(0, 5);
+        } catch { /* task list is supplementary */ }
+        projectSnapshots.set(projectId, {
+          title: typeof projectRecord.name === "string" && projectRecord.name ? projectRecord.name : projectId,
+          code: typeof projectRecord.code === "string" && projectRecord.code ? projectRecord.code : undefined,
+          path: typeof projectRecord.path === "string" && projectRecord.path ? projectRecord.path : undefined,
+          gates: asRecord(health.gates),
+          activeTasks,
+          builtAt: Date.now(),
+        });
+      } catch {
+        projectSnapshots.delete(projectId);
+      } finally {
+        snapshotInflight.delete(projectId);
+      }
+    })();
+    snapshotInflight.set(projectId, run);
+    return run;
+  }
+
+  function invalidateProjectSnapshots(): void {
+    projectSnapshots.clear();
+  }
+
+  function projectContribution(projectId: string): string | null {
+    const snapshot = projectSnapshots.get(projectId);
+    if (!snapshot) return null;
+    const lines = [
+      "### AKS project context",
+      `Project: ${snapshot.title}${snapshot.code ? ` (code ${snapshot.code})` : ""}${snapshot.path ? `, path ${snapshot.path}` : ""}`,
+      snapshot.activeTasks.length
+        ? `Active AKS tasks: ${snapshot.activeTasks.slice(0, 5).join("; ")}`
+        : "Active AKS tasks: none",
+    ];
+    const enabledGates = ["tdd", "dor", "dod"].filter((gate) => Boolean(snapshot.gates[gate]));
+    if (enabledGates.length) lines.push(`Quality gates: ${enabledGates.join(", ")}`);
+    lines.push(
+      "AKS is the durable knowledge and task system for this project.",
+      "The tools available in this thread depend on its AKS mode and role; never assume orchestrator permissions.",
+    );
+    return lines.join("\n");
+  }
+
+  bb.agents.contributeInstructions((context) => {
+    void refreshProjectSnapshot(context.projectId);
+    return projectContribution(context.projectId);
+  });
+
+  // --- Live updates: reflect BB-side thread/project changes in the UI. ---
+  let dashboardChangedTimer: ReturnType<typeof setTimeout> | null = null;
+  function publishDashboardChanged(): void {
+    if (dashboardChangedTimer) return;
+    const timer = setTimeout(() => {
+      dashboardChangedTimer = null;
+      safeRealtimePublish("dashboard-changed", { at: Date.now() });
+    }, 1500);
+    timer.unref?.();
+    dashboardChangedTimer = timer;
+  }
+
+  try {
+    bb.sdk.subscribe({
+      event: "project:changed",
+      callback: (event) => {
+        invalidateProjectSnapshots();
+        if (event?.id) void refreshProjectSnapshot(event.id);
+        publishDashboardChanged();
+      },
+    });
+    bb.sdk.subscribe({
+      event: "thread:changed",
+      callback: () => {
+        // Worker status changes land here; the snapshot TTL keeps refresh cheap.
+        publishDashboardChanged();
+      },
+    });
+  } catch (error) {
+    bb.log.warn(`realtime subscriptions unavailable: ${messageOf(error)}`);
+  }
+
+  // --- "/aks" or «используй AKS» switches the thread into orchestrator mode;
+  // a mode chosen in the new-thread composer is applied to the first thread
+  // of that project created after the choice. ---
   bb.experimental_hooks.on("message.dispatch", async (context) => {
     try {
       if (context.initiator !== "user") return { action: "proceed" };
-      const text = typeof context.input?.text === "string" ? context.input.text : "";
-      if (!/(?:^|\s)\/aks(?:\s|$)|используй\s+aks\b/iu.test(text)) {
-        return { action: "proceed" };
-      }
       const threadId = context.thread?.id;
       if (!threadId) return { action: "proceed" };
+      const text = typeof context.input?.text === "string" ? context.input.text : "";
+      const explicitAks = /(?:^|\s)\/aks(?:\s|$)|используй\s+aks\b/iu.test(text);
+      const projectId = context.project?.id ?? context.thread?.projectId ?? null;
       const meta = await readThreadMetadata(threadId);
       const state = parseThreadMetadata(meta);
-      if (state.mode !== "orchestrator") {
-        await updateThreadMetadata(threadId, {
-          set: { aksMode: "orchestrator" },
-          ...(meta.aksRole !== undefined ? { remove: ["aksRole"] } : {}),
-        });
-        bb.realtime.publish("aks-thread-state", { threadId, mode: "orchestrator" });
+
+      if (explicitAks) {
+        if (state.mode !== "orchestrator") {
+          await updateThreadMetadata(threadId, {
+            set: { aksMode: "orchestrator" },
+            ...(meta.aksRole !== undefined ? { remove: ["aksRole"] } : {}),
+          });
+          safeRealtimePublish("aks-thread-state", { threadId, mode: "orchestrator", role: null });
+        }
+        if (projectId) await clearPendingThreadMode(projectId);
+        return { action: "proceed" };
+      }
+
+      // Apply a pending mode from the new-thread composer only to a thread
+      // that has no AKS mode yet, is not a child thread, and was created after
+      // the mode was chosen. Threads that existed before the choice are never
+      // affected even if the same project is open.
+      const hasMode = meta.aksMode !== undefined && meta.aksMode !== null;
+      const createdAt = typeof context.thread?.createdAt === "number" ? context.thread.createdAt : null;
+      const isChild = Boolean(context.thread?.parentThreadId);
+      if (!hasMode && !isChild && projectId && createdAt !== null) {
+        const pending = await readPendingThreadMode(projectId);
+        if (pending && createdAt >= pending.createdAt) {
+          const next = normalizeModeRole(pending.state.mode, pending.state.role);
+          const set: Record<string, unknown> = { aksMode: next.mode };
+          const remove: string[] = [];
+          if (next.mode === "worker") set.aksRole = next.role ?? "researcher";
+          else remove.push("aksRole");
+          await updateThreadMetadata(threadId, { set, ...(remove.length ? { remove } : {}) });
+          await clearPendingThreadMode(projectId);
+          safeRealtimePublish("aks-thread-state", {
+            threadId,
+            mode: next.mode,
+            role: next.role,
+          });
+        }
       }
       return { action: "proceed" };
     } catch (error) {

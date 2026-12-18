@@ -286,6 +286,176 @@ describe("AKS Memory page", () => {
     slot.lifecycle.unmount();
   });
 
+  it("fixes a duplicate through a dry-run preview and an explicit confirmation", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const duplicate = {
+      ...base.projects[0]!,
+      id: "p_dup",
+      name: "Dup",
+      code: "DUP",
+      path: "/tmp/dup",
+      bound: true,
+      bbProjectId: "proj_dup",
+      bbProjectName: "Dup BB",
+      health: {
+        hasPath: true,
+        hasCode: true,
+        hasQualityFile: true,
+        qualityFile: "/tmp/dup/.ai/quality.yml",
+        gates: { tdd: true, dor: true, dod: true },
+        duplicate: true,
+        duplicates: [{ id: "p_canon", name: "Canon", code: "CAN", path: "/tmp/canon" }],
+        warnings: ["Duplicate AKS project with p_canon"],
+      },
+    };
+    const calls: Array<Record<string, unknown>> = [];
+    const rebind = vi.fn(async (input: Record<string, unknown>) => {
+      calls.push(input);
+      if (input.dryRun) {
+        return {
+          ok: true,
+          action: "rebind",
+          message: "Проверка привязки: p_canon",
+          projects: [],
+          bbProjects: [],
+          duplicates: [],
+          result: { plan: { memories: 3, tasks: 2 } },
+        };
+      }
+      return {
+        ok: true,
+        action: "rebind",
+        message: "Привязка обновлена: p_dup → p_canon",
+        projects: [],
+        bbProjects: [],
+        duplicates: [],
+      };
+    });
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: {
+          dashboard: () => dashboard({ projects: [duplicate] }),
+          settings_update: vi.fn(),
+          activation_refresh: () => base.activation,
+          skills_sync: vi.fn(),
+          projects_binding: rebind,
+        },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    await slot.findByText("AKS Memory");
+    fireEvent.click(slot.getByRole("tab", { name: /Проекты/ }));
+    await slot.findByText(/Duplicate AKS project with p_canon/);
+
+    // Step 1: the button previews the move without touching data.
+    fireEvent.click(slot.getByRole("button", { name: "Убрать дубль" }));
+    await vi.waitFor(() => expect(rebind).toHaveBeenCalledWith({
+      action: "rebind",
+      projectId: "proj_dup",
+      aksProjectId: "p_canon",
+      dryRun: true,
+    }));
+    await slot.findByText(/Канон: CAN Canon \(p_canon\)/);
+    await slot.findByText(/память 3, задачи 2/);
+
+    // Step 2: confirmation performs the rebind.
+    fireEvent.click(slot.getByRole("button", { name: "Перенести и убрать дубль" }));
+    await vi.waitFor(() => expect(rebind).toHaveBeenCalledWith({
+      action: "rebind",
+      projectId: "proj_dup",
+      aksProjectId: "p_canon",
+    }));
+    await slot.findByText(/Привязка обновлена/);
+    slot.lifecycle.unmount();
+  });
+
+  it("offers the duplicate fix from the composer project card", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const customization = loaded.composerCustomizations[0]!;
+    const popup = customization.experimental_popups![0]!;
+    const composer = {
+      scope: {
+        kind: "new-thread" as const,
+        projectId: "proj_dup",
+      },
+    };
+    const projectState = vi.fn(async () => ({
+      id: "proj_dup",
+      name: "Dup BB",
+      aksProjectId: "p_dup",
+      code: "DUP",
+      path: "/tmp/dup",
+      bbProjectId: "proj_dup",
+      duplicates: [{ id: "p_canon", name: "Canon", code: "CAN" }],
+      quality: {
+        hasQualityFile: true,
+        qualityFile: "/tmp/dup/.ai/quality.yml",
+        adopted: true,
+        gates: { tdd: true, dor: true, dod: true },
+        warnings: ["Duplicate AKS project with p_canon"],
+      },
+    }));
+    const rebind = vi.fn(async (input: Record<string, unknown>) => {
+      if (input.dryRun) {
+        return {
+          ok: true,
+          action: "rebind",
+          message: "Проверка привязки: p_canon",
+          projects: [],
+          bbProjects: [],
+          duplicates: [],
+          result: { plan: { memories: 1, tasks: 0 } },
+        };
+      }
+      return {
+        ok: true,
+        action: "rebind",
+        message: "Привязка обновлена: p_dup → p_canon",
+        projects: [],
+        bbProjects: [],
+        duplicates: [],
+      };
+    });
+    const pendingState = vi.fn(async () => ({
+      projectId: "proj_dup",
+      mode: "off",
+      role: null,
+      updatedAt: null,
+    }));
+    const slot = renderSlot({ component: popup.component }, {}, {
+      context: { projectId: "proj_dup" },
+      composer,
+      rpc: {
+        project_state: projectState,
+        projects_binding: rebind,
+        aks_thread_pending_state: pendingState,
+      },
+    });
+    await slot.findByText("Dup BB");
+    await slot.findByText(/Duplicate AKS project with p_canon/);
+
+    fireEvent.click(slot.getByRole("button", { name: "Убрать дубль" }));
+    await vi.waitFor(() => expect(rebind).toHaveBeenCalledWith({
+      action: "rebind",
+      projectId: "proj_dup",
+      aksProjectId: "p_canon",
+      dryRun: true,
+    }));
+    await slot.findByText(/Канон: CAN Canon \(p_canon\)/);
+    fireEvent.click(slot.getByRole("button", { name: "Перенести и убрать дубль" }));
+    await vi.waitFor(() => expect(rebind).toHaveBeenCalledWith({
+      action: "rebind",
+      projectId: "proj_dup",
+      aksProjectId: "p_canon",
+    }));
+    await slot.findByText(/Привязка обновлена/);
+    slot.lifecycle.unmount();
+  });
+
   it("binds an unbound BB project instead of calling rebind", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const base = dashboard();
@@ -523,9 +693,13 @@ describe("AKS Memory page", () => {
       },
     };
     const threadState = vi.fn(async () => baseState);
-    const threadMode = vi.fn(async (input: { threadId: string; mode: string }) => ({
+    const threadMode = vi.fn(async (input: { threadId: string; mode: string; role?: string }) => ({
       ok: true,
-      state: { ...baseState, mode: input.mode },
+      state: {
+        ...baseState,
+        mode: input.mode,
+        role: input.mode === "worker" ? (input.role ?? "researcher") : null,
+      },
     }));
     const composer = {
       scope: {
@@ -542,8 +716,8 @@ describe("AKS Memory page", () => {
       composer,
       rpc: { aks_thread_state: threadState },
     });
-    const button = await actionSlot.findByRole("button", { name: /AKS/ });
-    expect(button.textContent).toContain("AKS");
+    const button = await actionSlot.findByRole("button", { name: /AKS: off/ });
+    expect(button.textContent).toContain("AKS: off");
     fireEvent.click(button);
     await vi.waitFor(() => expect(threadState).toHaveBeenCalledWith({ threadId: "thr_ui" }));
     actionSlot.lifecycle.unmount();
@@ -579,13 +753,43 @@ describe("AKS Memory page", () => {
     }));
     await popupSlot.findByText(/AKS внедрён в проект/);
 
-    fireEvent.click(popupSlot.getByRole("button", { name: "Включить AKS" }));
+    fireEvent.click(popupSlot.getByRole("button", { name: "orchestrator" }));
     await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
       threadId: "thr_ui",
       mode: "orchestrator",
     }));
-    await popupSlot.findByText(/AKS включён: режим оркестратора/);
-    expect(popupSlot.getByRole("button", { name: "Выключить AKS" })).toBeTruthy();
+    await popupSlot.findByText(/Режим треда: orchestrator/);
+    expect(popupSlot.getByRole("button", { name: "orchestrator" }).getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(popupSlot.getByRole("button", { name: "worker" }));
+    await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
+      threadId: "thr_ui",
+      mode: "worker",
+      role: "researcher",
+    }));
+    const roleTrigger = await popupSlot.findByRole("button", { name: /^Роль worker/ });
+    expect(roleTrigger.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(roleTrigger);
+    expect(popupSlot.getByRole("menu", { name: "Роль worker" })).toBeTruthy();
+    expect(
+      popupSlot.getByRole("menuitemradio", { name: "researcher" }).getAttribute("aria-checked"),
+    ).toBe("true");
+    fireEvent.click(popupSlot.getByRole("menuitemradio", { name: "verifier" }));
+    await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
+      threadId: "thr_ui",
+      mode: "worker",
+      role: "verifier",
+    }));
+    await popupSlot.findByText(/Режим треда: worker: verifier/);
+    expect(popupSlot.queryByRole("menu")).toBeNull();
+
+    fireEvent.click(popupSlot.getByRole("button", { name: "off" }));
+    await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
+      threadId: "thr_ui",
+      mode: "off",
+    }));
+    await popupSlot.findByText(/Режим треда: off/);
+    expect(popupSlot.queryByRole("menu")).toBeNull();
     popupSlot.lifecycle.unmount();
   });
 
@@ -649,9 +853,9 @@ describe("AKS Memory page", () => {
     };
 
     const cases = [
-      { mode: "off", expected: "bg-muted-foreground/50", label: "AKS: выключен" },
-      { mode: "orchestrator", expected: "bg-emerald-500", label: /AKS включён \(orchestrator\)/ },
-      { mode: "worker", expected: "bg-amber-400", label: /AKS включён \(worker/ },
+      { mode: "off", expected: "bg-muted-foreground/50", label: /AKS: off/ },
+      { mode: "orchestrator", expected: "bg-emerald-500", label: /AKS: orchestrator/ },
+      { mode: "worker", expected: "bg-amber-400", label: /AKS: worker, роль implementer/ },
     ];
 
     for (const item of cases) {
@@ -679,6 +883,12 @@ describe("AKS Memory page", () => {
         expect(indicator!.getAttribute("data-aks-indicator")).toBe(item.mode);
         expect(indicator!.className).toContain(item.expected);
       });
+      const visible = item.mode === "off"
+        ? "AKS: off"
+        : item.mode === "orchestrator"
+          ? "AKS: orchestrator"
+          : "AKS: worker · implementer";
+      expect(button.textContent).toContain(visible);
       slot.lifecycle.unmount();
     }
   });
@@ -706,7 +916,7 @@ describe("AKS Memory page", () => {
       composer: { scope, text: "", layout: "expanded" },
       rpc: { aks_thread_state: threadState },
     });
-    expect(await expanded.findByRole("button", { name: "AKS: выключен" })).toBeTruthy();
+    expect(await expanded.findByRole("button", { name: /AKS: off/ })).toBeTruthy();
     expanded.lifecycle.unmount();
 
     const compact = renderSlot({ component: banner.component }, {}, {
@@ -714,7 +924,7 @@ describe("AKS Memory page", () => {
       composer: { scope, text: "", layout: "compact" },
       rpc: { aks_thread_state: threadState },
     });
-    expect(await compact.findByRole("button", { name: "AKS: выключен" })).toBeTruthy();
+    expect(await compact.findByRole("button", { name: /AKS: off/ })).toBeTruthy();
     compact.lifecycle.unmount();
 
     const compactWithText = renderSlot({ component: banner.component }, {}, {
@@ -726,9 +936,10 @@ describe("AKS Memory page", () => {
     compactWithText.lifecycle.unmount();
   });
 
-  it("shows project gates and adopts AKS from the new-thread panel", async () => {
+  it("shows project gates, selects the new-thread mode and adopts AKS from the new-thread panel", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
-    const popup = loaded.composerCustomizations[0]!.experimental_popups![0]!;
+    const customization = loaded.composerCustomizations[0]!;
+    const popup = customization.experimental_popups![0]!;
     const composer = {
       scope: {
         kind: "new-thread" as const,
@@ -753,16 +964,89 @@ describe("AKS Memory page", () => {
       ok: true,
       message: "AKS внедрён в проект",
     }));
+    const pendingState = vi.fn(async () => ({
+      projectId: "proj_demo",
+      mode: "off",
+      role: null,
+      updatedAt: null,
+    }));
+    const pendingMode = vi.fn(async (input: { projectId: string; mode: string; role?: string }) => ({
+      ok: true,
+      state: {
+        projectId: "proj_demo",
+        mode: input.mode,
+        role: input.mode === "worker" ? (input.role ?? "researcher") : null,
+        updatedAt: 123,
+      },
+    }));
+
+    const newThreadAction = renderSlot(customization.actions![0]!, {}, {
+      context: { projectId: "proj_demo" },
+      composer: { scope: composer.scope, text: "" },
+      rpc: { aks_thread_pending_state: pendingState, aks_thread_pending_mode: pendingMode },
+    });
+    const chip = await newThreadAction.findByRole("button", { name: /AKS: off/ });
+    expect(chip).toBeTruthy();
+    newThreadAction.lifecycle.unmount();
+
     const slot = renderSlot({ component: popup.component }, {}, {
       context: { projectId: "proj_demo" },
       composer,
-      rpc: { project_state: projectState, project_adopt: projectAdopt },
+      rpc: {
+        project_state: projectState,
+        project_adopt: projectAdopt,
+        aks_thread_pending_state: pendingState,
+        aks_thread_pending_mode: pendingMode,
+      },
     });
     await slot.findByText("Demo BB");
     expect(projectState).toHaveBeenCalledWith({ projectId: "proj_demo" });
-    expect(slot.queryByRole("button", { name: "Включить AKS" })).toBeNull();
+    expect(pendingState).toHaveBeenCalledWith({ projectId: "proj_demo" });
+    expect(slot.getByRole("button", { name: "off" })).toBeTruthy();
+    expect(slot.getByRole("button", { name: "orchestrator" })).toBeTruthy();
+    expect(slot.getByRole("button", { name: "worker" })).toBeTruthy();
+
+    fireEvent.click(slot.getByRole("button", { name: "orchestrator" }));
+    await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith({
+      projectId: "proj_demo",
+      mode: "orchestrator",
+    }));
+    await slot.findByText(/Режим нового треда: orchestrator/);
+
+    fireEvent.click(slot.getByRole("button", { name: "worker" }));
+    await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith({
+      projectId: "proj_demo",
+      mode: "worker",
+      role: "researcher",
+    }));
+    const roleTrigger = await slot.findByRole("button", { name: /^Роль worker/ });
+    fireEvent.click(roleTrigger);
+    fireEvent.click(slot.getByRole("menuitemradio", { name: "verifier" }));
+    await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith({
+      projectId: "proj_demo",
+      mode: "worker",
+      role: "verifier",
+    }));
+    await slot.findByText(/Режим нового треда: worker: verifier/);
+
     fireEvent.click(slot.getByRole("button", { name: "Внедрить AKS в проект" }));
     await vi.waitFor(() => expect(projectAdopt).toHaveBeenCalledWith({ projectId: "proj_demo" }));
     slot.lifecycle.unmount();
+
+    const pendingOrchestratorAction = renderSlot(customization.actions![0]!, {}, {
+      context: { projectId: "proj_demo" },
+      composer: { scope: composer.scope, text: "" },
+      rpc: {
+        aks_thread_pending_state: vi.fn(async () => ({
+          projectId: "proj_demo",
+          mode: "orchestrator",
+          role: null,
+          updatedAt: 123,
+        })),
+      },
+    });
+    const orchestratedChip = await pendingOrchestratorAction.findByRole("button", { name: /AKS: orchestrator/ });
+    expect(orchestratedChip.textContent).toContain("AKS: orchestrator");
+    pendingOrchestratorAction.lifecycle.unmount();
   });
 });

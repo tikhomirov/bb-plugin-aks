@@ -8,6 +8,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import type {
   DashboardData,
+  PendingThreadModeState,
   PluginSettingsValues,
   ProjectState,
   rpcContract,
@@ -463,6 +464,65 @@ function ProjectsTab({
   const [bindingBusy, setBindingBusy] = useState<string | null>(null);
   const [bindingNotice, setBindingNotice] = useState<string | null>(null);
   const [bindingError, setBindingError] = useState<string | null>(null);
+  const [fixPreview, setFixPreview] = useState<Record<string, { targetId: string; message: string }>>({});
+  const [fixBusy, setFixBusy] = useState<string | null>(null);
+
+  const previewFixDuplicate = (project: DashboardData["projects"][number], duplicateId: string) => {
+    if (!project.bbProjectId || !duplicateId) return;
+    setFixBusy(project.id);
+    setBindingError(null);
+    setBindingNotice(null);
+    rpc.call("projects_binding", {
+      action: "rebind",
+      projectId: project.bbProjectId,
+      aksProjectId: duplicateId,
+      dryRun: true,
+    }).then((result) => {
+      if (!result.ok) {
+        setBindingError(result.message || "Не удалось проверить перенос");
+        return;
+      }
+      const duplicate = project.health?.duplicates?.find((entry) => entry.id === duplicateId);
+      const plan = (result as { result?: { plan?: { memories?: unknown; tasks?: unknown } } }).result?.plan;
+      setFixPreview((current) => ({
+        ...current,
+        [project.id]: {
+          targetId: duplicateId,
+          message: `Канон: ${duplicate?.code ? `${duplicate.code} ` : ""}${duplicate?.name ?? duplicateId} (${duplicateId}).`
+            + ` Переедет: память ${plan?.memories ?? 0}, задачи ${plan?.tasks ?? 0}.`,
+        },
+      }));
+    }, (cause: unknown) => {
+      setBindingError(cause instanceof Error ? cause.message : String(cause));
+    }).finally(() => setFixBusy(null));
+  };
+
+  const confirmFixDuplicate = (project: DashboardData["projects"][number], duplicateId: string) => {
+    if (!project.bbProjectId || !duplicateId) return;
+    setFixBusy(project.id);
+    setBindingError(null);
+    setBindingNotice(null);
+    rpc.call("projects_binding", {
+      action: "rebind",
+      projectId: project.bbProjectId,
+      aksProjectId: duplicateId,
+    }).then((result) => {
+      if (result.ok) {
+        setBindingNotice(result.message || "Дубль убран");
+        setFixPreview((current) => {
+          const next = { ...current };
+          delete next[project.id];
+          return next;
+        });
+        onChanged();
+      } else {
+        setBindingError(result.message || "Не удалось убрать дубль");
+      }
+    }, (cause: unknown) => {
+      setBindingError(cause instanceof Error ? cause.message : String(cause));
+    }).finally(() => setFixBusy(null));
+  };
+
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return data.projects.filter((project) => {
@@ -588,6 +648,44 @@ function ProjectsTab({
                   <ul role="alert" className="mt-2 space-y-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
                     {warnings.map((warning) => <li key={warning}>⚠ {warning}</li>)}
                   </ul>
+                ) : null}
+                {health?.duplicate && project.bbProjectId ? (
+                  fixPreview[project.id] ? (
+                    <div className="mt-2 rounded-lg border border-primary/40 bg-primary/10 px-3 py-2 text-xs">
+                      <p className="font-medium">{fixPreview[project.id].message}</p>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          disabled={fixBusy === project.id}
+                          onClick={() => void confirmFixDuplicate(project, fixPreview[project.id].targetId)}
+                        >
+                          {fixBusy === project.id ? "Переношу…" : "Перенести и убрать дубль"}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={fixBusy === project.id}
+                          onClick={() => setFixPreview((current) => {
+                            const next = { ...current };
+                            delete next[project.id];
+                            return next;
+                          })}
+                        >
+                          Отмена
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="mt-2"
+                      disabled={fixBusy === project.id}
+                      onClick={() => void previewFixDuplicate(project, project.health?.duplicates?.[0]?.id ?? "")}
+                    >
+                      {fixBusy === project.id ? "Проверяю…" : "Убрать дубль"}
+                    </Button>
+                  )
                 ) : null}
                 {showBinding ? (
                   <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -1541,6 +1639,9 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
 }
 
 type ComposerScope = ReturnType<typeof useComposer>["scope"];
+type AksThreadMode = "off" | "orchestrator" | "worker";
+const WORKER_ROLE_OPTIONS = ["test-writer", "implementer", "verifier", "researcher"] as const;
+type WorkerRoleOption = (typeof WORKER_ROLE_OPTIONS)[number];
 
 function composerThreadId(scope: ComposerScope): string | null {
   return scope.kind === "thread" || scope.kind === "queued-message"
@@ -1552,24 +1653,64 @@ function composerProjectId(scope: ComposerScope): string | null {
   return scope.projectId ?? null;
 }
 
+function errorMessage(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+function aksModeLabel(mode: string, role: string | null): string {
+  if (mode === "orchestrator") return "AKS: orchestrator";
+  if (mode === "worker") return `AKS: worker · ${role ?? "researcher"}`;
+  return "AKS: off";
+}
+
+function aksModeDescription(mode: string, role: string | null): string {
+  if (mode === "orchestrator") {
+    return "Режим оркестратора: задачи, ворота, проектные навыки и worker-треды BB";
+  }
+  if (mode === "worker") {
+    return `Worker-тред (${role ?? "researcher"}): только инструменты и обязанности этой роли, без оркестрации`;
+  }
+  return "Обычный BB-агент: доступна только память AKS, задачи и ворота не создаются";
+}
+
+function modeNotice(mode: AksThreadMode, role: string | null, forNewThread: boolean): string {
+  const label = mode === "worker" ? `worker: ${role ?? "researcher"}` : mode;
+  return forNewThread
+    ? `Режим нового треда: ${label}. Применится к первому сообщению.`
+    : `Режим треда: ${label}. Изменение применится к следующему сообщению.`;
+}
+
 function useAksComposerMode(): { mode: string; role: string | null } {
   const composer = useComposer();
   const rpc = useRpc<typeof rpcContract>();
-  const threadId = composerThreadId(composer.scope);
+  const scope = composer.scope;
+  const threadId = composerThreadId(scope);
+  const projectId = composerProjectId(scope);
+  const isNewThread = scope.kind === "new-thread";
   const [mode, setMode] = useState<string>("off");
   const [role, setRole] = useState<string | null>(null);
 
   const load = useCallback(() => {
-    if (!threadId) {
-      setMode("off");
-      setRole(null);
+    if (threadId) {
+      rpc.call("aks_thread_state", { threadId }).then((state) => {
+        setMode(state.mode);
+        setRole(state.role);
+      }, () => { /* mode indicator is best effort */ });
       return;
     }
-    rpc.call("aks_thread_state", { threadId }).then((state) => {
-      setMode(state.mode);
-      setRole(state.role);
-    }, () => { /* mode indicator is best effort */ });
-  }, [rpc, threadId]);
+    if (isNewThread && projectId) {
+      rpc.call("aks_thread_pending_state", { projectId }).then((pending) => {
+        setMode(pending.mode);
+        setRole(pending.role);
+      }, () => {
+        setMode("off");
+        setRole(null);
+      });
+      return;
+    }
+    setMode("off");
+    setRole(null);
+  }, [isNewThread, projectId, rpc, threadId]);
 
   useEffect(() => {
     load();
@@ -1591,38 +1732,38 @@ function AksComposerChip({
   role: string | null;
   onClick: () => void;
 }) {
-  const active = mode === "orchestrator" || mode === "worker";
-  const indicator = mode === "orchestrator"
-    ? { tone: "bg-emerald-500", label: "режим оркестратора включён" }
+  const active = mode !== "off";
+  const label = aksModeLabel(mode, role);
+  const description = mode === "worker"
+    ? `AKS: worker, роль ${role ?? "researcher"}`
+    : `AKS: ${mode}`;
+  const indicatorTone = mode === "orchestrator"
+    ? "bg-emerald-500"
     : mode === "worker"
-      ? { tone: "bg-amber-400", label: "worker-тред оркестратора" }
-      : { tone: "bg-muted-foreground/50", label: "AKS выключен" };
-  const label = mode === "worker"
-    ? `AKS: ${role ?? "worker"}`
-    : active
-      ? "AKS вкл"
-      : "AKS";
+      ? "bg-amber-400"
+      : "bg-muted-foreground/50";
+  const activeClasses = mode === "worker"
+    ? "border-amber-500/40 bg-amber-500/10 text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+    : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300";
   return (
     <button
       type="button"
       aria-pressed={active}
-      aria-label={active ? `AKS включён (${mode}${role ? `: ${role}` : ""})` : "AKS: выключен"}
-      title={active
-        ? `AKS включён: режим ${mode}${role ? `, роль ${role}` : ""}. Открыть панель AKS.`
-        : "Открыть панель AKS и включить режим оркестратора"}
+      aria-label={`${description}. Открыть панель AKS`}
+      title={`${description}. ${aksModeDescription(mode, role)}`}
       className={cn(
         "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors",
         active
-          ? "border-violet-500/40 bg-violet-500/10 text-violet-600 hover:bg-violet-500/15 dark:text-violet-300"
+          ? activeClasses
           : "border-border bg-background/60 text-muted-foreground hover:border-primary/40 hover:text-foreground",
       )}
       onClick={onClick}
     >
       <span
         aria-hidden
-        data-aks-indicator={active ? mode : "off"}
-        title={indicator.label}
-        className={cn("size-1.5 rounded-full", indicator.tone)}
+        data-aks-indicator={mode}
+        title={description}
+        className={cn("size-1.5 rounded-full", indicatorTone)}
       />
       {label}
     </button>
@@ -1667,11 +1808,32 @@ function AksPanel() {
   const threadId = composerThreadId(scope);
   const projectId = composerProjectId(scope);
   const [state, setState] = useState<ThreadState | null>(null);
+  const [pending, setPending] = useState<PendingThreadModeState | null>(null);
   const [projectState, setProjectState] = useState<ProjectState | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [workerMenuOpen, setWorkerMenuOpen] = useState(false);
+  const workerMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!workerMenuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!workerMenuRef.current?.contains(event.target as Node)) {
+        setWorkerMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setWorkerMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [workerMenuOpen]);
 
   const load = useCallback(() => {
     setError(null);
@@ -1680,16 +1842,24 @@ function AksPanel() {
       rpc.call("aks_thread_state", { threadId }).then((next) => {
         setState(next);
       }, (cause: unknown) => {
-        setError(cause instanceof Error ? cause.message : String(cause));
+        setError(errorMessage(cause));
       }).finally(() => setLoading(false));
       return;
     }
     if (projectId) {
       setLoading(true);
-      rpc.call("project_state", { projectId }).then((next) => {
-        setProjectState(next);
-      }, (cause: unknown) => {
-        setError(cause instanceof Error ? cause.message : String(cause));
+      void Promise.allSettled([
+        rpc.call("project_state", { projectId }),
+        rpc.call("aks_thread_pending_state", { projectId }),
+      ]).then(([projectResult, pendingResult]) => {
+        if (projectResult.status === "fulfilled") {
+          setProjectState(projectResult.value);
+        } else {
+          setError(errorMessage(projectResult.reason));
+        }
+        setPending(pendingResult.status === "fulfilled"
+          ? pendingResult.value
+          : { projectId, mode: "off", role: null, updatedAt: null });
       }).finally(() => setLoading(false));
       return;
     }
@@ -1701,25 +1871,114 @@ function AksPanel() {
   }, [load]);
 
   useRealtime("aks-thread-state", () => {
-    if (threadId) void load();
+    if (threadId) {
+      void load();
+      return;
+    }
+    if (projectId) {
+      rpc.call("aks_thread_pending_state", { projectId }).then((next) => {
+        setPending(next);
+      }, () => { /* pending mode is best effort */ });
+    }
   });
 
-  const active = state?.mode === "orchestrator" || state?.mode === "worker";
-  const toggleMode = () => {
-    if (!threadId) return;
-    const nextMode = active ? "off" : "orchestrator";
+  const isNewThread = !threadId;
+  const currentMode: AksThreadMode = threadId
+    ? ((state?.mode as AksThreadMode | undefined) ?? "off")
+    : ((pending?.mode as AksThreadMode | undefined) ?? "off");
+  const currentRole = threadId ? (state?.role ?? null) : (pending?.role ?? null);
+  const active = currentMode !== "off";
+
+  const applyMode = (mode: AksThreadMode, role?: WorkerRoleOption) => {
+    setWorkerMenuOpen(false);
     setBusy(true);
     setNotice(null);
     setError(null);
-    rpc.call("aks_thread_mode", { threadId, mode: nextMode }).then((result) => {
-      setState(result.state);
-      setNotice(nextMode === "off" ? "AKS выключен для этого треда" : "AKS включён: режим оркестратора");
-    }, (cause: unknown) => {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    }).finally(() => setBusy(false));
+    const workerRole = mode === "worker"
+      ? (role ?? (currentRole as WorkerRoleOption | null) ?? "researcher")
+      : undefined;
+    const run = async () => {
+      try {
+        if (threadId) {
+          const result = await rpc.call("aks_thread_mode", {
+            threadId,
+            mode,
+            ...(workerRole ? { role: workerRole } : {}),
+          });
+          setState(result.state);
+        } else if (projectId) {
+          const result = await rpc.call("aks_thread_pending_mode", {
+            projectId,
+            mode,
+            ...(workerRole ? { role: workerRole } : {}),
+          });
+          setPending(result.state);
+        } else {
+          throw new Error("Не выбран проект для нового треда");
+        }
+        setNotice(modeNotice(mode, workerRole ? workerRole : currentRole, isNewThread));
+      } catch (cause) {
+        setError(errorMessage(cause));
+      } finally {
+        setBusy(false);
+      }
+    };
+    void run();
   };
 
   const project = state?.project ?? projectState;
+  const duplicates = project?.duplicates ?? [];
+  const duplicateTarget = duplicates[0] ?? null;
+  const [fixPreview, setFixPreview] = useState<string | null>(null);
+  const [fixBusy, setFixBusy] = useState(false);
+
+  const previewFixDuplicate = () => {
+    if (!project?.bbProjectId || !duplicateTarget) return;
+    setFixBusy(true);
+    setNotice(null);
+    setError(null);
+    rpc.call("projects_binding", {
+      action: "rebind",
+      projectId: project.bbProjectId,
+      aksProjectId: duplicateTarget.id,
+      dryRun: true,
+    }).then((result) => {
+      if (!result.ok) {
+        setError(result.message || "Не удалось проверить перенос");
+        return;
+      }
+      const plan = (result as { result?: { plan?: { memories?: unknown; tasks?: unknown } } }).result?.plan;
+      setFixPreview(
+        `Канон: ${duplicateTarget.code ? `${duplicateTarget.code} ` : ""}${duplicateTarget.name} (${duplicateTarget.id}).`
+        + ` Переедет: память ${plan?.memories ?? 0}, задачи ${plan?.tasks ?? 0}.`,
+      );
+    }, (cause: unknown) => {
+      setError(errorMessage(cause));
+    }).finally(() => setFixBusy(false));
+  };
+
+  const confirmFixDuplicate = () => {
+    if (!project?.bbProjectId || !duplicateTarget) return;
+    setFixBusy(true);
+    setNotice(null);
+    setError(null);
+    rpc.call("projects_binding", {
+      action: "rebind",
+      projectId: project.bbProjectId,
+      aksProjectId: duplicateTarget.id,
+    }).then((result) => {
+      if (!result.ok) {
+        setError(result.message || "Не удалось убрать дубль");
+        return;
+      }
+      setNotice(result.message || "Дубль убран");
+      setFixPreview(null);
+      load();
+    }, (cause: unknown) => {
+      setError(errorMessage(cause));
+    }).finally(() => setFixBusy(false));
+  };
+
   const adoptProject = () => {
     const targetProjectId = project?.id ?? projectId;
     if (!targetProjectId) return;
@@ -1734,7 +1993,7 @@ function AksPanel() {
       else setError(result.message);
       load();
     }, (cause: unknown) => {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(errorMessage(cause));
     }).finally(() => setBusy(false));
   };
 
@@ -1752,21 +2011,20 @@ function AksPanel() {
             <Icon name="Brain" className="size-4 text-muted-foreground" aria-hidden />
             <span className="font-semibold">AKS</span>
             {threadId ? (
-              <Badge tone={active ? "violet" : "neutral"}>{state?.mode ?? "…"}</Badge>
+              <Badge tone={active ? "violet" : "neutral"}>{state?.mode ?? currentMode}</Badge>
             ) : (
-              <Badge tone="info">новый тред</Badge>
+              <>
+                <Badge tone="info">новый тред</Badge>
+                <Badge tone={active ? "violet" : "neutral"}>{currentMode}</Badge>
+              </>
             )}
-            {state?.role ? <Badge tone="info">{state.role}</Badge> : null}
+            {currentRole ? <Badge tone="info">{currentRole}</Badge> : null}
             {state?.taskId ? <Badge tone="success">{state.taskId}</Badge> : null}
           </div>
           <p className="mt-1 text-xs text-muted-foreground">
             {threadId
-              ? state?.mode === "orchestrator"
-                ? "Режим оркестратора: задачи, ворота, проектные навыки и worker-треды BB"
-                : state?.mode === "worker"
-                  ? "Worker-тред создан оркестратором; роль и задача заданы в metadata"
-                  : "Обычный BB-агент: доступна только память AKS, задачи и ворота не создаются"
-              : "Режим AKS включится в треде. Здесь можно проверить проект и внедрить AKS заранее."}
+              ? aksModeDescription(currentMode, currentRole)
+              : "Режим AKS нового треда. Выбранный режим применится к первому сообщению; проект можно проверить и внедрить заранее."}
           </p>
         </div>
         <Button variant="ghost" size="sm" onClick={() => composer.experimental_closePopup()}>
@@ -1785,22 +2043,111 @@ function AksPanel() {
         </div>
       ) : null}
 
-      {threadId ? (
-        <section className="rounded-lg border border-border/70 bg-background/40 p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Режим треда</span>
-            <Button variant={active ? "outline" : "default"} size="sm" onClick={toggleMode} disabled={busy || loading}>
-              {active ? "Выключить AKS" : "Включить AKS"}
+      <section className="rounded-lg border border-border/70 bg-background/40 p-3" aria-label="Режим AKS">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            {threadId ? "Режим треда" : "Режим нового треда"}
+          </span>
+          <Badge tone={currentMode === "worker" ? "warn" : active ? "success" : "neutral"}>
+            {currentMode === "worker" && currentRole ? `worker: ${currentRole}` : currentMode}
+          </Badge>
+        </div>
+        <div className="mt-2 grid grid-cols-3 gap-1" role="group" aria-label="Выбор режима AKS">
+          {(["off", "orchestrator"] as const).map((mode) => (
+            <Button
+              key={mode}
+              type="button"
+              size="sm"
+              variant={currentMode === mode ? "default" : "outline"}
+              aria-pressed={currentMode === mode}
+              disabled={busy || loading}
+              onClick={() => applyMode(mode)}
+            >
+              {mode}
             </Button>
+          ))}
+          <div ref={workerMenuRef} className="relative flex min-w-0">
+            <Button
+              type="button"
+              size="sm"
+              variant={currentMode === "worker" ? "default" : "outline"}
+              aria-pressed={currentMode === "worker"}
+              className="min-w-0 flex-1 rounded-r-none px-2"
+              disabled={busy || loading}
+              onClick={() => applyMode("worker")}
+            >
+              worker
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={currentMode === "worker" ? "default" : "outline"}
+              aria-label={`Роль worker${currentRole ? `: ${currentRole}` : ""}`}
+              aria-haspopup="menu"
+              aria-expanded={workerMenuOpen}
+              className={cn(
+                "w-7 shrink-0 rounded-l-none px-0",
+                currentMode === "worker"
+                  ? "border-l border-l-background/25"
+                  : "border-l-0",
+              )}
+              disabled={busy || loading}
+              onClick={() => setWorkerMenuOpen((open) => !open)}
+            >
+              <Icon name="ChevronDown" className="size-3.5" aria-hidden />
+            </Button>
+            {workerMenuOpen ? (
+              <div
+                role="menu"
+                aria-label="Роль worker"
+                className="absolute right-0 top-full z-50 mt-1 w-44 overflow-hidden rounded-md border border-border bg-background p-1 text-xs text-foreground shadow-md"
+              >
+                {WORKER_ROLE_OPTIONS.map((role) => {
+                  const selected = currentMode === "worker" && (currentRole ?? "researcher") === role;
+                  return (
+                    <button
+                      key={role}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      className={cn(
+                        "flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left transition-colors hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none",
+                        selected ? "font-medium text-foreground" : "text-muted-foreground",
+                      )}
+                      onClick={() => applyMode("worker", role)}
+                    >
+                      <span>{role}</span>
+                      {selected ? <Icon name="Check" className="size-3.5" aria-hidden /> : null}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
           </div>
-          {loading && !state ? <p className="mt-1 text-xs text-muted-foreground">Загрузка состояния…</p> : null}
-          {state?.mode === "worker" ? (
-            <p className="mt-1 text-xs text-muted-foreground">
-              Режим worker задаёт оркестратор через aks_spawn_worker; выключение вернёт тред в обычный режим.
-            </p>
-          ) : null}
-        </section>
-      ) : null}
+        </div>
+        {loading && (threadId ? !state : !pending) ? (
+          <p className="mt-1 text-xs text-muted-foreground">Загрузка состояния…</p>
+        ) : null}
+        <p className="mt-1 text-xs text-muted-foreground">
+          {threadId
+            ? aksModeDescription(currentMode, currentRole)
+            : currentMode === "off"
+              ? "Новый тред стартует как обычный BB-агент: только память AKS. Выберите orchestrator, чтобы работать по полному циклу AKS."
+              : currentMode === "worker"
+                ? `Новый тред стартует как worker (${currentRole ?? "researcher"}): только инструменты и обязанности роли, без оркестрации.`
+                : "Новый тред стартует в режиме оркестратора: задачи, ворота, проектные навыки и worker-треды BB."}
+        </p>
+        {!threadId && currentMode !== "off" ? (
+          <p className="mt-1 text-xs text-muted-foreground">
+            Применится к первому сообщению нового треда и сохранится в его metadata.
+          </p>
+        ) : null}
+        {threadId && state?.mode === "worker" ? (
+          <p className="mt-1 text-xs text-muted-foreground">
+            Режим worker обычно задаёт оркестратор через aks_spawn_worker; смена режима здесь изменит metadata треда.
+          </p>
+        ) : null}
+      </section>
 
       <section className="rounded-lg border border-border/70 bg-background/40 p-3">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -1842,6 +2189,25 @@ function AksPanel() {
               <ul className="space-y-0.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
                 {warnings.slice(0, 3).map((warning) => <li key={warning}>⚠ {warning}</li>)}
               </ul>
+            ) : null}
+            {duplicateTarget && project?.bbProjectId ? (
+              fixPreview ? (
+                <div className="rounded-md border border-primary/40 bg-primary/10 px-2 py-1.5 text-[11px]">
+                  <p className="font-medium">{fixPreview}</p>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    <Button size="sm" onClick={confirmFixDuplicate} disabled={fixBusy}>
+                      {fixBusy ? "Переношу…" : "Перенести и убрать дубль"}
+                    </Button>
+                    <Button variant="ghost" size="sm" onClick={() => setFixPreview(null)} disabled={fixBusy}>
+                      Отмена
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <Button variant="outline" size="sm" onClick={previewFixDuplicate} disabled={fixBusy}>
+                  {fixBusy ? "Проверяю…" : "Убрать дубль"}
+                </Button>
+              )
             ) : null}
             {adopted ? (
               <div role="status" className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-300">

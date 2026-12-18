@@ -15,20 +15,29 @@ provider-native memory.
 
 AKS is opt-in per BB thread:
 
-- **off** (default): an ordinary BB agent. Only memory tools are available
-  (`aks_recall`, `aks_remember`, `aks_get`, `aks_history`, `aks_skills` for
-  reading global + project skills). Do not create tasks, roles, quality gates or
-  workers. If the user explicitly asks to use AKS («используй AKS» or `/aks`),
-  the plugin enables orchestrator mode via the dispatch hook; if tools become
-  available next turn, you can also call `aks_mode_enter`.
-- **orchestrator**: enabled by the composer **AKS** button, `/aks` or «используй
-  AKS». Has memory, project/task/skills/retro and worker orchestration tools.
-  Follow the full cycle below.
+- **off** (default): an ordinary BB agent, explicitly not an orchestrator.
+  Only memory tools are available (`aks_recall`, `aks_remember`, `aks_get`,
+  `aks_history`, `aks_skills` for reading global + project skills). Do not
+  create tasks, roles, quality gates or workers, and do not follow the
+  orchestrator task cycle below. If the user explicitly asks to use AKS
+  («используй AKS» or `/aks`), the plugin enables orchestrator mode via the
+  dispatch hook; if tools become available next turn, you can also call
+  `aks_mode_enter`.
+- **orchestrator**: selected explicitly in the AKS panel (mode buttons
+  `off` / `orchestrator` / `worker`, plus a worker role selector), enabled by
+  `/aks` or «используй AKS», or via `aks_mode_enter`. Only this mode follows
+  the full cycle below. Has memory, project/task/skills/retro and worker
+  orchestration tools.
 - **worker**: a child BB thread created by the orchestrator via
-  `aks_spawn_worker` with roles `test-writer`, `implementer`, `verifier`,
+  `aks_spawn_worker`, or a new thread explicitly started in worker mode from
+  the AKS panel, with roles `test-writer`, `implementer`, `verifier`,
   `researcher` and metadata `aksMode`, `aksRole`, `aksTaskId`. Each role gets
-  only its own tools and instructions. Do not spawn workers or subagents from a
-  worker thread.
+  only its own tools and instructions and is not the orchestrator. Do not spawn
+  workers or subagents from a worker thread.
+
+For a new thread the AKS panel lets you choose the mode/role before the first
+message; the choice is applied once to the first new thread in the project and
+stored in its metadata. The composer chip always shows the active mode/role.
 
 **Never start provider-native subagents, background processes or shell
 `bb thread spawn`.** In AKS mode, workers are BB threads created only with

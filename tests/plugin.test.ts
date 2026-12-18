@@ -19,6 +19,9 @@ async function setup(options: {
   failPrepare?: () => Error | null;
   bbProjects?: unknown[];
   prompts?: unknown[];
+  projects?: {
+    promptHistory?: (args: any) => unknown;
+  };
   threadProjectId?: string;
   threadEnvironmentId?: string | null;
   environmentPaths?: Record<string, string>;
@@ -31,6 +34,7 @@ async function setup(options: {
     send?: (args: any) => unknown;
     spawn?: (args: any) => unknown;
     defaultExecutionOptions?: (args: any) => unknown;
+    childSummary?: (args: any) => unknown;
   };
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "bb-aks-plugin-"));
@@ -64,6 +68,7 @@ async function setup(options: {
     Object.entries(options.threadMetadata ?? {}).map(([id, meta]) => [id, { ...meta }]),
   );
   const spawnedThreads: Array<Record<string, unknown>> = [];
+  const realtimeSubscriptions: Array<{ event: string; callback: (event: unknown) => void }> = [];
   let spawnSequence = 0;
   const { bb, harness } = createFakePluginHost({
     pluginId: "aks",
@@ -75,6 +80,10 @@ async function setup(options: {
           serverId: "srv_test",
           primaryHostId: "host_primary",
         }),
+      },
+      subscribe: ({ event, callback }: { event: string; callback: (event: unknown) => void }) => {
+        realtimeSubscriptions.push({ event, callback });
+        return () => {};
       },
       plugins: {
         list: async () => ({ plugins }),
@@ -91,6 +100,10 @@ async function setup(options: {
           };
         },
         list: async () => options.bbProjects ?? [],
+        promptHistory: async (args: any) => {
+          if (options.projects?.promptHistory) return options.projects.promptHistory(args);
+          return (options.prompts ?? []).filter((entry: any) => entry?.projectId === args.projectId);
+        },
       },
       experimental_promptHistory: {
         list: async () => ({
@@ -166,6 +179,10 @@ async function setup(options: {
             threadId: args.threadId,
           };
         },
+        childSummary: async (args: any) => {
+          if (options.threads?.childSummary) return options.threads.childSummary(args);
+          return { nonDeletedChildCount: 0, unarchivedDescendantCount: 0 };
+        },
         output: async (args: any) => {
           if (options.threads?.output) return options.threads.output(args);
           return { output: `Output from ${args.threadId}` };
@@ -221,7 +238,7 @@ async function setup(options: {
   };
   return {
     root, bbHome, plugins, disabled, disable, hostHarness, hostCalls, bb, harness,
-    threadMetadata, spawnedThreads, setThreadMetadata, setThreadMode,
+    threadMetadata, spawnedThreads, setThreadMetadata, setThreadMode, realtimeSubscriptions,
   };
 }
 
@@ -876,6 +893,14 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
       "Run checks before deploying the project.",
       "",
     ].join("\n"));
+    await writeFile(join(workspace, "AGENTS.md"), [
+      "<!-- bb-project-folders:agents:start -->",
+      "# Правила",
+      "",
+      "- Будь вежлив.",
+      "<!-- bb-project-folders:agents:end -->",
+      "",
+    ].join("\n"));
     const ctx = await setup({
       bbProjects: [{ id: "proj_adopt", name: "Adopt BB", sources: [{ path: workspace }] }],
       prompts: [
@@ -911,6 +936,15 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     expect(await readFile(join(workspace, "AGENTS.md"), "utf8")).toContain("Project code: `ADO`");
     expect(result.skillsSync.registered).toContain("deploy-check");
     expect(result.skillAnalysis.promptsScanned).toBe(4);
+    // Per-project/section rules from the project-folders plugin are read and
+    // reported (and inform the skill analysis) instead of being ignored.
+    expect(result.skillAnalysis.projectRulesChars).toBeGreaterThan(0);
+    // Prompt analysis reads the per-project history endpoint, not the shared
+    // experimental history scanned and filtered on the client.
+    expect(ctx.harness.inspection.sdk.callsTo("projects.promptHistory")[0]?.[0]).toMatchObject({
+      projectId: "proj_adopt",
+      limit: 400,
+    });
     const deployNeed = result.skillAnalysis.needs.find((need: { id: string }) => need.id === "deploy");
     expect(deployNeed?.coveredBy).toContain("deploy-check");
     expect(result.skillAnalysis.draftsCreated).toContain("project-frontend-ui");
@@ -923,6 +957,192 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     // BB reads project skills from .bb/skills, so an active project skill must be linked there.
     const bbProjectSkillLink = join(workspace, ".bb", "skills", "deploy-check");
     expect((await lstat(bbProjectSkillLink)).isSymbolicLink()).toBe(true);
+  });
+
+  it("falls back to the shared prompt history when the per-project endpoint fails", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-prompt-fallback-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "adopt");
+    await rm(join(workspace, ".ai", "quality.yml"), { force: true });
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_adopt", name: "Adopt BB", sources: [{ path: workspace }] }],
+      projects: {
+        promptHistory: async () => {
+          throw new Error("per-project history unavailable");
+        },
+      },
+      prompts: [
+        { id: "b1", createdAt: 1, projectId: "proj_adopt", input: [{ type: "text", text: "Задеплой релиз на production" }] },
+        { id: "b2", createdAt: 2, projectId: "proj_other", input: [{ type: "text", text: "Чужой промпт" }] },
+      ],
+    });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    const adopted = await ctx.harness.behavior.callRpc("project_adopt", {
+      projectId: "proj_adopt",
+    }) as Record<string, any>;
+    expect(adopted.ok).toBe(true);
+    expect((adopted.result as Record<string, any>).skillAnalysis.promptsScanned).toBe(1);
+  });
+
+  it("contributes per-project AKS context into thread instructions and reacts to BB realtime", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-contribute-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "contribute");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_snap", name: "Snap BB", sources: [{ path: workspace }] }],
+    });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_snap", name: "Snap", code: "SNP", path: workspace });
+    const bound = await ctx.harness.behavior.callRpc("projects_binding", {
+      action: "bind",
+      projectId: "proj_snap",
+      aksProjectId: "p_snap",
+    }) as Record<string, any>;
+    expect(bound.ok).toBe(true);
+
+    const provider = ctx.harness.inspection.registrations.instructionProvider as
+      ((context: { threadId: string; projectId: string }) => string | null) | null;
+    expect(provider).toBeTypeOf("function");
+    // No snapshot yet: the synchronous provider contributes nothing (the first
+    // call schedules the asynchronous snapshot build).
+    expect(provider!({ threadId: "thr_snap", projectId: "proj_snap" })).toBeNull();
+
+    // The snapshot materializes asynchronously and the context appears.
+    await vi.waitFor(() => {
+      expect(provider!({ threadId: "thr_snap", projectId: "proj_snap" })).toContain("code SNP");
+    }, { timeout: 5000 });
+    const contributed = String(provider!({ threadId: "thr_snap", projectId: "proj_snap" }));
+    expect(contributed).toContain("### AKS project context");
+    expect(contributed).toContain("Active AKS tasks: none");
+
+    // BB realtime changes flow into dashboard refresh notifications.
+    expect(ctx.realtimeSubscriptions.map((item) => item.event)).toEqual(
+      expect.arrayContaining(["project:changed", "thread:changed"]),
+    );
+    const threadChanged = ctx.realtimeSubscriptions.find((item) => item.event === "thread:changed");
+    threadChanged?.callback({ entity: "thread", id: "thr_snap", changes: ["status-changed"] });
+    await vi.waitFor(() => {
+      expect(ctx.harness.inspection.realtimeSignals.some(
+        (signal: { channel: string }) => signal.channel === "dashboard-changed",
+      )).toBe(true);
+    }, { timeout: 5000 });
+  });
+
+  it("keeps deferred live-update publishes best-effort after the handle goes stale", async () => {
+    const ctx = await setup();
+    const threadChanged = ctx.realtimeSubscriptions.find((item) => item.event === "thread:changed");
+    expect(threadChanged).toBeDefined();
+    const uncaught: unknown[] = [];
+    const onUncaught = (error: unknown) => { uncaught.push(error); };
+    process.on("uncaughtException", onUncaught);
+    try {
+      // A reload/disable poisons the API handle; the debounced publish timer
+      // must swallow the stale-handle error instead of escaping uncaught.
+      await ctx.harness.lifecycle.dispose();
+      threadChanged!.callback({ entity: "thread", id: "thr_stale", changes: ["status-changed"] });
+      await new Promise((resolve) => { setTimeout(resolve, 1700); });
+    } finally {
+      process.off("uncaughtException", onUncaught);
+    }
+    expect(uncaught).toEqual([]);
+    expect(ctx.harness.inspection.realtimeSignals.some(
+      (signal: { channel: string }) => signal.channel === "dashboard-changed",
+    )).toBe(false);
+  });
+
+  it("mirrors AKS tasks into the native BB Tasks tracker when enabled", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-mirror-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "mirror");
+    await rm(join(workspace, ".ai", "quality.yml"), { force: true });
+    // Fake bb CLI on PATH: records invocations, answers tasks calls with JSON.
+    const fakeDir = join(tempRoot, "fake-bb");
+    await mkdir(fakeDir, { recursive: true });
+    const cliLog = join(tempRoot, "bb-cli.log");
+    await writeFile(join(fakeDir, "bb"), [
+      "#!/bin/sh",
+      `echo "$*" >> "${cliLog}"`,
+      'case "$*" in',
+      '  "tasks project list --json") echo \'{"projects":[]}\';;',
+      '  "tasks project create"*) echo \'{"project":{"id":"tp1","prefix":"MIR"}}\';;',
+      '  "tasks create"*) echo \'{"task":{"key":"MIR-1","id":"t1"}}\';;',
+      '  *) echo \'{}\';;',
+      "esac",
+    ].join("\n"), { mode: 0o755 });
+    const previousPath = process.env.PATH ?? "";
+    process.env.PATH = `${fakeDir}:${previousPath}`;
+    cleanups.push(async () => {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+    });
+
+    const ctx = await setup({
+      settings: { mirrorBbTasks: true },
+      bbProjects: [{ id: "proj_mirror", name: "Mirror BB", sources: [{ path: workspace }] }],
+    });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_mirror", name: "Mirror", code: "MIR", path: workspace });
+    const bound = await ctx.harness.behavior.callRpc("projects_binding", {
+      action: "bind",
+      projectId: "proj_mirror",
+      aksProjectId: "p_mirror",
+    }) as Record<string, any>;
+    expect(bound.ok).toBe(true);
+    let mirrorCallSequence = 0;
+    const context = {
+      projectId: "proj_mirror",
+      threadId: "thr_mirror",
+      get callId() {
+        mirrorCallSequence += 1;
+        return `mirror-call-${mirrorCallSequence}`;
+      },
+    };
+    ctx.setThreadMode("thr_mirror", "orchestrator");
+
+    let taskId = "";
+    try {
+      await ctx.harness.behavior.callAgentTool(
+        "aks_task_start",
+        { description: "Mirror me into BB Tasks", operationId: "mirror-start-blocked" },
+        context,
+      );
+      throw new Error("expected task_start to block on gates");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const match = message.match(/\b[A-Z]{3}-\d+\b/);
+      expect(match).toBeTruthy();
+      taskId = match![0];
+    }
+    await ctx.harness.behavior.callAgentTool(
+      "aks_task_set_dor",
+      { taskId, field: "acceptance_criteria", value: "Mirrored into BB Tasks" },
+      context,
+    );
+    await ctx.harness.behavior.callAgentTool(
+      "aks_task_set_dor",
+      { taskId, field: "test_plan", value: "fake bb CLI records the mirror" },
+      context,
+    );
+    await ctx.harness.behavior.callAgentTool(
+      "aks_task_record_test",
+      { taskId, name: "mirror.test", status: "failing", operationId: "mirror-red" },
+      context,
+    );
+    const started = await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Mirror me into BB Tasks", taskId, operationId: "mirror-start" },
+      context,
+    );
+    expect(String(started)).toContain("in_progress");
+    // The mirror resolved a tracker project, created the BB task and updated
+    // its status through the bb CLI.
+    await vi.waitFor(async () => {
+      const log = await readFile(cliLog, "utf8");
+      expect(log).toContain("tasks project create");
+      expect(log).toContain("tasks create");
+      expect(log).toContain("--title MIR-1 Mirror me into BB Tasks");
+      expect(log).toContain("tasks update MIR-1 --status in_progress");
+    }, { timeout: 10000 });
   });
 
   it("exposes project adoption as an orchestrator tool", async () => {
@@ -980,6 +1200,41 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     expect(await readFile(join(worktree, "Reports", "WSP-1.md"), "utf8")).toContain("# WSP-1");
     await expect(readFile(join(checkout, "Reports", "WSP-1.md"), "utf8")).rejects.toThrow();
     expect(bindingFor(ctx.root, "proj_ws")?.project_id).toBe("p_ws");
+  });
+
+  it("does not report a false duplicate from a thread workspace in another project", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-dup-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const checkout = await createWorkspace(tempRoot, "checkout");
+    const other = await createWorkspace(tempRoot, "other");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_dup", name: "Dup BB", sources: [{ path: checkout }] }],
+      threadProjectId: "proj_dup",
+      threadEnvironmentId: "env_dup",
+      environmentPaths: { env_dup: other },
+    });
+    ctx.setThreadMode("thr_dup", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_main", name: "Main", path: checkout, code: "MAN" });
+    insertProject(ctx.root, { id: "p_other", name: "Other", path: other, code: "OTH" });
+
+    // The thread workspace points at the other project's checkout; the status
+    // must still judge duplicates by the canonical project record.
+    const state = await ctx.harness.behavior.callRpc("aks_thread_state", { threadId: "thr_dup" }) as Record<string, any>;
+    expect(state.project).toMatchObject({
+      id: "proj_dup",
+      aksProjectId: "p_main",
+      bbProjectId: "proj_dup",
+      code: "MAN",
+    });
+    expect(state.project.duplicates).toEqual([]);
+
+    const status = await ctx.harness.behavior.callAgentTool(
+      "aks_project_status",
+      {},
+      { projectId: "proj_dup", threadId: "thr_dup" },
+    );
+    expect(String(status)).not.toContain("Duplicate");
   });
 
   it("serializes duplicate projects without a code as null JSON", async () => {
@@ -1424,7 +1679,8 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(offTools).not.toContain("aks_task_start");
     expect(offTools).not.toContain("aks_spawn_worker");
     expect(off.instructions).toMatch(/AKS mode: off/);
-    expect(off.instructions).not.toMatch(/grill-me/);
+    expect(off.instructions).toMatch(/NOT the AKS orchestrator/);
+    expect(off.instructions).not.toMatch(/grill-me|aks_spawn_worker/);
 
     const orchestrator = await ctx.harness.behavior.resolveAgentConfiguration(
       agentConfigContext({ aksMode: "orchestrator" }),
@@ -1454,6 +1710,8 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(writerTools).not.toContain("aks_task_metrics");
     expect(writerTools).not.toContain("aks_spawn_worker");
     expect(testWriter.instructions).toContain("MOD-1");
+    expect(testWriter.instructions).toMatch(/NOT the AKS orchestrator/);
+    expect(testWriter.instructions).not.toMatch(/grill-me|Launch them ONLY with aks_spawn_worker/);
     expect(testWriter.instructions).toMatch(/RED/);
     expect(testWriter.instructions).toMatch(/не пиши production|never write production/i);
 
@@ -1504,6 +1762,21 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(offAgain.state).toMatchObject({ threadId: "thr_rpc", mode: "off", role: null });
     expect(ctx.threadMetadata.get("thr_rpc")?.aksMode).toBe("off");
 
+    const workerViaRpc = await ctx.harness.behavior.callRpc("aks_thread_mode", {
+      threadId: "thr_rpc",
+      mode: "worker",
+      role: "verifier",
+    }) as Record<string, any>;
+    expect(workerViaRpc.ok).toBe(true);
+    expect(workerViaRpc.state).toMatchObject({ threadId: "thr_rpc", mode: "worker", role: "verifier" });
+    expect(ctx.threadMetadata.get("thr_rpc")).toMatchObject({ aksMode: "worker", aksRole: "verifier" });
+    const orchestratorAgain = await ctx.harness.behavior.callRpc("aks_thread_mode", {
+      threadId: "thr_rpc",
+      mode: "orchestrator",
+    }) as Record<string, any>;
+    expect(orchestratorAgain.state).toMatchObject({ threadId: "thr_rpc", mode: "orchestrator", role: null });
+    expect(ctx.threadMetadata.get("thr_rpc")?.aksRole).toBeUndefined();
+
     // message.dispatch hook switches the thread for an explicit user request.
     const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
     expect(hook).toBeTruthy();
@@ -1529,6 +1802,88 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(ctx.threadMetadata.get("thr_fallback")?.aksMode).toBe("orchestrator");
   });
 
+  it("applies a pending new-thread mode once to a new thread and clears it", async () => {
+    const ctx = await setup();
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
+    expect(hook).toBeTruthy();
+    const pendingState = async (projectId: string) =>
+      await ctx.harness.behavior.callRpc("aks_thread_pending_state", { projectId }) as Record<string, any>;
+    const dispatch = (thread: Record<string, unknown>, projectId = "proj_pending", text = "привет") => hook!({
+      initiator: "user",
+      input: { text, blocks: [] },
+      project: { id: projectId, kind: "standard", name: "Pending", gitRemoteUrl: null },
+      thread,
+    } as never);
+
+    expect(await pendingState("proj_pending")).toEqual({
+      projectId: "proj_pending",
+      mode: "off",
+      role: null,
+      updatedAt: null,
+    });
+
+    const chosen = await ctx.harness.behavior.callRpc("aks_thread_pending_mode", {
+      projectId: "proj_pending",
+      mode: "orchestrator",
+    }) as Record<string, any>;
+    expect(chosen.ok).toBe(true);
+    expect(chosen.state).toMatchObject({ projectId: "proj_pending", mode: "orchestrator", role: null });
+    expect(typeof chosen.state.updatedAt).toBe("number");
+    const chosenAt = chosen.state.updatedAt as number;
+    expect(await pendingState("proj_pending")).toEqual(chosen.state);
+    expect((await pendingState("proj_other")).mode).toBe("off");
+
+    // A thread created before the choice, a child thread and a thread that
+    // already carries AKS metadata never consume the pending mode.
+    expect(await dispatch({ id: "thr_before", createdAt: chosenAt - 1000, projectId: "proj_pending" }))
+      .toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.has("thr_before")).toBe(false);
+    expect(await dispatch({ id: "thr_child", createdAt: chosenAt + 100, projectId: "proj_pending", parentThreadId: "thr_parent" }))
+      .toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.has("thr_child")).toBe(false);
+    ctx.setThreadMetadata("thr_known", { aksMode: "off" });
+    expect(await dispatch({ id: "thr_known", createdAt: chosenAt + 200, projectId: "proj_pending" }))
+      .toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.get("thr_known")?.aksMode).toBe("off");
+    expect((await pendingState("proj_pending")).mode).toBe("orchestrator");
+
+    // The first new thread of the project gets the mode and clears pending.
+    expect(await dispatch({ id: "thr_after", createdAt: chosenAt + 500, projectId: "proj_pending" }))
+      .toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.get("thr_after")).toMatchObject({ aksMode: "orchestrator" });
+    expect(ctx.threadMetadata.get("thr_after")?.aksRole).toBeUndefined();
+    expect((await pendingState("proj_pending")).mode).toBe("off");
+    expect(await dispatch({ id: "thr_later", createdAt: chosenAt + 600, projectId: "proj_pending" }))
+      .toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.has("thr_later")).toBe(false);
+
+    // Worker pending mode persists the role and is cleared when set to off.
+    const workerChosen = await ctx.harness.behavior.callRpc("aks_thread_pending_mode", {
+      projectId: "proj_pending",
+      mode: "worker",
+      role: "verifier",
+    }) as Record<string, any>;
+    expect(workerChosen.state).toMatchObject({ mode: "worker", role: "verifier" });
+    const workerAt = workerChosen.state.updatedAt as number;
+    expect(await dispatch({ id: "thr_worker_new", createdAt: workerAt + 10, projectId: "proj_pending" }))
+      .toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.get("thr_worker_new")).toMatchObject({ aksMode: "worker", aksRole: "verifier" });
+
+    await ctx.harness.behavior.callRpc("aks_thread_pending_mode", {
+      projectId: "proj_pending",
+      mode: "worker",
+      role: "researcher",
+    });
+    expect((await pendingState("proj_pending")).mode).toBe("worker");
+    const cleared = await ctx.harness.behavior.callRpc("aks_thread_pending_mode", {
+      projectId: "proj_pending",
+      mode: "off",
+    }) as Record<string, any>;
+    expect(cleared.state).toMatchObject({ mode: "off", role: null, updatedAt: null });
+    expect((await pendingState("proj_pending")).mode).toBe("off");
+  });
+
   it("spawns workers through BB threads.spawn, assigns task roles, waits and messages them", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-orchestrate-"));
     cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
@@ -1541,6 +1896,10 @@ describe("AKS modes, roles and BB thread orchestration", () => {
           parentThreadId === "thr_orch"
             ? [{ id: "thr_worker_1", title: "Implement task", status: "idle", parentThreadId: "thr_orch" }]
             : [],
+        childSummary: async ({ threadId }: { threadId: string }) =>
+          threadId === "thr_orch"
+            ? { nonDeletedChildCount: 1, unarchivedDescendantCount: 53 }
+            : { nonDeletedChildCount: 0, unarchivedDescendantCount: 0 },
         defaultExecutionOptions: async () => ({
           providerId: "current-provider",
           model: "current-model",
@@ -1721,6 +2080,11 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(String(listed)).toContain("thr_worker_1");
     expect(String(listed)).toContain("role=implementer");
     expect(String(listed)).toContain("task=ORC-1");
+    // childSummary reveals descendants beyond the 50-row list limit.
+    expect(String(listed)).toContain("and 52 more unlisted child threads");
+    expect(ctx.harness.inspection.sdk.callsTo("threads.childSummary")[0]?.[0]).toMatchObject({
+      threadId: "thr_orch",
+    });
 
     const state = await ctx.harness.behavior.callRpc("aks_thread_state", { threadId: "thr_orch" }) as Record<string, any>;
     expect(state).toMatchObject({ threadId: "thr_orch", mode: "orchestrator" });
