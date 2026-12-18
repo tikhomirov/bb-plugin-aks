@@ -477,4 +477,50 @@ describe("AKS Memory page", () => {
     ]);
     popupSlot.lifecycle.unmount();
   });
+
+  it("colors the AKS composer indicator: green for orchestrator, yellow for worker, gray when off", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const action = loaded.composerCustomizations[0]!.actions![0]!;
+    const composer = {
+      scope: {
+        kind: "thread" as const,
+        threadId: "thr_indicator",
+        projectId: "proj_demo",
+        environmentId: null,
+      },
+    };
+
+    const cases = [
+      { mode: "off", expected: "bg-muted-foreground/50", label: "AKS: выключен" },
+      { mode: "orchestrator", expected: "bg-emerald-500", label: /AKS включён \(orchestrator\)/ },
+      { mode: "worker", expected: "bg-amber-400", label: /AKS включён \(worker/ },
+    ];
+
+    for (const item of cases) {
+      const threadState = vi.fn(async () => ({
+        threadId: "thr_indicator",
+        mode: item.mode,
+        role: item.mode === "worker" ? "implementer" : null,
+        taskId: null,
+        project: null,
+        activeTasks: [],
+        workerThreads: [],
+        executionDefaults: null,
+        currentExecution: null,
+      }));
+      const slot = renderSlot(action, {}, {
+        context: { projectId: "proj_demo", threadId: "thr_indicator" },
+        composer,
+        rpc: { aks_thread_state: threadState },
+      });
+      const button = await slot.findByRole("button", { name: item.label });
+      const indicator = button.querySelector("[data-aks-indicator]");
+      expect(indicator).toBeTruthy();
+      await vi.waitFor(() => {
+        expect(indicator!.getAttribute("data-aks-indicator")).toBe(item.mode);
+        expect(indicator!.className).toContain(item.expected);
+      });
+      slot.lifecycle.unmount();
+    }
+  });
 });

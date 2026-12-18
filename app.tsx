@@ -1579,6 +1579,11 @@ function AksComposerAction() {
   });
 
   const active = mode === "orchestrator" || mode === "worker";
+  const indicator = mode === "orchestrator"
+    ? { tone: "bg-emerald-500", label: "режим оркестратора включён" }
+    : mode === "worker"
+      ? { tone: "bg-amber-400", label: "worker-тред оркестратора" }
+      : { tone: "bg-muted-foreground/50", label: "AKS выключен" };
   const label = mode === "worker"
     ? `AKS: ${role ?? "worker"}`
     : active
@@ -1602,7 +1607,12 @@ function AksComposerAction() {
         composer.experimental_openPopup("aks-panel");
       }}
     >
-      <span className={cn("size-1.5 rounded-full", active ? "bg-violet-500" : "bg-muted-foreground/50")} />
+      <span
+        aria-hidden
+        data-aks-indicator={mode === "orchestrator" || mode === "worker" ? mode : "off"}
+        title={indicator.label}
+        className={cn("size-1.5 rounded-full", indicator.tone)}
+      />
       {label}
     </button>
   );
