@@ -2072,7 +2072,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
     },
     aks_thread_state: async (input, context) => buildThreadState(input.threadId, context?.experimental_signal),
-    project_state: async (input, context) => buildProjectState(input.projectId, context?.experimental_signal),
+    project_state: async (input, context) => buildProjectState(input.projectId, null, context?.experimental_signal),
     aks_thread_mode: async (input, context) => {
       const set: Record<string, unknown> = { aksMode: input.mode };
       const remove: string[] = [];
