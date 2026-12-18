@@ -1355,6 +1355,10 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
     void load({ silent: true });
   });
 
+  useRealtime("dashboard-changed", () => {
+    void load({ silent: true });
+  });
+
   const recheck = () => {
     setRefreshing(true);
     setError(null);
@@ -1628,7 +1632,6 @@ function AksComposerChip({
 function AksComposerAction() {
   const composer = useComposer();
   const { mode, role } = useAksComposerMode();
-  if (composer.isEmpty) return null;
   return (
     <AksComposerChip
       mode={mode}
@@ -1643,7 +1646,7 @@ function AksComposerAction() {
 function AksComposerBanner() {
   const composer = useComposer();
   const { mode, role } = useAksComposerMode();
-  if (!composer.isEmpty) return null;
+  if (composer.layout !== "compact") return null;
   return (
     <div className="flex min-h-7 items-center" data-aks-banner="">
       <AksComposerChip

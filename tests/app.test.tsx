@@ -683,26 +683,47 @@ describe("AKS Memory page", () => {
     }
   });
 
-  it("keeps the AKS control above an empty composer and hides it once there is text", async () => {
+  it("keeps the AKS action in place when the composer is empty and uses the banner only when compact", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
-    const banner = loaded.composerCustomizations[0]!.banners![0]!;
-    const scope = { kind: "new-thread" as const, projectId: "proj_demo" };
-    const empty = renderSlot({ component: banner.component }, {}, {
-      context: { projectId: "proj_demo" },
-      composer: { scope, text: "" },
-      rpc: {},
-    });
-    const button = await empty.findByRole("button", { name: "AKS: выключен" });
-    fireEvent.click(button);
-    empty.lifecycle.unmount();
+    const customization = loaded.composerCustomizations[0]!;
+    const action = customization.actions![0]!;
+    const banner = customization.banners![0]!;
+    const scope = { kind: "thread" as const, threadId: "thr_empty", projectId: "proj_demo", environmentId: null };
+    const threadState = vi.fn(async () => ({
+      threadId: "thr_empty",
+      mode: "off",
+      role: null,
+      taskId: null,
+      project: null,
+      activeTasks: [],
+      workerThreads: [],
+      executionDefaults: null,
+      currentExecution: null,
+    }));
 
-    const filled = renderSlot({ component: banner.component }, {}, {
-      context: { projectId: "proj_demo" },
-      composer: { scope, text: "Привет" },
-      rpc: {},
+    const expanded = renderSlot(action, {}, {
+      context: { projectId: "proj_demo", threadId: "thr_empty" },
+      composer: { scope, text: "", layout: "expanded" },
+      rpc: { aks_thread_state: threadState },
     });
-    expect(filled.queryByRole("button")).toBeNull();
-    filled.lifecycle.unmount();
+    expect(await expanded.findByRole("button", { name: "AKS: выключен" })).toBeTruthy();
+    expanded.lifecycle.unmount();
+
+    const compact = renderSlot({ component: banner.component }, {}, {
+      context: { projectId: "proj_demo", threadId: "thr_empty" },
+      composer: { scope, text: "", layout: "compact" },
+      rpc: { aks_thread_state: threadState },
+    });
+    expect(await compact.findByRole("button", { name: "AKS: выключен" })).toBeTruthy();
+    compact.lifecycle.unmount();
+
+    const compactWithText = renderSlot({ component: banner.component }, {}, {
+      context: { projectId: "proj_demo", threadId: "thr_empty" },
+      composer: { scope, text: "Привет", layout: "expanded" },
+      rpc: { aks_thread_state: threadState },
+    });
+    expect(compactWithText.queryByRole("button")).toBeNull();
+    compactWithText.lifecycle.unmount();
   });
 
   it("shows project gates and adopts AKS from the new-thread panel", async () => {
