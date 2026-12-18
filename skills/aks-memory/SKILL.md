@@ -1,6 +1,6 @@
 ---
 name: aks-memory
-description: Use AKS as BB's single durable knowledge: use when saving confirmed facts, recalling project knowledge, searching history, or working with tasks, roles and skills.
+description: "Use AKS as BB's single durable knowledge: use when saving confirmed facts, recalling project knowledge, searching history, or working with tasks, roles and skills."
 ---
 
 # AKS — Agent Knowledge System in BB

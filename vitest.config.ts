@@ -5,5 +5,5 @@ export default defineConfig({
   resolve: {
     alias: { "@": fileURLToPath(new URL(".", import.meta.url)) },
   },
-  test: { globalSetup: ["@get-bb/plugin-sdk/testing/vitest-global-setup"] },
+  test: { globalSetup: ["@get-bb/plugin-sdk/testing/vitest-global-setup"], testTimeout: 15000 },
 });

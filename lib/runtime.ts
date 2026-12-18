@@ -57,7 +57,8 @@ export interface KnowledgeRequest {
     | "project_skill_get"
     | "project_skill_draft"
     | "project_skill_transition"
-    | "project_skills_sync";
+    | "project_skills_sync"
+    | "project_adopt";
   input?: Record<string, unknown>;
   serverId?: string;
   externalProjectId?: string;

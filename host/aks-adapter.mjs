@@ -9,7 +9,7 @@ import { agentDefinitions } from './src/aks/agents.mjs';
 import { learnSkill, linkSkillsToAgents, moveSkill, officialSkillsSearch, parseSkillFile, renderSkill, validateSkillContent } from './src/aks/skills.mjs';
 import { syncSkills } from './src/aks/sources.mjs';
 import { slugify, hashText, now, sha1 } from './src/aks/util.mjs';
-import { normalizePath, projectById, registerProject } from './src/aks/project.mjs';
+import { defaultCode, normalizePath, projectById, projectInit, registerProject, upgradeQualityFile } from './src/aks/project.mjs';
 import {
   createReport,
   getTask,
@@ -20,6 +20,7 @@ import {
   retro,
   setTaskDor,
   startTask,
+  syncTasksFile,
   taskDor,
   taskTags,
   tddStatus,
@@ -106,6 +107,25 @@ function duplicateProjectMap(rows) {
   return result;
 }
 
+function qualityGateState(quality) {
+  return {
+    tdd: Boolean(quality?.tdd?.configured && quality.tdd.enabled !== false && quality.tdd.required !== false),
+    dor: Boolean(quality?.dor?.configured && quality.dor.enabled !== false),
+    dod: Boolean(quality?.dod?.configured && quality.dod.enabled !== false),
+    qualityGates: Array.isArray(quality?.quality_gates) ? quality.quality_gates : [],
+  };
+}
+
+function isProjectAdopted(root, quality) {
+  if (!root || !quality?.exists) return false;
+  const gates = qualityGateState(quality);
+  return Boolean(
+    gates.tdd && gates.dor && gates.dod
+      && fs.existsSync(nodePath.join(root, '.ai', 'INDEX.md'))
+      && fs.existsSync(nodePath.join(root, 'AGENTS.md')),
+  );
+}
+
 function projectHealth(row, duplicates = []) {
   let quality = null;
   if (row.path) {
@@ -127,12 +147,8 @@ function projectHealth(row, duplicates = []) {
     hasCode: Boolean(row.code),
     hasQualityFile: Boolean(quality?.exists),
     qualityFile: quality?.exists ? quality.file : null,
-    gates: {
-      tdd: Boolean(quality?.tdd?.configured && quality.tdd.enabled !== false && quality.tdd.required !== false),
-      dor: Boolean(quality?.dor?.configured && quality.dor.enabled !== false),
-      dod: Boolean(quality?.dod?.configured && quality.dod.enabled !== false),
-      qualityGates: Array.isArray(quality?.quality_gates) ? quality.quality_gates : [],
-    },
+    adopted: isProjectAdopted(row.path, quality),
+    gates: qualityGateState(quality),
     duplicate: duplicates.length > 0,
     duplicates,
     warnings,
@@ -735,6 +751,288 @@ function fallbackProjectSkillsSync(db, project, input, p) {
     }
   }
   return report;
+}
+
+const PROJECT_SKILL_TOPICS = [
+  {
+    id: 'deploy',
+    name: 'project-deploy',
+    title: 'деплой и релиз',
+    description: 'Use when deploying or releasing the project safely',
+    pattern: /(депло|deploy|релиз|release|выкат|production)/iu,
+    steps: [
+      'Проверь ветку, изменения и результаты обязательных тестов.',
+      'Собери проект и выполни проверки из package.json или composer.json.',
+      'Проверь миграции, резервные копии и конфигурацию окружения.',
+      'Выполни деплой и проверь ключевые сценарии после выката.',
+    ],
+  },
+  {
+    id: 'tdd',
+    name: 'project-tdd',
+    title: 'TDD-цикл задач',
+    description: 'Use when implementing code tasks with AKS TDD quality gates',
+    pattern: /(tdd|red[- ]green|failing test|падающ\w* тест|quality\.yml)/iu,
+    steps: [
+      'Зафиксируй падающий тест до изменения production-кода.',
+      'Сделай минимальное изменение, чтобы тест стал проходить.',
+      'Проверь покрытие и мутационную устойчивость, если это требуется.',
+      'Заполни отчёт и передай задачу независимому верификатору.',
+    ],
+  },
+  {
+    id: 'bug',
+    name: 'project-bug-diagnostics',
+    title: 'диагностика ошибок',
+    description: 'Use when diagnosing bugs, failures or unexpected behavior',
+    pattern: /(баг|ошибк|не работает|падает|краш|debug|диагност|trace|stack trace)/iu,
+    steps: [
+      'Воспроизведи проблему и зафиксируй точный сценарий и логи.',
+      'Локализуй причину до минимального участка кода или конфигурации.',
+      'Добавь регрессионный тест и исправь причину, а не симптом.',
+      'Проверь исправление и запиши выводы в AKS.',
+    ],
+  },
+  {
+    id: 'review',
+    name: 'project-code-review',
+    title: 'ревью кода',
+    description: 'Use when reviewing code changes before merge or release',
+    pattern: /(ревью|review|код-ревью|проверь код|code review)/iu,
+    steps: [
+      'Сверь изменения с требованиями задачи и правилами проекта.',
+      'Проверь граничные случаи, безопасность и обратную совместимость.',
+      'Запусти тесты и обязательные проверки проекта.',
+      'Зафиксируй замечания по важности и решение о готовности.',
+    ],
+  },
+  {
+    id: 'migration',
+    name: 'project-database-migration',
+    title: 'миграции и база данных',
+    description: 'Use when changing database schema, queries or migrations',
+    pattern: /(миграц|migrat|схем\w* бд|базы данных|sql|индекс)/iu,
+    steps: [
+      'Опиши изменение схемы и оцени влияние на существующие данные.',
+      'Подготовь обратимую миграцию и проверь её на тестовой базе.',
+      'Запусти тесты запросов и проверь план выполнения тяжёлых запросов.',
+      'Проверь резервное копирование и порядок отката.',
+    ],
+  },
+  {
+    id: 'frontend',
+    name: 'project-frontend-ui',
+    title: 'интерфейс и вёрстка',
+    description: 'Use when changing frontend UI, components or styles',
+    pattern: /(интерфейс|верстк|frontend|фронтенд|\bui\b|\bux\b|css|tailwind|react|компонент|кнопк|попап)/iu,
+    steps: [
+      'Проверь текущую структуру компонентов и дизайн-правила проекта.',
+      'Учти состояния загрузки, ошибки, пустые данные и адаптивность.',
+      'Проверь доступность: подписи, фокус и клавиатурную навигацию.',
+      'Запусти проверки и визуально проверь ключевые сценарии.',
+    ],
+  },
+  {
+    id: 'docs',
+    name: 'project-docs-update',
+    title: 'документация',
+    description: 'Use when updating project documentation or README',
+    pattern: /(документац|readme|docs|agents\.md|mkdocs|docusaurus)/iu,
+    steps: [
+      'Сверь документацию с фактическим поведением кода и командами.',
+      'Обнови примеры, ограничения и ссылки на связанные разделы.',
+      'Проверь орфографию и единообразие терминов проекта.',
+      'Убедись, что правила для агентов соответствуют изменениям.',
+    ],
+  },
+  {
+    id: 'seo',
+    name: 'project-seo-audit',
+    title: 'SEO и поиск',
+    description: 'Use when auditing or improving search visibility',
+    pattern: /(seo|яндекс|yandex|google|метрик|поисков\w* выдачи|sitemap|robots\.txt)/iu,
+    steps: [
+      'Собери факты из индексации, метрики и текущих страниц.',
+      'Проверь robots.txt, sitemap, canonical и метаданные.',
+      'Найди страницы с просевшим трафиком и причины изменений.',
+      'Зафиксируй гипотезы и проверь результат после изменений.',
+    ],
+  },
+  {
+    id: 'security',
+    name: 'project-security-check',
+    title: 'безопасность',
+    description: 'Use when reviewing security, secrets or access control',
+    pattern: /(безопасн|security|секрет|токен|парол|уязвим|auth|авторизац)/iu,
+    steps: [
+      'Проверь границы доступа, валидацию входных данных и права.',
+      'Убедись, что секреты и персональные данные не попадают в логи.',
+      'Проверь зависимости и известные уязвимости.',
+      'Для чувствительных изменений запроси проверку человеком.',
+    ],
+  },
+  {
+    id: 'performance',
+    name: 'project-performance-audit',
+    title: 'производительность',
+    description: 'Use when diagnosing or improving application performance',
+    pattern: /(производительн|оптимизац|медлен|скорост|performance|latency|n\+1|кэш)/iu,
+    steps: [
+      'Измерь проблемный сценарий до изменений и сохрани метрики.',
+      'Найди узкое место по профилю, логам или плану запросов.',
+      'Внеси минимальное изменение и сравни метрики до и после.',
+      'Проверь отсутствие регрессий и зафиксируй результат.',
+    ],
+  },
+  {
+    id: 'git',
+    name: 'project-git-workflow',
+    title: 'работа с Git',
+    description: 'Use when committing, pushing or resolving Git branches',
+    pattern: /(коммит|commit|push|пуш|ветк|merge|rebase|git)/iu,
+    steps: [
+      'Проверь статус, ветку и состав изменений перед коммитом.',
+      'Запусти тесты и проверки проекта до фиксации изменений.',
+      'Сделай атомарные коммиты с понятными сообщениями.',
+      'Проверь синхронизацию с удалённой веткой перед пушем.',
+    ],
+  },
+];
+
+function topicDraftBody(project, topic, hits) {
+  return [
+    `Процедура для проекта ${project.name}${project.code ? ` (${project.code})` : ''}; тема найдена по истории чатов (${hits} упоминаний).`,
+    '',
+    '## Когда использовать',
+    `Перед задачами по теме «${topic.title}» в этом проекте.`,
+    '',
+    '## Шаги',
+    ...topic.steps.map((step, index) => `${index + 1}. ${step}`),
+    '',
+    '## Проверка',
+    '- Сверь изменения с AGENTS.md и .ai/quality.yml проекта.',
+    '- Запусти проверки проекта и зафиксируй результат в AKS.',
+  ].join('\n');
+}
+
+function collectProjectHistoryTexts(store, context, prompts) {
+  const texts = [];
+  for (const item of Array.isArray(prompts) ? prompts.slice(0, 400) : []) {
+    const text = typeof item === 'string' ? item.trim() : '';
+    if (text) texts.push(text);
+  }
+  try {
+    const history = store.history(context, { brief: true, limit: 50, maxTokens: 12000 });
+    for (const item of Array.isArray(history?.items) ? history.items : []) {
+      if (item?.role && item.role !== 'user') continue;
+      const text = String(item?.text ?? '').trim();
+      if (text) texts.push(text);
+    }
+  } catch { /* dialog history is supplementary */ }
+  return texts;
+}
+
+function analyzeProjectSkillNeeds(store, context, project, prompts) {
+  let listed = { global: [], project: [] };
+  try {
+    listed = store.projectSkillsList(context, {}) ?? listed;
+  } catch { /* empty skill registry */ }
+  const existing = [...(listed.global ?? []), ...(listed.project ?? [])]
+    .filter((row) => row && row.status !== 'archived');
+  const texts = collectProjectHistoryTexts(store, context, prompts);
+  const needs = [];
+  const draftsCreated = [];
+  const draftsSkipped = [];
+  for (const topic of PROJECT_SKILL_TOPICS) {
+    const hits = texts.filter((text) => topic.pattern.test(text)).length;
+    if (hits < 2) continue;
+    const coveredBy = [...new Set(existing
+      .filter((row) => row.name === topic.name
+        || topic.pattern.test(`${row.name} ${row.description ?? ''}`)
+        || String(row.name).includes(topic.id))
+      .map((row) => row.name))];
+    const need = { id: topic.id, title: topic.title, hits, coveredBy, draft: null };
+    if (!coveredBy.length) {
+      try {
+        const draft = store.projectSkillDraft(context, {
+          name: topic.name,
+          description: topic.description,
+          body: topicDraftBody(project, topic, hits),
+          source: 'project-adopt',
+        });
+        need.draft = draft?.skill?.name ?? topic.name;
+        draftsCreated.push(need.draft);
+      } catch (error) {
+        draftsSkipped.push({ name: topic.name, reason: String(error?.message ?? error) });
+      }
+    }
+    needs.push(need);
+  }
+  return {
+    promptsScanned: texts.length,
+    existingSkills: existing.length,
+    needs,
+    draftsCreated,
+    draftsSkipped,
+  };
+}
+
+function callProjectAdopt(store, db, context, input, home) {
+  const project = projectById(db, context.projectId);
+  if (!project) throw new Error('A registered project context is required');
+  if (!project.path) {
+    throw new Error(`AKS project ${project.name} has no path. Bind BB project source path first.`);
+  }
+  const root = normalizePath(project.path);
+  if (!fs.existsSync(root)) throw new Error(`Project path does not exist: ${root}`);
+  const code = project.code || defaultCode(project.name) || defaultCode(nodePath.basename(root));
+  if (!code) throw new Error('Project code is required: use a project name with Latin letters or set code ABC.');
+  const p = paths({ home: home || undefined });
+  const previousHome = process.env.AKS_HOME;
+  if (p.override) process.env.AKS_HOME = p.override;
+  try {
+    const qualityFileExisted = fs.existsSync(nodePath.join(root, '.ai', 'quality.yml'));
+    const skillsSync = store.projectSkillsSync(context, {});
+    const init = projectInit(db, {
+      cwd: root,
+      name: project.name,
+      code: project.code || code,
+      upgrade: true,
+      skills: 'detected',
+      migrateDocs: 'none',
+    });
+    const qualityUpgrade = upgradeQualityFile(root);
+    const updated = projectById(db, context.projectId) ?? project;
+    const tasksSync = syncTasksFile(db, updated);
+    const skillAnalysis = analyzeProjectSkillNeeds(store, context, updated, input.prompts);
+    const quality = qualitySettings(root);
+    const gates = qualityGateState(quality);
+    const qualityAction = !qualityFileExisted
+      ? 'created'
+      : qualityUpgrade.action === 'updated'
+        ? 'updated'
+        : 'kept';
+    return {
+      ok: true,
+      project: projectBrief(updated),
+      docs: Array.isArray(init.report) ? init.report : [],
+      quality: {
+        file: quality?.exists ? quality.file : null,
+        exists: Boolean(quality?.exists),
+        adopted: isProjectAdopted(root, quality),
+        action: qualityAction,
+        added: qualityFileExisted ? qualityUpgrade.added : ['quality.yml'],
+        kept: qualityUpgrade.kept,
+        gates,
+      },
+      tasksSync,
+      skillsSync,
+      skillAnalysis,
+    };
+  } finally {
+    if (previousHome === undefined) delete process.env.AKS_HOME;
+    else process.env.AKS_HOME = previousHome;
+  }
 }
 
 function callProjectSkillsOperation(store, db, context, operation, input, home) {
@@ -1597,6 +1895,9 @@ try {
       case 'project_skill_transition':
       case 'project_skills_sync':
         result = callProjectSkillsOperation(store, db, context, request.operation, input, request.home);
+        break;
+      case 'project_adopt':
+        result = callProjectAdopt(store, db, context, input, request.home);
         break;
       default:
         throw new Error(`Unsupported operation: ${request.operation}`);

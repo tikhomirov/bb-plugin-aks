@@ -349,7 +349,7 @@ describe("AKS Memory page", () => {
     slot.lifecycle.unmount();
   });
 
-  it("renders the AKS composer action and panel, toggles mode and saves worker execution", async () => {
+  it("renders the compact AKS composer action and panel and toggles mode", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     expect(loaded.composerCustomizations).toHaveLength(1);
     const customization = loaded.composerCustomizations[0]!;
@@ -372,6 +372,7 @@ describe("AKS Memory page", () => {
         quality: {
           hasQualityFile: true,
           qualityFile: "/tmp/demo/.ai/quality.yml",
+          adopted: false,
           gates: { tdd: true, dor: true, dod: true },
           warnings: [],
         },
@@ -408,15 +409,6 @@ describe("AKS Memory page", () => {
       ok: true,
       state: { ...baseState, mode: input.mode },
     }));
-    const workerExecution = vi.fn(async (input: Record<string, unknown>) => ({
-      executionDefaults: {
-        providerId: input.providerId,
-        model: input.model,
-        reasoningLevel: input.reasoningLevel,
-        ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
-      },
-      currentExecution: baseState.currentExecution,
-    }));
     const composer = {
       scope: {
         kind: "thread" as const,
@@ -437,20 +429,34 @@ describe("AKS Memory page", () => {
     await vi.waitFor(() => expect(threadState).toHaveBeenCalledWith({ threadId: "thr_ui" }));
     actionSlot.lifecycle.unmount();
 
+    const projectAdopt = vi.fn(async () => ({
+      ok: true,
+      message: "AKS внедрён в проект: quality.yml создан",
+    }));
     const popupSlot = renderSlot({ component: popup.component }, {}, {
       context: { projectId: "proj_demo", threadId: "thr_ui" },
       composer,
       rpc: {
         aks_thread_state: threadState,
         aks_thread_mode: threadMode,
-        aks_worker_execution: workerExecution,
-        project_skills_sync: vi.fn(async () => ({ ok: true, message: "synced" })),
+        project_adopt: projectAdopt,
       },
     });
     await popupSlot.findByText("Demo BB");
-    expect(popupSlot.getByText("Dashboard task")).toBeTruthy();
-    expect(popupSlot.getByText("Implement task")).toBeTruthy();
-    expect(popupSlot.getByTestId("bb-provider-model-picker")).toBeTruthy();
+    expect(popupSlot.getByRole("button", { name: "Внедрить AKS в проект" })).toBeTruthy();
+    expect(popupSlot.getByText(/TDD — падающий тест до кода/)).toBeTruthy();
+    expect(popupSlot.queryByText("Активные задачи")).toBeNull();
+    expect(popupSlot.queryByText("Дочерние worker-треды")).toBeNull();
+    expect(popupSlot.queryByText("Исполнитель worker")).toBeNull();
+    expect(popupSlot.queryByText("Операции")).toBeNull();
+    expect(popupSlot.queryByTestId("bb-provider-model-picker")).toBeNull();
+
+    fireEvent.click(popupSlot.getByRole("button", { name: "Внедрить AKS в проект" }));
+    await vi.waitFor(() => expect(projectAdopt).toHaveBeenCalledWith({
+      projectId: "proj_demo",
+      threadId: "thr_ui",
+    }));
+    await popupSlot.findByText(/AKS внедрён в проект/);
 
     fireEvent.click(popupSlot.getByRole("button", { name: "Включить AKS" }));
     await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
@@ -459,23 +465,53 @@ describe("AKS Memory page", () => {
     }));
     await popupSlot.findByText(/AKS включён: режим оркестратора/);
     expect(popupSlot.getByRole("button", { name: "Выключить AKS" })).toBeTruthy();
-
-    fireEvent.change(popupSlot.getByLabelText("Model"), { target: { value: "sonnet-4" } });
-    fireEvent.click(popupSlot.getByRole("button", { name: "Apply execution selection" }));
-    await vi.waitFor(() => expect(workerExecution).toHaveBeenCalledTimes(1));
-    expect(workerExecution.mock.calls[0]![0]).toMatchObject({
-      threadId: "thr_ui",
-      providerId: "claude",
-      model: "sonnet-4",
-      reasoningLevel: "high",
-    });
-    await popupSlot.findByText(/Настройки исполнителя worker сохранены/);
-
-    fireEvent.click(popupSlot.getByRole("button", { name: "Задачи / Retro" }));
-    expect(popupSlot.inspection.navigateCalls).toEqual([
-      { method: "toPluginPanel", path: "status", options: { experimental_search: "tab=tasks" } },
-    ]);
     popupSlot.lifecycle.unmount();
+  });
+
+  it("shows an adopted status instead of the adopt button when AKS is already set up in the project", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const popup = loaded.composerCustomizations[0]!.experimental_popups![0]!;
+    const composer = {
+      scope: {
+        kind: "thread" as const,
+        threadId: "thr_adopted",
+        projectId: "proj_demo",
+        environmentId: null,
+      },
+    };
+    const threadState = vi.fn(async () => ({
+      threadId: "thr_adopted",
+      mode: "off",
+      role: null,
+      taskId: null,
+      project: {
+        id: "proj_demo",
+        name: "Demo BB",
+        aksProjectId: "p_demo",
+        code: "DEM",
+        path: "/tmp/demo",
+        quality: {
+          hasQualityFile: true,
+          qualityFile: "/tmp/demo/.ai/quality.yml",
+          adopted: true,
+          gates: { tdd: true, dor: true, dod: true },
+          warnings: [],
+        },
+      },
+      activeTasks: [],
+      workerThreads: [],
+      executionDefaults: null,
+      currentExecution: null,
+    }));
+    const slot = renderSlot({ component: popup.component }, {}, {
+      context: { projectId: "proj_demo", threadId: "thr_adopted" },
+      composer,
+      rpc: { aks_thread_state: threadState },
+    });
+    await slot.findByText("Demo BB");
+    expect(slot.getByText("AKS внедрён в проект")).toBeTruthy();
+    expect(slot.queryByRole("button", { name: "Внедрить AKS в проект" })).toBeNull();
+    slot.lifecycle.unmount();
   });
 
   it("colors the AKS composer indicator: green for orchestrator, yellow for worker, gray when off", async () => {

@@ -140,11 +140,11 @@ AKS works with skills at two levels:
 - **orchestrator.** Enabled by the **AKS** button in the chat composer (toggle in the AKS panel), by a user message starting with `/aks` or containing «используй AKS» (a `message.dispatch` hook), or by the fallback tool `aks_mode_enter`. The orchestrator first clarifies the task with the `grill-me` skill when available (simple task — at most 3–5 questions, medium — 5–8, complex — split; offer a recommended default and look up facts itself), then runs `aks_project_status` → `aks_task_start` → DoR → RED/GREEN via worker threads → report → independent verifier → `aks_task_done` → `aks_retro`. It must not start provider-native subagents or background processes; workers are BB threads spawned only through `aks_spawn_worker`.
 - **worker.** A child BB thread created by `aks_spawn_worker` with plugin metadata `aksMode: "worker"`, `aksRole` (`test-writer`, `implementer`, `verifier`, `researcher`) and `aksTaskId`. `configure()` gives each role only its tool set and instructions: test-writer writes and records the failing RED test, implementer turns it GREEN and records metrics/report, verifier independently calls `aks_task_verify` (never `aks_task_done` or code edits), researcher reads project state/memory/skills. Self-verification is rejected because the AKS agent identity is the BB thread id and task assignee tracks the implementer thread.
 
-The composer AKS panel shows project binding/quality/gates/warnings, current mode/role/task, active tasks, child worker threads, quick navigation to AKS Memory tasks/retro, and the host-owned provider/model/reasoning picker for worker defaults. With no explicit selection, worker execution is left to BB (no invented model). Full workflow details: [docs/aks-workflow.md](https://github.com/tikhomirov/aks/blob/main/docs/aks-workflow.md).
+The composer AKS panel shows the thread mode, a compact project card (name, code, `quality.yml` and TDD/DoR/DoD gates with an explanation) and the **Adopt AKS in project** button. The button creates or completes `.ai/quality.yml` and project docs, syncs project skills, and scans project chat history: it detects recurring topics, compares them with existing skills and drafts missing project skills. Active tasks and worker threads stay in BB chats instead of being duplicated in the popup; worker execution defaults are set via `aks_worker_execution`. Full workflow details: [docs/aks-workflow.md](https://github.com/tikhomirov/aks/blob/main/docs/aks-workflow.md).
 
 ## Behavior without AKS
 
-AKS mode is opt-in: a normal BB chat in a project without AKS mode enabled behaves as before, with memory tools available on demand. If AKS is not ready, conflicting memory plugins remain untouched, and memory/task writes return a clear diagnostic instead of writing elsewhere. The composer button and popup only read thread state; they never block sending messages or modify the draft.
+AKS mode is opt-in: a normal BB chat in a project without AKS mode enabled behaves as before, with memory tools available on demand. If AKS is not ready, conflicting memory plugins remain untouched, and memory/task writes return a clear diagnostic instead of writing elsewhere. The composer button and popup never block sending messages or modify the draft; project files and skills change only when the user clicks **Adopt AKS in project**.
 
 ## How an agent works with AKS in BB
 
@@ -293,7 +293,7 @@ Repository layout:
 - `host.ts`, `contract.ts`, `host/aks-adapter.mjs` — host RPC and adapter to the public AKS API.
 - `lib/activation.ts` — single memory owner and conflict-disabling order.
 - `lib/runtime.ts` — integrity check, atomic runtime materialization and bounded execution.
-- `app.tsx` — AKS Memory page plus composer AKS button/panel (mode toggle, project status, workers, execution picker).
+- `app.tsx` — AKS Memory page plus composer AKS button/panel (mode toggle, compact project card and gates, project adoption).
 - `vendor/aks-core.json` — vendored AKS core, internal skill sources and pure-JS `yaml`. Refresh with `node scripts/vendor-core.mjs /path/to/aks`.
 - `tests/` — unit, runtime, plugin harness and UI tests.
 

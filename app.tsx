@@ -2,13 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   definePluginApp,
-  experimental_ProviderModelPicker,
-  useBbNavigate,
   useComposer,
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
-import type { ExperimentalProviderModelPickerValue } from "@get-bb/plugin-sdk/app";
 import type {
   DashboardData,
   PluginSettingsValues,
@@ -29,8 +26,6 @@ type TabId =
   | "skills"
   | "context"
   | "settings";
-
-const ProviderModelPicker = experimental_ProviderModelPicker;
 
 const TABS: Array<{ id: TabId; label: string; icon: string }> = [
   { id: "overview", label: "Обзор", icon: "ChartColumn" },
@@ -1540,18 +1535,6 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
   );
 }
 
-function executionLabel(execution: {
-  providerId?: string | null;
-  model?: string | null;
-  reasoningLevel?: string | null;
-  serviceTier?: string | null;
-} | null): string {
-  if (!execution) return "по умолчанию BB";
-  const parts = [execution.providerId, execution.model, execution.reasoningLevel, execution.serviceTier]
-    .filter((value): value is string => Boolean(value));
-  return parts.length ? parts.join(" · ") : "по умолчанию BB";
-}
-
 function AksComposerAction() {
   const composer = useComposer();
   const rpc = useRpc<typeof rpcContract>();
@@ -1621,7 +1604,6 @@ function AksComposerAction() {
 function AksPanel() {
   const composer = useComposer();
   const rpc = useRpc<typeof rpcContract>();
-  const navigate = useBbNavigate();
   const scope = composer.scope;
   const threadId = scope.kind === "thread" || scope.kind === "queued-message"
     ? scope.threadId
@@ -1657,7 +1639,7 @@ function AksPanel() {
   if (!threadId) {
     return (
       <div className="p-4 text-sm text-muted-foreground">
-        Откройте тред в проекте, чтобы включить AKS и настроить исполнителя.
+        Откройте тред в проекте, чтобы включить AKS.
       </div>
     );
   }
@@ -1676,64 +1658,28 @@ function AksPanel() {
     }).finally(() => setBusy(false));
   };
 
-  const saveExecution = (value: ExperimentalProviderModelPickerValue) => {
-    setBusy(true);
-    setNotice(null);
-    setError(null);
-    rpc.call("aks_worker_execution", {
-      threadId,
-      providerId: value.providerId,
-      model: value.model,
-      reasoningLevel: value.reasoningLevel,
-      ...(value.serviceTier ? { serviceTier: value.serviceTier } : {}),
-    }).then((result) => {
-      setState((current) => current ? {
-        ...current,
-        executionDefaults: result.executionDefaults,
-        currentExecution: result.currentExecution,
-      } : current);
-      setNotice("Настройки исполнителя worker сохранены");
-    }, (cause: unknown) => {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    }).finally(() => setBusy(false));
-  };
-
-  const syncProjectSkills = () => {
+  const adoptProject = () => {
     if (!state?.project?.id) return;
     setBusy(true);
     setNotice(null);
     setError(null);
-    rpc.call("project_skills_sync", { projectId: state.project.id }).then((result) => {
+    rpc.call("project_adopt", {
+      projectId: state.project.id,
+      ...(threadId ? { threadId } : {}),
+    }).then((result) => {
       if (result.ok) setNotice(result.message);
       else setError(result.message);
+      load();
     }, (cause: unknown) => {
       setError(cause instanceof Error ? cause.message : String(cause));
     }).finally(() => setBusy(false));
   };
 
-  const openMemory = (search?: string) => {
-    navigate.toPluginPanel("status", search ? { experimental_search: search } : undefined);
-    composer.experimental_closePopup();
-  };
-
-  const pickerSource = state?.executionDefaults ?? state?.currentExecution ?? null;
-  const pickerValue: ExperimentalProviderModelPickerValue | null = pickerSource
-    && pickerSource.providerId
-    && pickerSource.model
-    && pickerSource.reasoningLevel
-    ? {
-        providerId: pickerSource.providerId,
-        model: pickerSource.model,
-        reasoningLevel: pickerSource.reasoningLevel,
-        ...(pickerSource.serviceTier ? { serviceTier: pickerSource.serviceTier } : {}),
-      }
-    : null;
-  const projectRouting = state?.project?.id
-    ? { kind: "project" as const, projectId: state.project.id }
-    : undefined;
   const quality = state?.project?.quality ?? null;
   const gates = quality?.gates ?? {};
   const warnings = quality?.warnings ?? [];
+  const gatesReady = Boolean(quality?.hasQualityFile && gates.tdd && gates.dor && gates.dod);
+  const adopted = Boolean(quality?.adopted);
 
   return (
     <div className="w-[min(92vw,460px)] space-y-3 p-4 text-sm">
@@ -1786,28 +1732,56 @@ function AksPanel() {
       </section>
 
       <section className="rounded-lg border border-border/70 bg-background/40 p-3">
-        <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Проект</div>
-        {state?.project ? (
-          <div className="mt-1.5 space-y-1.5">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="font-medium">{state.project.name}</span>
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Проект</span>
+          {state?.project ? (
+            <>
+              <span className="min-w-0 truncate font-medium">{state.project.name}</span>
               {state.project.code ? <Badge tone="violet">{state.project.code}</Badge> : null}
               {quality?.hasQualityFile ? <Badge tone="info">quality.yml</Badge> : <Badge tone="warn">нет quality.yml</Badge>}
-            </div>
+            </>
+          ) : null}
+        </div>
+        {state?.project ? (
+          <div className="mt-1 space-y-1.5">
             <div className="truncate font-mono text-[11px] text-muted-foreground" title={state.project.path ?? undefined}>
               {state.project.path ?? state.project.id}
             </div>
-            <div className="text-[11px] text-muted-foreground">
-              Гейты: TDD={gates.tdd ? "да" : "нет"} · DoR={gates.dor ? "да" : "нет"} · DoD={gates.dod ? "да" : "нет"}
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+              <span>Гейты:</span>
+              <Badge tone={gates.tdd ? "success" : "warn"}>TDD {gates.tdd ? "вкл" : "нет"}</Badge>
+              <Badge tone={gates.dor ? "success" : "warn"}>DoR {gates.dor ? "вкл" : "нет"}</Badge>
+              <Badge tone={gates.dod ? "success" : "warn"}>DoD {gates.dod ? "вкл" : "нет"}</Badge>
             </div>
+            <div className="text-[11px] leading-snug text-muted-foreground">
+              <div>Проверки задач из <span className="font-mono">.ai/quality.yml</span>:</div>
+              <ul className="mt-0.5 list-disc space-y-0.5 pl-4">
+                <li>TDD — падающий тест до кода</li>
+                <li>DoR — готовность задачи</li>
+                <li>DoD — тесты, отчёт и независимая проверка перед закрытием</li>
+              </ul>
+            </div>
+            {!gatesReady ? (
+              <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                Гейты не настроены. Кнопка ниже создаст <span className="font-mono">.ai/quality.yml</span>,
+                {" "}документы и проектные навыки и проверит историю чатов проекта.
+              </p>
+            ) : null}
             {warnings.length > 0 ? (
               <ul className="space-y-0.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
                 {warnings.slice(0, 3).map((warning) => <li key={warning}>⚠ {warning}</li>)}
               </ul>
             ) : null}
-            <Button variant="outline" size="sm" onClick={syncProjectSkills} disabled={busy}>
-              Синхронизировать навыки проекта
-            </Button>
+            {adopted ? (
+              <div role="status" className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                <Icon name="Check" className="size-3.5" aria-hidden />
+                AKS внедрён в проект
+              </div>
+            ) : (
+              <Button variant={gatesReady ? "outline" : "default"} size="sm" onClick={adoptProject} disabled={busy}>
+                {busy ? "Внедряю AKS…" : "Внедрить AKS в проект"}
+              </Button>
+            )}
           </div>
         ) : (
           <p className="mt-1 text-xs text-muted-foreground">
@@ -1816,96 +1790,6 @@ function AksPanel() {
         )}
       </section>
 
-      <section className="rounded-lg border border-border/70 bg-background/40 p-3">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Активные задачи</span>
-          <Button variant="ghost" size="sm" onClick={() => openMemory("tab=tasks")}>Задачи / Retro</Button>
-        </div>
-        {state?.activeTasks?.length ? (
-          <ul className="mt-1.5 space-y-1.5">
-            {state.activeTasks.slice(0, 8).map((task) => (
-              <li key={task.id} className="rounded-md border border-border/60 bg-background/30 px-2 py-1.5 text-xs">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-mono text-muted-foreground">{task.id}</span>
-                  <Badge tone={taskTone(task.status)}>{TASK_STATUS_LABEL[task.status] ?? task.status}</Badge>
-                  {task.role ? <Badge tone="info">{task.role}</Badge> : null}
-                  {task.assignee ? <Badge tone="neutral">{task.assignee}</Badge> : null}
-                </div>
-                <div className="mt-0.5 line-clamp-2">{task.description}</div>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="mt-1 text-xs text-muted-foreground">Активных задач нет.</p>
-        )}
-      </section>
-
-      <section className="rounded-lg border border-border/70 bg-background/40 p-3">
-        <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Дочерние worker-треды</div>
-        {state?.workerThreads?.length ? (
-          <ul className="mt-1.5 space-y-1.5">
-            {state.workerThreads.slice(0, 10).map((worker) => (
-              <li key={worker.threadId}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigate.toThread(worker.threadId);
-                    composer.experimental_closePopup();
-                  }}
-                  className="w-full rounded-md border border-border/60 bg-background/30 px-2 py-1.5 text-left text-xs transition-colors hover:border-primary/40"
-                >
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-mono text-muted-foreground">{worker.threadId}</span>
-                    {worker.role ? <Badge tone="info">{worker.role}</Badge> : null}
-                    {worker.status ? <Badge tone="neutral">{worker.status}</Badge> : null}
-                    {worker.taskId ? <Badge tone="violet">{worker.taskId}</Badge> : null}
-                  </div>
-                  {worker.title ? <div className="mt-0.5 line-clamp-1">{worker.title}</div> : null}
-                </button>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="mt-1 text-xs text-muted-foreground">Дочерних worker-тредов нет.</p>
-        )}
-      </section>
-
-      <section className="rounded-lg border border-border/70 bg-background/40 p-3">
-        <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Исполнитель worker</div>
-        <p className="mt-1 text-[11px] text-muted-foreground">
-          {state?.executionDefaults
-            ? `Сохранено: ${executionLabel(state.executionDefaults)}`
-            : state?.currentExecution
-              ? `Текущие настройки BB: ${executionLabel(state.currentExecution)}`
-              : "По умолчанию BB: provider/model выберет BB"}
-        </p>
-        {pickerValue ? (
-          <div className="mt-2">
-            <ProviderModelPicker
-              value={pickerValue}
-              onChange={saveExecution}
-              routing={projectRouting}
-            />
-          </div>
-        ) : (
-          <p className="mt-2 text-xs text-muted-foreground">
-            По умолчанию BB — выбранная модель появится, когда BB определит текущие параметры треда.
-          </p>
-        )}
-      </section>
-
-      <section className="rounded-lg border border-border/70 bg-background/40 p-3">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Операции</span>
-          <Button variant="outline" size="sm" onClick={() => openMemory()}>Открыть AKS Memory</Button>
-        </div>
-        <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-[11px] text-muted-foreground">
-          <li>Уточнить задачу через grill-me, затем aks_task_start и DoR</li>
-          <li>RED — worker test-writer, GREEN — implementer, проверка — verifier</li>
-          <li>Worker-треды создаются только через aks_spawn_worker в BB</li>
-          <li>Финал: отчёт Reports/&lt;ID&gt;.md, aks_task_done после ворот, aks_retro</li>
-        </ul>
-      </section>
     </div>
   );
 }

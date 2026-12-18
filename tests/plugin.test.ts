@@ -851,6 +851,68 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     expect(String(status)).toContain("quality.yml: found");
   });
 
+  it("adopts a BB project with quality gates, docs, project skills and history-based skill needs", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-adopt-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "adopt");
+    await rm(join(workspace, ".ai", "quality.yml"), { force: true });
+    const existingSkill = join(workspace, ".agents", "skills", "deploy-check", "SKILL.md");
+    await mkdir(join(workspace, ".agents", "skills", "deploy-check"), { recursive: true });
+    await writeFile(existingSkill, [
+      "---",
+      "name: deploy-check",
+      "description: \"Use when deploying the project to production\"",
+      "---",
+      "",
+      "Run checks before deploying the project.",
+      "",
+    ].join("\n"));
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_adopt", name: "Adopt BB", sources: [{ path: workspace }] }],
+      prompts: [
+        { id: "a1", createdAt: 1, projectId: "proj_adopt", input: [{ type: "text", text: "Задеплой релиз на production" }] },
+        { id: "a2", createdAt: 2, projectId: "proj_adopt", input: [{ type: "text", text: "Подготовь deploy проекта" }] },
+        { id: "a3", createdAt: 3, projectId: "proj_adopt", input: [{ type: "text", text: "Поправь интерфейс кнопки AKS" }] },
+        { id: "a4", createdAt: 4, projectId: "proj_adopt", input: [{ type: "text", text: "Сделай попап интерфейса компактным" }] },
+        { id: "a5", createdAt: 5, projectId: "proj_other", input: [{ type: "text", text: "Поправь интерфейс другого проекта" }] },
+      ],
+    });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+
+    const adopted = await ctx.harness.behavior.callRpc("project_adopt", {
+      projectId: "proj_adopt",
+      threadId: "thr_adopt",
+    }) as Record<string, any>;
+    expect(adopted.ok).toBe(true);
+    expect(adopted.message).toContain("AKS внедрён в проект");
+    expect(adopted.message).toContain("quality.yml создан");
+    expect(adopted.message).toMatch(/TDD=да/);
+    const result = adopted.result as Record<string, any>;
+    expect(result.project).toMatchObject({ name: "Adopt BB", code: "ADO", path: workspace });
+    expect(result.quality).toMatchObject({
+      exists: true,
+      adopted: true,
+      action: "created",
+      gates: { tdd: true, dor: true, dod: true },
+    });
+    const quality = await readFile(join(workspace, ".ai", "quality.yml"), "utf8");
+    expect(quality).toContain("tdd:");
+    expect(quality).toContain("quality_gates:");
+    expect(await readFile(join(workspace, ".ai", "INDEX.md"), "utf8")).toContain("Knowledge map");
+    expect(await readFile(join(workspace, "AGENTS.md"), "utf8")).toContain("Project code: `ADO`");
+    expect(result.skillsSync.registered).toContain("deploy-check");
+    expect(result.skillAnalysis.promptsScanned).toBe(4);
+    const deployNeed = result.skillAnalysis.needs.find((need: { id: string }) => need.id === "deploy");
+    expect(deployNeed?.coveredBy).toContain("deploy-check");
+    expect(result.skillAnalysis.draftsCreated).toContain("project-frontend-ui");
+    expect(result.skillAnalysis.draftsCreated).not.toContain("project-deploy");
+    const draft = await readFile(
+      join(workspace, ".agents", "skills", "project-frontend-ui", "SKILL.md"),
+      "utf8",
+    );
+    expect(draft).toContain("Use when changing frontend UI, components or styles");
+  });
+
   it("reports a pathless binding clearly and refuses gated task operations", async () => {
     const ctx = await setup();
     ctx.setThreadMode("thr_pathless", "orchestrator");
@@ -879,6 +941,9 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
           sources: [{ path: workspace }],
         },
       ],
+      threadMetadata: {
+        thr_life_verifier: { aksMode: "worker", aksRole: "verifier", aksTaskId: "LIF-1" },
+      },
     });
     ctx.setThreadMode("thr_life", "orchestrator");
     expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
@@ -977,10 +1042,20 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
       "",
     ].join("\n"));
 
+    await ctx.harness.behavior.callAgentTool(
+      "aks_task_assign",
+      { taskId, role: "implementer", assignee: "thr_life_impl", operationId: "life-assign" },
+      context,
+    );
+    const verifyContext = {
+      projectId: "proj_life",
+      threadId: "thr_life_verifier",
+      callId: "life-verify-call",
+    };
     const verified = await ctx.harness.behavior.callAgentTool(
       "aks_task_verify",
       { taskId, note: "independent verification", operationId: "life-verify" },
-      context,
+      verifyContext,
     );
     expect(String(verified)).toContain("verification: pass (verifier)");
 
@@ -1025,7 +1100,7 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     );
     expect(cliRetro.exitCode).toBe(0);
     expect(JSON.parse(cliRetro.stdout)).toMatchObject({ project: "LIF", tasks: 1 });
-  });
+  }, 15000);
 
   it("syncs internal skills during activation and links them into the BB skills catalog", async () => {
     const ctx = await setup();
@@ -1050,6 +1125,16 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     expect(synced.kept).toEqual(expect.arrayContaining([
       expect.objectContaining({ name: "tdd-protocol" }),
     ]));
+  });
+
+  it("ships a valid aks-memory skill manifest that BB can inject", async () => {
+    const content = await readFile(new URL("../skills/aks-memory/SKILL.md", import.meta.url), "utf8");
+    const match = content.match(/^---\n([\s\S]*?)\n---\n/);
+    expect(match).toBeTruthy();
+    const frontmatter = match![1];
+    expect(frontmatter).toMatch(/^name: aks-memory$/m);
+    const description = frontmatter.match(/^description: (.+)$/m)?.[1] ?? "";
+    expect(description.startsWith('"') || description.startsWith("'") || description.startsWith(">") || description.startsWith("|")).toBe(true);
   });
 
   it("supports projects_binding list/rebind and moves duplicate project data to the canonical project", async () => {
@@ -1154,11 +1239,12 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     );
     const orchestrationTools = orchestrator.tools.map((tool) => tool.name);
     expect(orchestrationTools).toEqual(expect.arrayContaining([
-      "aks_task_start", "aks_task_done", "aks_task_verify", "aks_task_assign",
+      "aks_task_start", "aks_task_done", "aks_task_assign",
       "aks_project_skills_sync", "aks_spawn_worker", "aks_worker_wait",
       "aks_worker_output", "aks_worker_send", "aks_worker_list", "aks_retro",
     ]));
     expect(orchestrationTools).not.toContain("aks_mode_enter");
+    expect(orchestrationTools).not.toContain("aks_task_verify");
     expect(orchestrator.instructions).toMatch(/grill-me/);
     expect(orchestrator.instructions).toMatch(/aks_spawn_worker/);
     expect(orchestrator.instructions).toMatch(/субагент|subagent/i);

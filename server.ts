@@ -56,6 +56,7 @@ const projectHealthSchema = z.object({
   hasCode: z.boolean(),
   hasQualityFile: z.boolean(),
   qualityFile: z.string().nullable().optional(),
+  adopted: z.boolean().optional(),
   gates: z.object({
     tdd: z.boolean().optional(),
     dor: z.boolean().optional(),
@@ -269,6 +270,7 @@ export const threadStateSchema = z.object({
     quality: z.object({
       hasQualityFile: z.boolean().optional(),
       qualityFile: z.string().nullable().optional(),
+      adopted: z.boolean().optional(),
       gates: z.record(z.string(), z.unknown()).optional(),
       warnings: z.array(z.string()).optional(),
     }).nullable().optional(),
@@ -399,6 +401,17 @@ export const rpcContract = defineRpcContract({
       projectId: z.string().trim().min(1).max(512).optional(),
       threadId: z.string().trim().min(1).max(512).optional(),
       dryRun: z.boolean().optional(),
+    }).strict(),
+    output: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      result: z.unknown().optional(),
+    }),
+  },
+  project_adopt: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(512).optional(),
+      threadId: z.string().trim().min(1).max(512).optional(),
     }).strict(),
     output: z.object({
       ok: z.boolean(),
@@ -695,6 +708,38 @@ interface RawPromptEntry {
   createdAt?: unknown;
   projectId?: unknown;
   input?: unknown;
+}
+
+async function collectProjectPromptTexts(
+  sdk: BbPluginApi["sdk"],
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const texts: string[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < 5; page += 1) {
+    const result = await sdk.experimental_promptHistory.list({
+      limit: 200,
+      ...(cursor ? { cursor } : {}),
+      ...(signal ? { signal } : {}),
+    }) as unknown;
+    const record = asRecord(result);
+    const entries = Array.isArray(record.entries) ? record.entries : [];
+    for (const raw of entries) {
+      const entry = asRecord(raw);
+      if (entry.projectId !== projectId) continue;
+      const input = Array.isArray(entry.input) ? entry.input as Array<Record<string, unknown>> : [];
+      const text = input
+        .filter((part) => part?.type === "text" && typeof part.text === "string")
+        .map((part) => String(part.text).trim())
+        .filter(Boolean)
+        .join("\n");
+      if (text) texts.push(text);
+    }
+    cursor = typeof record.nextCursor === "string" && record.nextCursor ? record.nextCursor : undefined;
+    if (!cursor || texts.length >= 400) break;
+  }
+  return texts.slice(0, 400);
 }
 
 function buildPrompts(
@@ -1090,7 +1135,7 @@ export default async function plugin(bb: BbPluginApi) {
     ...ALL_MEMORY_TOOLS,
     "aks_project_status", "aks_project_skills_sync",
     "aks_task_start", "aks_task_set_dor", "aks_task_record_test", "aks_task_metrics",
-    "aks_task_report", "aks_task_verify", "aks_task_repair", "aks_task_unblock",
+    "aks_task_report", "aks_task_repair", "aks_task_unblock",
     "aks_task_reopen", "aks_task_done", "aks_task_get", "aks_task_list", "aks_task_assign",
     "aks_tdd_status", "aks_retro",
     ...ORCHESTRATION_TOOLS,
@@ -1178,7 +1223,7 @@ export default async function plugin(bb: BbPluginApi) {
       implementer: [
         "Implement the minimal production change that turns the RED test GREEN.",
         "Record passing tests with aks_task_record_test status=\"passing\", metrics with aks_task_metrics, and the task report with aks_task_report. Fill Reports/<ID>.md with RED/GREEN evidence.",
-        "Do not call aks_task_verify or aks_task_done; an independent verifier and the orchestrator handle them.",
+        "Do not call aks_task_verify or aks_task_done; an independent verifier and the orchestrator close the task.",
       ],
       verifier: [
         "Independently verify the task: read task_get/aks_tdd_status, run checks/tests, inspect the report and diff.",
@@ -1800,6 +1845,7 @@ export default async function plugin(bb: BbPluginApi) {
           quality: {
             hasQualityFile: Boolean(health.hasQualityFile),
             qualityFile: typeof health.qualityFile === "string" ? health.qualityFile : null,
+            adopted: Boolean(health.adopted),
             gates: asRecord(health.gates) as Record<string, unknown>,
             warnings: Array.isArray(health.warnings) ? health.warnings.map(String) : [],
           },
@@ -2028,6 +2074,55 @@ export default async function plugin(bb: BbPluginApi) {
           message: `Навыки проекта синхронизированы: symlink'ов удалено ${countOf("removedSymlinks")}, зарегистрировано ${countOf("registered")}, обновлено ${countOf("updated")}, удалено ${countOf("removed")}`,
           result,
         };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
+    project_adopt: async (input, context) => {
+      try {
+        let projectId = input.projectId?.trim() || null;
+        let threadId = input.threadId?.trim() || null;
+        if (!projectId && threadId) {
+          try {
+            const thread = asRecord(await bb.sdk.threads.get({ threadId }) as unknown);
+            if (typeof thread.projectId === "string" && thread.projectId.trim()) projectId = thread.projectId;
+          } catch { /* handled below */ }
+        }
+        if (!projectId) throw new Error("projectId or a threadId with a project is required");
+        const prompts = await collectProjectPromptTexts(bb.sdk, projectId, context?.experimental_signal).catch(() => []);
+        const result = await knowledge(
+          { operation: "project_adopt", input: { prompts } },
+          { projectId, threadId, signal: context?.experimental_signal },
+        );
+        const report = asRecord(result);
+        const quality = asRecord(report.quality);
+        const gates = asRecord(quality.gates);
+        const skillsSync = asRecord(report.skillsSync);
+        const analysis = asRecord(report.skillAnalysis);
+        const listCount = (source: Record<string, unknown>, key: string) =>
+          Array.isArray(source[key]) ? (source[key] as unknown[]).length : 0;
+        const calls = Array.isArray(report.docs) ? report.docs : [];
+        const createdDocs = calls.filter((item) => asRecord(item).action === "created").length;
+        const qualityAction = String(quality.action ?? "kept");
+        const qualityPart = qualityAction === "created"
+          ? "quality.yml создан"
+          : qualityAction === "updated"
+            ? "quality.yml дополнен"
+            : "quality.yml актуален";
+        const promptsScanned = typeof analysis.promptsScanned === "number" ? analysis.promptsScanned : prompts.length;
+        const needs = listCount(analysis, "needs");
+        const drafts = Array.isArray(analysis.draftsCreated) ? analysis.draftsCreated.map(String) : [];
+        const historyPart = needs > 0
+          ? `история: проверено промптов ${promptsScanned}, потребностей в навыках ${needs}${drafts.length ? `, черновики: ${drafts.join(", ")}` : ""}`
+          : `история: проверено промптов ${promptsScanned}, новых потребностей в навыках не найдено`;
+        const message = [
+          "AKS внедрён в проект",
+          qualityPart,
+          `гейты TDD=${gates.tdd ? "да" : "нет"} · DoR=${gates.dor ? "да" : "нет"} · DoD=${gates.dod ? "да" : "нет"}`,
+          `${createdDocs ? `файлов проекта создано ${createdDocs}; ` : ""}навыки проекта: зарегистрировано ${listCount(skillsSync, "registered")}, обновлено ${listCount(skillsSync, "updated")}`,
+          historyPart,
+        ].join("; ");
+        return { ok: true, message, result };
       } catch (error) {
         return { ok: false, message: messageOf(error) };
       }
@@ -2441,8 +2536,6 @@ export default async function plugin(bb: BbPluginApi) {
       kind: z.string().trim().min(1).max(40).optional(),
       role: z.string().trim().min(1).max(40).optional(),
       assignee: z.string().trim().min(1).max(200).optional(),
-      requireFailingTest: z.boolean().optional(),
-      requireDor: z.boolean().optional(),
       operationId: z.string().trim().min(1).max(200).optional(),
       expectedRevision: z.number().int().min(1).optional(),
     }),
@@ -3119,7 +3212,7 @@ export default async function plugin(bb: BbPluginApi) {
     "  bb aks get <id> [--project ID] [--json]",
     "  bb aks forget <id> --expected-revision N [--project ID] [--json]",
     "  bb aks tdd-status <ID> [--project ID] [--json]",
-    "  bb aks task start \"<description>\" [--tags code] [--kind code] [--role R] [--assignee ID] [--task ID] [--require-failing-test] [--require-dor] [--operation-id ID] [--project ID] [--json]",
+    "  bb aks task start \"<description>\" [--tags code] [--kind code] [--role R] [--assignee ID] [--task ID] [--operation-id ID] [--project ID] [--json]",
     "  bb aks task set-dor <ID> --field F --value V [--operation-id ID] [--project ID] [--json]",
     "  bb aks task assign <ID> --role R [--assignee ID] [--project ID] [--json]",
     "  bb aks task verify <ID> [--fail] [--note TEXT] [--expected-revision N] [--operation-id ID] [--json]",
@@ -3158,7 +3251,7 @@ export default async function plugin(bb: BbPluginApi) {
   const booleanOptions = new Set([
     "json", "brief", "replace", "include-proposed", "help",
     "all", "online", "dry-run", "offline", "update", "report",
-    "force", "fail", "require-failing-test", "require-dor",
+    "force", "fail",
   ]);
 
   function parseCli(argv: string[]): {
@@ -3391,8 +3484,6 @@ export default async function plugin(bb: BbPluginApi) {
                 kind: values.kind,
                 role: values.role,
                 assignee: values.assignee,
-                requireFailingTest: flags.has("require-failing-test") || undefined,
-                requireDor: flags.has("require-dor") || undefined,
                 operationId,
                 expectedRevision,
               });
