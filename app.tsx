@@ -480,7 +480,7 @@ function ProjectsTab({
     setBindingError(null);
     try {
       const result = await rpc.call("projects_binding", {
-        action: "rebind",
+        action: project.bound ? "rebind" : "bind",
         projectId: project.bbProjectId,
         aksProjectId: targetId,
       });
@@ -1756,9 +1756,9 @@ function AksPanel() {
             <div className="text-[11px] leading-snug text-muted-foreground">
               <div>Проверки задач из <span className="font-mono">.ai/quality.yml</span>:</div>
               <ul className="mt-0.5 list-disc space-y-0.5 pl-4">
-                <li>TDD — падающий тест до кода</li>
-                <li>DoR — готовность задачи</li>
-                <li>DoD — тесты, отчёт и независимая проверка перед закрытием</li>
+                <li>TDD — сначала падающий тест, потом код</li>
+                <li>DoR — до старта есть цель, критерии приёмки и план тестов</li>
+                <li>DoD — перед закрытием пройдены тесты нужных типов, mutation и статанализ, готов отчёт и есть независимая проверка</li>
               </ul>
             </div>
             {!gatesReady ? (

@@ -1143,22 +1143,28 @@ function findCanonicalProject(db, request, { strict = true } = {}) {
   return { project: null, source: null, candidates: [] };
 }
 
-function fillProjectMetadata(db, project, request) {
+function fillProjectMetadata(db, project, request, { strict = false } = {}) {
   if (!project) return project;
   const normalizedPath = request.path ? normalizePath(request.path) : null;
   const updates = [];
   const values = [];
   if (!project.path && normalizedPath) {
-    updates.push('path = ?');
-    values.push(normalizedPath);
+    const owner = db.prepare('SELECT id FROM projects WHERE path = ? AND id <> ?').get(normalizedPath, project.id);
+    if (owner && strict) throw new Error(`Path ${normalizedPath} is already used by AKS project ${owner.id}`);
+    if (!owner) {
+      updates.push('path = ?');
+      values.push(normalizedPath);
+    }
   }
   if (!project.code && request.code) {
     const code = String(request.code).trim().toUpperCase();
     if (code) {
       const owner = db.prepare('SELECT id FROM projects WHERE code = ? AND id <> ?').get(code, project.id);
-      if (owner) throw new Error(`Project code ${code} is already used by AKS project ${owner.id}`);
-      updates.push('code = ?');
-      values.push(code);
+      if (owner && strict) throw new Error(`Project code ${code} is already used by AKS project ${owner.id}`);
+      if (!owner) {
+        updates.push('code = ?');
+        values.push(code);
+      }
     }
   }
   if (!project.remote && request.remote) {
@@ -1180,14 +1186,20 @@ function fillProjectMetadata(db, project, request) {
 }
 
 function bindProjectCanonical(store, db, request) {
+  const binding = db.prepare('SELECT project_id FROM integration_projects WHERE server_id = ? AND external_project_id = ?')
+    .get(request.serverId, request.externalProjectId);
+  const bound = binding ? projectById(db, binding.project_id) : null;
+  const explicitId = request.aksProjectId || undefined;
   let targetProject = null;
-  let aksProjectId = request.aksProjectId || undefined;
-  if (aksProjectId) {
-    targetProject = projectById(db, aksProjectId);
-    if (!targetProject) throw new Error(`Unknown AKS project: ${aksProjectId}`);
+  if (explicitId) {
+    targetProject = projectById(db, explicitId);
+    if (!targetProject) throw new Error(`Unknown AKS project: ${explicitId}`);
+  } else if (bound) {
+    // The binding is the identity; a path from BB may only repair missing metadata,
+    // never move the project to another AKS record.
+    targetProject = bound;
   } else if (request.path || request.remote) {
-    const found = findCanonicalProject(db, request, { strict: true });
-    targetProject = found.project;
+    targetProject = findCanonicalProject(db, request, { strict: true }).project;
   }
   if (!targetProject && request.path) {
     const normalizedPath = normalizePath(request.path);
@@ -1205,17 +1217,33 @@ function bindProjectCanonical(store, db, request) {
     });
   }
   if (targetProject) {
-    targetProject = fillProjectMetadata(db, targetProject, request);
-    aksProjectId = targetProject.id;
+    targetProject = fillProjectMetadata(db, targetProject, request, { strict: Boolean(explicitId) });
+  }
+  // Never ask the core to claim a path/code that another project owns: the
+  // existing binding stays valid and the conflict is repaired by an explicit rebind.
+  let bindPath = request.path;
+  let bindCode = request.code;
+  if (targetProject) {
+    if (targetProject.path) bindPath = undefined;
+    else if (bindPath) {
+      const owner = db.prepare('SELECT id FROM projects WHERE path = ? AND id <> ?').get(normalizePath(bindPath), targetProject.id);
+      if (owner) bindPath = undefined;
+    }
+    if (targetProject.code) bindCode = undefined;
+    else if (bindCode) {
+      const code = String(bindCode).trim().toUpperCase();
+      const owner = db.prepare('SELECT id FROM projects WHERE code = ? AND id <> ?').get(code, targetProject.id);
+      if (owner) bindCode = undefined;
+    }
   }
   return store.bindProject({
     serverId: request.serverId,
     externalProjectId: request.externalProjectId,
-    aksProjectId,
+    aksProjectId: targetProject?.id,
     name: request.projectName,
-    path: request.path,
+    path: bindPath,
     remote: request.remote,
-    code: request.code,
+    code: bindCode,
     domains: request.domains,
   });
 }
@@ -1227,7 +1255,7 @@ function taskOperationKey(context, operationId) {
 
 function runFallbackTaskOp(db, context, { operationId, action, request, taskId = null, expectedRevision }, fn) {
   const key = taskOperationKey(context, operationId);
-  const requestHash = hashText(JSON.stringify({ action, request }));
+  const requestHash = hashText(JSON.stringify({ action, request, expectedRevision: expectedRevision ?? null }));
   if (key) {
     const previous = db.prepare('SELECT * FROM task_operations WHERE id = ?').get(key);
     if (previous) {
@@ -1656,7 +1684,7 @@ function callTaskOperation(store, db, context, operation, input) {
   if (!own) throw new Error('A registered project context is required');
   const pathRequired = new Set([
     'task_start', 'task_set_dor', 'task_record_test', 'task_repair', 'task_verify',
-    'task_coverage', 'task_mutation', 'task_unblock', 'task_reopen', 'task_report',
+    'task_coverage', 'task_mutation', 'task_check', 'task_unblock', 'task_reopen', 'task_report',
   ]);
   if (pathRequired.has(operation) && !own.path) throw pathlessError(own);
   if (operation === 'task_done' && !own.path && (input.score !== undefined || input.report !== undefined)) {
@@ -1697,6 +1725,9 @@ function callTaskOperation(store, db, context, operation, input) {
       if (role !== 'verifier') {
         throw new Error('Verification role must be verifier; human approval is not available from the agent API');
       }
+      if (!context.agentId) {
+        throw new Error('agentId is required for verifier approval: the verifier must be a known thread different from the assignee');
+      }
       const payload = { ...input, role: 'verifier' };
       return store.taskVerify(context, payload);
     }
@@ -1704,6 +1735,10 @@ function callTaskOperation(store, db, context, operation, input) {
       return store.taskCoverage(context, input);
     case 'task_mutation':
       return store.taskMutation(context, input);
+    case 'task_check':
+      return typeof store.taskCheck === 'function'
+        ? store.taskCheck(context, input)
+        : (() => { throw new Error('AKS core does not support task_check; update the vendored core'); })();
     case 'task_done':
       return store.taskDone(context, input);
     case 'task_unblock':
@@ -1878,6 +1913,7 @@ try {
       case 'task_verify':
       case 'task_coverage':
       case 'task_mutation':
+      case 'task_check':
       case 'task_done':
       case 'task_unblock':
       case 'task_reopen':

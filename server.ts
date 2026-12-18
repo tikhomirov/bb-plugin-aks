@@ -33,9 +33,9 @@ const TOOL_INSTRUCTIONS = {
   remember: "Store only durable knowledge the user confirmed or a verified project decision. Keep one fact per memory with a stable key. Replace an existing memory only with its current expectedRevision; read it with aks_get first.",
   history: "Use aks_history for past discussions outside current context. BB results are filtered to the current project, and the response notes when BB search returned a partial page.",
   skills: "Use aks_skills to inspect active AKS skills shared by agents before inventing a new procedure. After a repeatable multi-step procedure not covered by an active skill, create a draft with action=\"draft\"; drafts are inactive until a person promotes them. Online search results are suggestions only — ask the user before installing external skills or sources.",
-  tdd: "Use aks_tdd_status to inspect failing_test_exists, tests_pass, mutation_score, repair_attempts, coverage and verifier state for an AKS task before claiming it is ready. Use aks_task_done only after TDD, DoD, report, verifier and any required human review gates pass; it rejects incomplete work and is idempotent with operationId and expectedRevision.",
-  lifecycle: "Full AKS task cycle in BB: aks_project_status first to confirm path, code, quality gates and warnings. Then aks_task_start with a short description; a task stays blocked until DoR fields are filled with aks_task_set_dor and a failing test is recorded with aks_task_record_test (status=failing). Call aks_task_start again with the taskId to enter in_progress. After implementation write the production code, call aks_task_record_test (status=passing), report metrics with aks_task_metrics (coveragePercent and mutationScore), create the report with aks_task_report, fill Reports/<ID>.md with RED/GREEN evidence, ask a separate verifier to call aks_task_verify, then close with aks_task_done. Use aks_task_repair on failed attempts, aks_task_unblock or aks_task_reopen only with an explicit reason, aks_task_get/aks_task_list to inspect, and aks_retro for project quality trends. Prefer these tools over raw shell aks commands.",
-  verify: "Use aks_task_verify with role verifier only for independent verification; never claim human approval from an agent. Set fail=true with a note when evidence is missing, otherwise pass after tests, coverage, mutation and report are ready. Do not verify your own unfinished work as a substitute for a separate verifier thread when one is required.",
+  tdd: "Use aks_tdd_status to inspect failing_test_exists, tests_pass, mutation_score, coverage, test_types, checks_passed, repair_attempts and verifier state for an AKS task before claiming it is ready. Record test types (unit|integration|e2e|contract) with aks_task_record_test and static analysis checks (lint, typecheck, build and security checks) with aks_task_check. Use aks_task_done only after TDD, DoD, report, verifier and any required human review gates pass; it rejects incomplete work and is idempotent with operationId and expectedRevision.",
+  lifecycle: "Full AKS task cycle in BB: aks_project_status first to confirm path, code, quality gates and warnings. Then aks_task_start with a short description; a task stays blocked until DoR fields are filled with aks_task_set_dor and a failing test is recorded with aks_task_record_test (status=failing, optional type unit|integration|e2e|contract). Call aks_task_start again with the taskId to enter in_progress. After implementation write the production code, call aks_task_record_test (status=passing), report metrics with aks_task_metrics (coveragePercent and mutationScore), record static analysis with aks_task_check (name, status passed|failed, command, output), create the report with aks_task_report, fill Reports/<ID>.md with RED/GREEN evidence, ask a separate verifier to call aks_task_verify, then close with aks_task_done. Use aks_task_repair on failed attempts, aks_task_unblock or aks_task_reopen only with an explicit reason, aks_task_get/aks_task_list to inspect, and aks_retro for project quality trends. Prefer these tools over raw shell aks commands.",
+  verify: "Use aks_task_verify with role verifier only for independent verification; never claim human approval from an agent. The verifier must be a different thread/agent from the assignee. Set fail=true with a note when evidence is missing, otherwise pass after tests, coverage, mutation, test types, static checks and report are ready. Do not verify your own unfinished work as a substitute for a separate verifier thread when one is required.",
   project: "Use aks_project_status to inspect the current project binding: path, code, quality.yml presence, enabled gates and duplicate warnings. A pathless project must be bound to its BB source path (or initialized with aks project init --code ABC) before gated task operations and reports can succeed. Use project binding RPC/CLI to rebind duplicate bb_* projects to the canonical AKS project instead of creating new duplicates.",
 } as const;
 
@@ -494,13 +494,18 @@ function formatRememberResult(result: Record<string, unknown>): string {
 }
 
 function formatTddStatus(result: Record<string, unknown>): string {
+  const checks = Array.isArray(result.checks) ? result.checks as Array<Record<string, unknown>> : [];
+  const testTypes = Array.isArray(result.test_types) ? result.test_types.map(String) : [];
+  const requiredTypes = Array.isArray(result.required_test_types) ? result.required_test_types.map(String) : [];
   const lines = [
     `TDD status ${String(result.task_id ?? "unknown")}${result.required ? " (required)" : ""}`,
     `failing_test_exists: ${String(result.failing_test_exists)}`,
     `tests_pass: ${String(result.tests_pass)}`,
     `mutation_score: ${result.mutation_score === null || result.mutation_score === undefined ? "null" : String(result.mutation_score)}`,
-    `repair_attempts: ${String(result.repair_attempts ?? 0)}`,
+    `repair_attempts: ${String(result.repair_attempts ?? 0)}${result.repair_limit ? `/${String(result.repair_limit)}` : ""}`,
     `coverage_percent: ${result.coverage_percent === null || result.coverage_percent === undefined ? "null" : String(result.coverage_percent)}`,
+    `test_types: ${testTypes.length ? testTypes.join(", ") : "none"}${requiredTypes.length ? ` (required: ${requiredTypes.join(", ")})` : ""}`,
+    `checks_passed: ${String(result.checks_passed ?? true)}${checks.length ? ` (${checks.map((entry) => `${String(entry.name)}=${String(entry.status)}`).join(", ")})` : ""}`,
     `verifier: ${(result.verifier as { status?: string } | null)?.status ?? "none"}`,
     `score_penalty: ${String(result.score_penalty ?? 0)}`,
     `adjusted_score: ${String(result.adjusted_score ?? 10)}`,
@@ -519,6 +524,7 @@ function normalizePath(value: unknown): string | null {
 function firstProjectSourcePath(project: unknown): string | null {
   const sources = (project as { sources?: unknown } | null)?.sources;
   if (!Array.isArray(sources)) return null;
+  const paths: Array<{ path: string; isDefault: boolean }> = [];
   for (const source of sources) {
     const raw = typeof source === "string"
       ? source
@@ -526,9 +532,14 @@ function firstProjectSourcePath(project: unknown): string | null {
         ? (source as { path?: unknown }).path
         : null;
     const normalized = normalizePath(raw);
-    if (normalized) return normalized;
+    if (normalized) {
+      paths.push({
+        path: normalized,
+        isDefault: Boolean(source && typeof source === "object" && (source as { isDefault?: unknown }).isDefault),
+      });
+    }
   }
-  return null;
+  return (paths.find((item) => item.isDefault) ?? paths[0])?.path ?? null;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -569,13 +580,20 @@ function formatTaskDetail(result: unknown): string {
   if (tddRaw) {
     const tdd = tddRaw as Record<string, unknown>;
     const verifier = tdd.verifier as { status?: string } | null | undefined;
+    const testTypes = Array.isArray(tdd.test_types) ? tdd.test_types.map(String) : [];
+    const testTypesPart = testTypes.length ? ` test_types=${testTypes.join(",")}` : "";
     lines.push(
       `TDD: failing_test_exists=${String(tdd.failing_test_exists)} tests_pass=${String(tdd.tests_pass)}`
       + ` coverage=${tdd.coverage_percent ?? "null"} mutation=${tdd.mutation_score ?? "null"}`
+      + ` checks_passed=${String(tdd.checks_passed ?? true)}${testTypesPart}`
       + ` repairs=${String(tdd.repair_attempts ?? 0)} verifier=${verifier?.status ?? "none"}`,
     );
     const issues = Array.isArray(tdd.issues) ? tdd.issues : [];
     if (issues.length) lines.push(`issues: ${issues.join("; ")}`);
+    const checks = Array.isArray(tdd.checks) ? tdd.checks as Array<Record<string, unknown>> : [];
+    if (checks.length) {
+      lines.push(`checks: ${checks.map((entry) => `${String(entry.name)}=${String(entry.status)}`).join(", ")}`);
+    }
   }
   if (task.dor && typeof task.dor === "object" && !Array.isArray(task.dor)) {
     const entries = Object.entries(task.dor as Record<string, unknown>)
@@ -1133,8 +1151,8 @@ export default async function plugin(bb: BbPluginApi) {
   ] as const;
   const ORCHESTRATOR_TOOLS = [
     ...ALL_MEMORY_TOOLS,
-    "aks_project_status", "aks_project_skills_sync",
-    "aks_task_start", "aks_task_set_dor", "aks_task_record_test", "aks_task_metrics",
+    "aks_project_status", "aks_project_adopt", "aks_project_skills_sync",
+    "aks_task_start", "aks_task_set_dor", "aks_task_record_test", "aks_task_metrics", "aks_task_check",
     "aks_task_report", "aks_task_repair", "aks_task_unblock",
     "aks_task_reopen", "aks_task_done", "aks_task_get", "aks_task_list", "aks_task_assign",
     "aks_tdd_status", "aks_retro",
@@ -1147,7 +1165,7 @@ export default async function plugin(bb: BbPluginApi) {
     ],
     implementer: [
       ...ALL_MEMORY_TOOLS, "aks_project_status", "aks_task_get", "aks_tdd_status", "aks_task_record_test",
-      "aks_task_metrics", "aks_task_report",
+      "aks_task_metrics", "aks_task_check", "aks_task_report",
     ],
     verifier: [
       ...ALL_MEMORY_TOOLS, "aks_project_status", "aks_task_get", "aks_tdd_status", "aks_task_verify",
@@ -1204,7 +1222,7 @@ export default async function plugin(bb: BbPluginApi) {
         "1. Clarify first with the `grill-me` skill when available. Simple task: at most 3–5 questions; medium: 5–8; split a complex task into parts. Do not interrogate the user: offer a recommended default for each question, look up facts in the project yourself, and ask one round at a time. Stop once the goal plus DoR (acceptance_criteria, test_plan, dependencies, constraints) and kind/role are clear.",
         "2. Run aks_project_status to verify path, code and gates; fix a pathless or duplicate binding first (use project binding UI/CLI if needed).",
         "3. Start the task with aks_task_start, fill DoR with aks_task_set_dor, and keep RED/GREEN evidence in AKS.",
-        "4. Work through BB worker threads with roles: test-writer (RED), implementer (GREEN + metrics + report), verifier (independent aks_task_verify). Launch them ONLY with aks_spawn_worker; manage them with aks_worker_wait, aks_worker_output, aks_worker_send and aks_worker_list. Never start your own provider subagents, background processes, or shell `bb thread spawn`.",
+        "4. Work through BB worker threads with roles: test-writer (RED), implementer (GREEN + metrics + checks + report), verifier (independent aks_task_verify). Launch them ONLY with aks_spawn_worker; manage them with aks_worker_wait, aks_worker_output, aks_worker_send and aks_worker_list. Never start your own provider subagents, background processes, or shell `bb thread spawn`.",
         "5. Use project and global skills through aks_skills. Create drafts only for repeatable procedures not already covered; aks_skills draft/promote/archive only touches project skills, global skills are managed by the human.",
         "6. Finish with aks_task_report and Reports/<ID>.md containing RED/GREEN evidence, an independent verifier approval, aks_task_done only after all gates pass, then aks_retro and a brief human report.",
       ].join("\n");
@@ -1222,7 +1240,7 @@ export default async function plugin(bb: BbPluginApi) {
       ],
       implementer: [
         "Implement the minimal production change that turns the RED test GREEN.",
-        "Record passing tests with aks_task_record_test status=\"passing\", metrics with aks_task_metrics, and the task report with aks_task_report. Fill Reports/<ID>.md with RED/GREEN evidence.",
+        "Record passing tests with aks_task_record_test status=\"passing\" (with type unit|integration|e2e|contract), metrics with aks_task_metrics, static analysis checks with aks_task_check (lint, typecheck, build, security checks), and the task report with aks_task_report. Fill Reports/<ID>.md with RED/GREEN evidence.",
         "Do not call aks_task_verify or aks_task_done; an independent verifier and the orchestrator close the task.",
       ],
       verifier: [
@@ -2590,6 +2608,7 @@ export default async function plugin(bb: BbPluginApi) {
       taskId: z.string().trim().min(1).max(100),
       name: z.string().trim().min(1).max(300),
       status: z.enum(["failing", "passing"]),
+      type: z.enum(["unit", "integration", "e2e", "contract"]).optional(),
       operationId: z.string().trim().min(1).max(200).optional(),
       expectedRevision: z.number().int().min(1).optional(),
     }),
@@ -2605,7 +2624,40 @@ export default async function plugin(bb: BbPluginApi) {
         }),
       }, ctx) as unknown;
       const test = asRecord(asRecord(result).test);
-      const prefix = `Recorded test ${String(test.name ?? input.name)}: ${String(test.status ?? input.status)}`;
+      const prefix = `Recorded test ${String(test.name ?? input.name)}[${String(test.type ?? input.type ?? "unit")}]: ${String(test.status ?? input.status)}`;
+      return bounded(`${prefix}\n${formatTaskDetail(result)}`);
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_task_check",
+    description: "Record a static analysis or security check result (lint, typecheck, build, dependency_audit, secret_scan) for an AKS task. Required checks must pass before a gated task can close.",
+    instructions: TOOL_INSTRUCTIONS.lifecycle,
+    presentation: {
+      label: { pending: "Recording AKS check", completed: "Recorded AKS check" },
+    },
+    parameters: z.object({
+      taskId: z.string().trim().min(1).max(100),
+      name: z.string().trim().min(1).max(80),
+      status: z.enum(["passed", "failed"]),
+      command: z.string().trim().max(500).optional(),
+      output: z.string().trim().max(4000).optional(),
+      operationId: z.string().trim().min(1).max(200).optional(),
+      expectedRevision: z.number().int().min(1).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_task_check", ctx);
+      const { operationId, ...rest } = input;
+      const result = await knowledge({
+        operation: "task_check",
+        input: omitUndefined({
+          ...rest,
+          operationId: operationId ?? ctx.callId,
+          expectedRevision: input.expectedRevision,
+        }),
+      }, ctx) as unknown;
+      const check = asRecord(asRecord(result).check);
+      const prefix = `Recorded check ${String(check.name ?? input.name)}: ${String(check.status ?? input.status)}`;
       return bounded(`${prefix}\n${formatTaskDetail(result)}`);
     },
   });
@@ -2712,6 +2764,9 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     async execute(input, ctx) {
       await ensureToolAllowed("aks_task_verify", ctx);
+      if (!ctx.threadId) {
+        throw new Error("agentId/threadId is required for independent verification");
+      }
       const { operationId, ...rest } = input;
       const result = await knowledge({
         operation: "task_verify",
@@ -2898,7 +2953,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   registerAgentTool({
     name: "aks_project_skills_sync",
-    description: "Synchronize project skills with <project>/.agents/skills: remove old symlinks to global skills, register real project skill directories, drop missing entries.",
+    description: "Synchronize project skills with <project>/.agents/skills and <project>/.bb/skills (BB catalog): remove old symlinks to global skills, register real project skill directories, drop missing entries.",
     instructions: TOOL_INSTRUCTIONS.skills,
     presentation: {
       label: { pending: "Syncing project skills", completed: "Synced project skills" },
@@ -2920,6 +2975,38 @@ export default async function plugin(bb: BbPluginApi) {
         `registered: ${countOf("registered")}${countOf("registered") ? ` (${(report.registered as unknown[]).join(", ")})` : ""}`,
         `updated: ${countOf("updated")}${countOf("updated") ? ` (${(report.updated as unknown[]).join(", ")})` : ""}`,
         `removed: ${countOf("removed")}${countOf("removed") ? ` (${(report.removed as unknown[]).join(", ")})` : ""}`,
+      ].join("\n"));
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_project_adopt",
+    description: "Adopt AKS in the current project: create or upgrade .ai/quality.yml, AGENTS.md and project docs, link project skills, and analyse prompt history for missing skills. Use when aks_project_status reports a missing quality.yml or an unadopted project.",
+    instructions: TOOL_INSTRUCTIONS.project,
+    presentation: {
+      label: { pending: "Adopting AKS in project", completed: "Adopted AKS in project" },
+    },
+    parameters: z.object({}),
+    async execute(_input, ctx) {
+      await ensureToolAllowed("aks_project_adopt", ctx);
+      const prompts = ctx.projectId
+        ? await collectProjectPromptTexts(bb.sdk, ctx.projectId, ctx.signal).catch(() => [])
+        : [];
+      const result = await knowledge({ operation: "project_adopt", input: { prompts } }, ctx) as Record<string, unknown>;
+      const quality = asRecord(result.quality);
+      const gates = asRecord(quality.gates);
+      const skillsSync = asRecord(result.skillsSync);
+      const analysis = asRecord(result.skillAnalysis);
+      const countOf = (source: Record<string, unknown>, key: string) =>
+        Array.isArray(source[key]) ? (source[key] as unknown[]).length : 0;
+      const docs = Array.isArray(result.docs) ? result.docs : [];
+      return bounded([
+        `AKS adopted in ${String(asRecord(result.project).code ?? asRecord(result.project).id ?? "project")}`,
+        `quality.yml: ${String(quality.action ?? "kept")}${quality.file ? ` (${String(quality.file)})` : ""}`,
+        `gates: TDD=${gates.tdd ? "yes" : "no"} DoR=${gates.dor ? "yes" : "no"} DoD=${gates.dod ? "yes" : "no"}`,
+        `project files created: ${docs.filter((item) => asRecord(item).action === "created").length}`,
+        `project skills registered: ${countOf(skillsSync, "registered")}, updated: ${countOf(skillsSync, "updated")}`,
+        `prompt history: ${typeof analysis.promptsScanned === "number" ? analysis.promptsScanned : prompts.length}, skill needs: ${countOf(analysis, "needs")}`,
       ].join("\n"));
     },
   });
@@ -3221,11 +3308,13 @@ export default async function plugin(bb: BbPluginApi) {
     "  bb aks task list [--status S] [--project ID] [--json]",
     "  bb aks task show <ID> [--project ID] [--json]",
     "  bb aks task done <ID> [--score N] [--report] [--expected-revision N] [--operation-id ID] [--project ID] [--json]",
-    "  bb aks test record <ID> --name N --status failing|passing [--expected-revision N] [--operation-id ID] [--json]",
+    "  bb aks test record <ID> --name N --status failing|passing [--type unit|integration|e2e|contract] [--expected-revision N] [--operation-id ID] [--json]",
     "  bb aks test repair <ID> [--error TEXT] [--limit N] [--operation-id ID] [--json]",
     "  bb aks test coverage <ID> --percent N [--operation-id ID] [--json]",
     "  bb aks test mutation <ID> --score N [--operation-id ID] [--json]",
     "  bb aks test status <ID> [--json]",
+    "  bb aks check record <ID> --name N --status passed|failed [--command CMD] [--output TEXT] [--operation-id ID] [--json]",
+    "  bb aks check status <ID> [--json]",
     "  bb aks retro [--project ID] [--json]",
     "  bb aks project status [--project ID] [--json]",
     "  bb aks project rebind --to <aksProjectId> [--external ID] [--dry-run] [--project ID] [--json]",
@@ -3246,7 +3335,7 @@ export default async function plugin(bb: BbPluginApi) {
     "confidence", "limit", "max-tokens", "days", "project", "thread", "id",
     "description", "body", "name", "score", "task",
     "value", "status", "percent", "error", "note", "to", "external", "server",
-    "kind", "field", "tags", "tag", "role", "assignee",
+    "kind", "field", "tags", "tag", "role", "assignee", "command", "output",
   ]);
   const booleanOptions = new Set([
     "json", "brief", "replace", "include-proposed", "help",
@@ -3337,6 +3426,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "tdd-status", summary: "Show TDD/DoD status for a task", usage: "bb aks tdd-status <ID> [--json]" },
       { name: "task", summary: "Start, assign, inspect, verify, unblock, report and close a task through TDD/DoD gates", usage: "bb aks task <start|assign|set-dor|verify|unblock|reopen|report|list|show|done> [options]" },
       { name: "test", summary: "Record tests, repairs, coverage, mutation and TDD status", usage: "bb aks test <record|repair|coverage|mutation|status> [options]" },
+      { name: "check", summary: "Record static analysis and security checks and show check status", usage: "bb aks check <record|status> [options]" },
       { name: "retro", summary: "Show project quality retrospective", usage: "bb aks retro [--json]" },
       { name: "project", summary: "Inspect project binding health and rebind to a canonical AKS project", usage: "bb aks project <status|rebind> [options]" },
       { name: "skills", summary: "List, search, read, draft, promote, archive and sync AKS global or project skills", usage: "bb aks skills <list|search|get|draft|promote|archive|sync|project> [options]" },
@@ -3634,7 +3724,7 @@ export default async function plugin(bb: BbPluginApi) {
               if (status !== "failing" && status !== "passing") throw new Error("--status must be failing or passing");
               const result = await knowledge({
                 operation: "task_record_test",
-                input: omitUndefined({ taskId, name, status, operationId, expectedRevision }),
+                input: omitUndefined({ taskId, name, status, type: values.type, operationId, expectedRevision }),
               }, context);
               return {
                 exitCode: 0,
@@ -3684,6 +3774,49 @@ export default async function plugin(bb: BbPluginApi) {
               };
             }
             throw new Error(`Unknown test action: ${action}`);
+          }
+          case "check": {
+            const action = positionals[0] ?? "status";
+            const rest = positionals.slice(1);
+            const taskId = rest[0] ?? values.task;
+            const operationId = cliOperationId(values);
+            const expectedRevision = parseIntOption(values, "expected-revision", 1, 1_000_000);
+            if (!taskId) throw new Error(`check ${action} requires a task id`);
+            if (action === "status") {
+              const result = await knowledge({ operation: "tdd_status", input: { taskId } }, context) as Record<string, unknown>;
+              if (jsonOutput) return { exitCode: 0, stdout: json(result) };
+              const checks = Array.isArray(result.checks) ? result.checks as Array<Record<string, unknown>> : [];
+              const lines = checks.length
+                ? checks.map((entry) => `${String(entry.name)}: ${String(entry.status)}${entry.command ? ` (${String(entry.command)})` : ""}`)
+                : ["No checks recorded."];
+              return { exitCode: 0, stdout: lines.join("\n") };
+            }
+            if (action === "record") {
+              const name = values.name ?? rest[1];
+              const status = values.status ?? rest[2];
+              if (!name || !status) throw new Error("check record requires --name and --status passed|failed");
+              if (status !== "passed" && status !== "failed") throw new Error("--status must be passed or failed");
+              const result = await knowledge({
+                operation: "task_check",
+                input: omitUndefined({
+                  taskId,
+                  name,
+                  status,
+                  command: values.command,
+                  output: values.output,
+                  operationId,
+                  expectedRevision,
+                }),
+              }, context) as Record<string, unknown>;
+              const check = asRecord(result.check);
+              return {
+                exitCode: 0,
+                stdout: jsonOutput
+                  ? json(operationJson(result, operationId))
+                  : `Check ${String(check.name ?? name)}: ${String(check.status ?? status)} recorded for ${taskId}\n${formatTaskDetail(result)}\noperationId: ${operationId}`,
+              };
+            }
+            throw new Error(`Unknown check action: ${action}`);
           }
           case "retro": {
             const result = await knowledge({ operation: "retro", input: {} }, context);

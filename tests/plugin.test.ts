@@ -751,6 +751,8 @@ async function createWorkspace(root: string, name = "workspace") {
     "  coverage_min: 80",
     "  require_report: true",
     "  require_verifier: true",
+    "checks:",
+    "  lint: \"npm run lint\"",
     "human_review_required_for: []",
     "",
   ].join("\n"));
@@ -911,6 +913,30 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
       "utf8",
     );
     expect(draft).toContain("Use when changing frontend UI, components or styles");
+    // BB reads project skills from .bb/skills, so an active project skill must be linked there.
+    const bbProjectSkillLink = join(workspace, ".bb", "skills", "deploy-check");
+    expect((await lstat(bbProjectSkillLink)).isSymbolicLink()).toBe(true);
+  });
+
+  it("exposes project adoption as an orchestrator tool", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-adopt-tool-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "adopt-tool");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_adopt_tool", name: "Adopt Tool BB", sources: [{ path: workspace }] }],
+    });
+    ctx.setThreadMode("thr_adopt_tool", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_adopt_tool", name: "Adopt Tool", path: workspace, code: "ADO" });
+
+    const result = await ctx.harness.behavior.callAgentTool(
+      "aks_project_adopt",
+      {},
+      { projectId: "proj_adopt_tool", threadId: "thr_adopt_tool" },
+    );
+    expect(String(result)).toContain("AKS adopted in ADO");
+    expect(String(result)).toContain("quality.yml");
+    expect(String(result)).toContain("gates: TDD=");
   });
 
   it("reports a pathless binding clearly and refuses gated task operations", async () => {
@@ -998,7 +1024,7 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
       { taskId, name: "lifecycle.test", status: "failing", operationId: "life-red" },
       context,
     );
-    expect(String(red)).toContain("Recorded test lifecycle.test: failing");
+    expect(String(red)).toContain("Recorded test lifecycle.test[unit]: failing");
 
     const started = await ctx.harness.behavior.callAgentTool(
       "aks_task_start",
@@ -1021,6 +1047,20 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     );
     expect(String(metrics)).toContain("coverage: 85%");
     expect(String(metrics)).toContain("mutation: 70");
+
+    const failedCheck = await ctx.harness.behavior.callAgentTool(
+      "aks_task_check",
+      { taskId, name: "lint", status: "failed", command: "npm run lint", output: "1 error", operationId: "life-check-fail" },
+      context,
+    );
+    expect(String(failedCheck)).toContain("Recorded check lint: failed");
+    const check = await ctx.harness.behavior.callAgentTool(
+      "aks_task_check",
+      { taskId, name: "lint", status: "passed", command: "npm run lint", operationId: "life-check" },
+      context,
+    );
+    expect(String(check)).toContain("Recorded check lint: passed");
+    expect(String(check)).toContain("checks_passed=true");
 
     const report = await ctx.harness.behavior.callAgentTool(
       "aks_task_report",
@@ -1065,6 +1105,13 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
       context,
     );
     expect(String(done)).toContain(`${taskId}: done`);
+
+    // A closed task must reject late TDD writes in the core BB actually runs.
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_task_record_test",
+      { taskId, name: "late.test", status: "passing" },
+      context,
+    )).rejects.toThrow(/closed task/);
 
     const tdd = await ctx.harness.behavior.callAgentTool("aks_tdd_status", { taskId }, context);
     expect(String(tdd)).toContain("failing_test_exists: true");
@@ -1215,6 +1262,89 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     }) as Record<string, any>;
     expect(boundByPath.ok).toBe(true);
     expect(boundByPath.result).toMatchObject({ to: "p_target" });
+  });
+
+  it("keeps an existing BB binding when the project path belongs to another AKS project", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-stable-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    const bbProject: { id: string; name: string; sources: Array<{ path: string }> } = {
+      id: "proj_stable",
+      name: "Stable BB",
+      sources: [],
+    };
+    const ctx = await setup({ bbProjects: [bbProject] });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    const context = { projectId: "proj_stable", threadId: "thr_stable" };
+
+    await ctx.harness.behavior.callAgentTool(
+      "aks_remember",
+      { text: "Memory before the path appeared", key: "stable.before", operationId: "stable-before" },
+      context,
+    );
+    const initial = bindingFor(ctx.root, "proj_stable")?.project_id;
+    expect(initial).toMatch(/^bb_/);
+
+    insertProject(ctx.root, {
+      id: "p_path_owner",
+      name: "Path owner",
+      path: workspace,
+      code: "PAT",
+    });
+    bbProject.sources.push({ path: workspace });
+
+    // The path now belongs to p_path_owner, but the existing binding must win.
+    await ctx.harness.behavior.callAgentTool(
+      "aks_remember",
+      { text: "Memory after the path appeared", key: "stable.after", operationId: "stable-after" },
+      context,
+    );
+    expect(bindingFor(ctx.root, "proj_stable")?.project_id).toBe(initial);
+    const db = new DatabaseSync(join(ctx.root, "aks-home", "data", "aks.db"));
+    try {
+      const moved = db.prepare("SELECT COUNT(*) AS n FROM memories WHERE project_id = 'p_path_owner'").get() as { n: number };
+      expect(moved.n).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("repairs a pathless binding from the BB source path instead of failing", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-repair-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    const bbProject: { id: string; name: string; sources: Array<{ path: string }> } = {
+      id: "proj_repair",
+      name: "Repair BB",
+      sources: [],
+    };
+    const ctx = await setup({ bbProjects: [bbProject] });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_empty", name: "Empty", path: null, code: "EMP" });
+
+    const bound = await ctx.harness.behavior.callRpc("projects_binding", {
+      action: "bind",
+      projectId: "proj_repair",
+      aksProjectId: "p_empty",
+    }) as Record<string, any>;
+    expect(bound.ok).toBe(true);
+    expect(bindingFor(ctx.root, "proj_repair")?.project_id).toBe("p_empty");
+
+    bbProject.sources.push({ path: workspace });
+    await ctx.harness.behavior.callAgentTool(
+      "aks_remember",
+      { text: "Memory for a repaired project", key: "repair.path" },
+      { projectId: "proj_repair", threadId: "thr_repair" },
+    );
+
+    const db = new DatabaseSync(join(ctx.root, "aks-home", "data", "aks.db"));
+    try {
+      const project = db.prepare("SELECT path FROM projects WHERE id = 'p_empty'").get() as { path: string | null } | undefined;
+      expect(project?.path).toBe(workspace);
+    } finally {
+      db.close();
+    }
+    expect(bindingFor(ctx.root, "proj_repair")?.project_id).toBe("p_empty");
   });
 });
 

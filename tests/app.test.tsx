@@ -286,6 +286,74 @@ describe("AKS Memory page", () => {
     slot.lifecycle.unmount();
   });
 
+  it("binds an unbound BB project instead of calling rebind", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const unbound = {
+      ...base.projects[0]!,
+      id: "p_new",
+      name: "New",
+      code: null,
+      path: null,
+      bound: false,
+      bbProjectId: "proj_new",
+      bbProjectName: "New BB",
+      health: {
+        hasPath: false,
+        hasCode: false,
+        hasQualityFile: false,
+        qualityFile: null,
+        gates: { tdd: false, dor: false, dod: false },
+        duplicate: false,
+        duplicates: [],
+        warnings: ["AKS project p_new has no path."],
+      },
+    };
+    const target = {
+      ...base.projects[0]!,
+      id: "p_target",
+      name: "Target",
+      code: "TGT",
+      path: "/tmp/target",
+      bound: false,
+      bbProjectId: null,
+      bbProjectName: null,
+    };
+    const bind = vi.fn(async () => ({
+      ok: true,
+      action: "bind",
+      message: "Привязка создана: p_new",
+      projects: [],
+      bbProjects: [],
+      duplicates: [],
+    }));
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: {
+          dashboard: () => dashboard({ projects: [unbound, target] }),
+          settings_update: vi.fn(),
+          activation_refresh: () => base.activation,
+          skills_sync: vi.fn(),
+          projects_binding: bind,
+        },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    await slot.findByText("AKS Memory");
+    fireEvent.click(slot.getByRole("tab", { name: /Проекты/ }));
+    await slot.findByText(/has no path/);
+    fireEvent.click(slot.getByRole("button", { name: "Привязать к AKS" }));
+    await vi.waitFor(() => expect(bind).toHaveBeenCalledWith({
+      action: "bind",
+      projectId: "proj_new",
+      aksProjectId: "p_target",
+    }));
+    slot.lifecycle.unmount();
+  });
+
   it("shows project skill scope/projectName and syncs/transitions project skills through RPC", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const base = dashboard();
@@ -444,7 +512,9 @@ describe("AKS Memory page", () => {
     });
     await popupSlot.findByText("Demo BB");
     expect(popupSlot.getByRole("button", { name: "Внедрить AKS в проект" })).toBeTruthy();
-    expect(popupSlot.getByText(/TDD — падающий тест до кода/)).toBeTruthy();
+    expect(popupSlot.getByText(/TDD — сначала падающий тест/)).toBeTruthy();
+    expect(popupSlot.getByText(/DoR — до старта есть цель/)).toBeTruthy();
+    expect(popupSlot.getByText(/DoD — перед закрытием пройдены тесты нужных типов/)).toBeTruthy();
     expect(popupSlot.queryByText("Активные задачи")).toBeNull();
     expect(popupSlot.queryByText("Дочерние worker-треды")).toBeNull();
     expect(popupSlot.queryByText("Исполнитель worker")).toBeNull();

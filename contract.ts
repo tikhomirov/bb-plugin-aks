@@ -5,7 +5,7 @@ const knowledgeRequest = z.object({
   operation: z.enum([
     "status", "dashboard", "remember", "recall", "get", "forget", "history",
     "tdd_status", "task_done", "task_start", "task_set_dor", "task_record_test",
-    "task_repair", "task_verify", "task_coverage", "task_mutation", "task_unblock",
+    "task_repair", "task_verify", "task_coverage", "task_mutation", "task_check", "task_unblock",
     "task_reopen", "task_report", "task_get", "task_list", "task_assign", "retro",
     "project_status", "project_bind", "project_rebind", "project_resolve",
     "skills_list", "skills_search", "skills_get", "skills_draft", "skills_sync", "skills_transition",

@@ -34,6 +34,7 @@ export interface KnowledgeRequest {
     | "task_verify"
     | "task_coverage"
     | "task_mutation"
+    | "task_check"
     | "task_start"
     | "task_set_dor"
     | "task_unblock"
