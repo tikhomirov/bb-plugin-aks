@@ -32,8 +32,10 @@ AKS is opt-in per BB thread:
   `aks_spawn_worker`, or a new thread explicitly started in worker mode from
   the AKS panel, with roles `test-writer`, `implementer`, `verifier`,
   `researcher` and metadata `aksMode`, `aksRole`, `aksTaskId`. Each role gets
-  only its own tools and instructions and is not the orchestrator. Do not spawn
-  workers or subagents from a worker thread.
+  only its own tools and instructions and is not the orchestrator. Verifier
+  and researcher are read-only for memory, and the host spawns them in the
+  provider's read-only plan mode; verifier writes only the verdict through
+  `aks_task_verify`. Do not spawn workers or subagents from a worker thread.
 
 For a new thread the AKS panel lets you choose the mode/role before the first
 message; the choice is applied once to the first new thread in the project and
@@ -90,8 +92,10 @@ mode/role):
   skill registry, removing old symlinks to global skills and registering real
   project directories.
 - `aks_spawn_worker` — spawn a BB worker thread for a task role with parent
-  link, environment reuse, selected provider/model/reasoning defaults and AKS
-  metadata (orchestrator only).
+  link, environment reuse, host-configured provider/model/reasoning defaults
+  (`aks_worker_execution`) and AKS metadata (orchestrator only). Agent-supplied
+  model/permission arguments are ignored; verifier/researcher require a
+  provider with read-only plan mode.
 - `aks_worker_wait`, `aks_worker_output`, `aks_worker_send`, `aks_worker_list` —
   wait for, read, message and list child worker threads (orchestrator only).
 

@@ -30,4 +30,4 @@ Global skills are linked into agent skill directories and shared through AKS; pr
 
 Memory remains in local AKS SQLite storage. Standard AKS storage is reused by default; `aksHome` or `AKS_HOME` selects an isolated directory. Everything stays on your BB machines. BB conversations remain owned by BB. No external account or API key is needed.
 
-Requires Node.js 22+ on the memory host, a connected BB primary host, and BB 0.52+ with Plugin SDK 0.6.313+. The bundled `aks-memory` skill gives agents one short protocol for memory, history and skills without duplicating knowledge.
+Requires Node.js 22+ on the memory host, a connected BB primary host, and BB 0.52+ with Plugin SDK 0.6.255+. The bundled `aks-memory` skill gives agents one short protocol for memory, history and skills without duplicating knowledge.

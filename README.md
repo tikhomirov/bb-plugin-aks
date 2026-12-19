@@ -5,7 +5,7 @@
 [English](README.md) | [Русский](README.ru.md)
 
 [![BB](https://img.shields.io/badge/BB-%3E%3D0.52-blue.svg)](https://getbb.app)
-[![Plugin SDK](https://img.shields.io/badge/Plugin%20SDK-%3E%3D0.6.313-green.svg)](https://getbb.app)
+[![Plugin SDK](https://img.shields.io/badge/Plugin%20SDK-%3E%3D0.6.255-green.svg)](https://getbb.app)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![GitHub release](https://img.shields.io/github/v/release/tikhomirov/bb-plugin-aks?color=orange)](https://github.com/tikhomirov/bb-plugin-aks/releases)
 
@@ -138,7 +138,7 @@ AKS works with skills at two levels:
 
 - **off (default).** An ordinary BB thread, explicitly told it is not the AKS orchestrator. AKS adds only memory tools (`aks_recall`, `aks_remember`, `aks_get`, `aks_history`, `aks_skills` read-only/global+project read) and a short hint; it does not create tasks, roles, quality gates, worker threads or workflow instructions. Composer UI, dashboard, CLI and `aks_mode_enter` remain available. The composer chip always shows the current mode (`AKS: off`, `AKS: orchestrator`, `AKS: worker · <role>`) so the active mode is visible without opening the panel.
 - **orchestrator.** Selected explicitly in the AKS panel (mode buttons `off` / `orchestrator` / `worker`), enabled by a user message starting with `/aks` or containing «используй AKS» (a `message.dispatch` hook), or by the fallback tool `aks_mode_enter`. For a new thread the panel offers the same mode/role selection before the first message; the chosen mode is stored as pending for the project (`aks_thread_pending_state` / `aks_thread_pending_mode`) and applied once by the `message.dispatch` hook to the first thread created after the choice, then cleared. The orchestrator first clarifies the task with the `grill-me` skill when available (simple task — at most 3–5 questions, medium — 5–8, complex — split; offer a recommended default and look up facts itself), then runs `aks_project_status` → `aks_task_start` → DoR → RED/GREEN via worker threads → report → independent verifier → `aks_task_done` → `aks_retro`. It must not start provider-native subagents or background processes; workers are BB threads spawned only through `aks_spawn_worker`.
-- **worker.** A child BB thread created by `aks_spawn_worker` (or a new thread explicitly started in worker mode) with plugin metadata `aksMode: "worker"`, `aksRole` (`test-writer`, `implementer`, `verifier`, `researcher`) and `aksTaskId`. `configure()` gives each role only its tool set and instructions and explicitly marks it as not the orchestrator: test-writer writes and records the failing RED test, implementer turns it GREEN and records metrics/report, verifier independently calls `aks_task_verify` (never `aks_task_done` or code edits), researcher reads project state/memory/skills. Self-verification is rejected because the AKS agent identity is the BB thread id and task assignee tracks the implementer thread.
+- **worker.** A child BB thread created by `aks_spawn_worker` (or a new thread explicitly started in worker mode) with plugin metadata `aksMode: "worker"`, `aksRole` (`test-writer`, `implementer`, `verifier`, `researcher`) and `aksTaskId`. `configure()` gives each role only its tool set and instructions and explicitly marks it as not the orchestrator: test-writer writes and records the failing RED test, implementer turns it GREEN and records metrics/report, verifier independently calls `aks_task_verify` (never `aks_task_done`); its memory tools are read-only and the host spawns it in the provider read-only plan mode, researcher reads project state/memory/skills without write access. Self-verification is rejected because the AKS agent identity is the BB thread id and task assignee tracks the implementer thread.
 
 The composer AKS panel shows the current thread or new-thread mode with explicit `off` / `orchestrator` / `worker` buttons and a worker role selector, a compact project card (name, code, `quality.yml` and TDD/DoR/DoD gates with an explanation) and the **Adopt AKS in project** button. The button creates or completes `.ai/quality.yml` and project docs, syncs project skills, and scans project chat history: it detects recurring topics, compares them with existing skills and drafts missing project skills. Active tasks and worker threads stay in BB chats instead of being duplicated in the popup; worker execution defaults are set via `aks_worker_execution`. Full workflow details: [docs/aks-workflow.md](https://github.com/tikhomirov/aks/blob/main/docs/aks-workflow.md).
 
@@ -198,7 +198,7 @@ bb aks status
 
 Requirements:
 
-- BB 0.52+ with Plugin SDK 0.6.313+.
+- BB 0.52+ with Plugin SDK 0.6.255+.
 - Node.js 22 or newer on the memory host (the host selected for AKS).
 - A connected BB primary host, or an explicit `memoryHostId` setting.
 
@@ -219,10 +219,10 @@ Requirements:
 | `aks_task_done` | Close a task through TDD/DoD gates; blocks incomplete work; idempotent with `operationId` and `expectedRevision` |
 | `aks_task_get`, `aks_task_list`, `aks_task_assign`, `aks_retro`, `aks_project_status` | Inspect tasks/project health, assign roles/threads, view quality retrospective |
 | `aks_project_skills_sync` | Sync project skills directory and registry |
-| `aks_spawn_worker` | Spawn a child BB worker thread with role, task and execution settings via `bb.sdk.threads.spawn` |
+| `aks_spawn_worker` | Spawn a child BB worker thread with role, task and host-configured execution defaults via `bb.sdk.threads.spawn`; verifier/researcher are forced into read-only plan mode |
 | `aks_worker_wait`, `aks_worker_output`, `aks_worker_send`, `aks_worker_list` | Wait for, read, message and list worker threads (orchestrator only) |
 
-Tool availability is dynamic per thread via `bb.agents.configure`: off mode receives memory tools only, each worker role receives its minimal set, and orchestration tools refuse non-orchestrator threads. The bundled `aks-memory` skill gives agents the short protocol: recall before asking, save only durable confirmed knowledge, use stable keys, default to project scope, reuse `operationId` on retries, re-read a record before replacing it, use `grill-me` before starting tasks, and never use provider subagents or background processes instead of BB worker threads.
+Tool availability is dynamic per thread via `bb.agents.configure`: off mode receives memory tools only, each worker role receives its minimal set, and orchestration tools refuse non-orchestrator threads. Worker roles are also enforced on the host side: `aks_remember` is unavailable to verifier/researcher, role permissions and provider/model defaults come from host metadata (`aks_worker_execution`) rather than model arguments, and verifier/researcher require a provider with read-only plan mode. The bundled `aks-memory` skill gives agents the short protocol: recall before asking, save only durable confirmed knowledge, use stable keys, default to project scope, reuse `operationId` on retries, re-read a record before replacing it, use `grill-me` before starting tasks, and never use provider subagents or background processes instead of BB worker threads.
 
 ## CLI
 

@@ -20,6 +20,7 @@ const knowledgeRequest = z.object({
   threadId: z.string().max(512).optional(),
   taskId: z.string().max(512).optional(),
   agentId: z.string().max(512).optional(),
+  role: z.string().max(64).optional(),
   path: z.string().max(4096).optional(),
   workspacePath: z.string().max(4096).optional(),
   remote: z.string().max(2048).optional(),

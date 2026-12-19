@@ -68,6 +68,8 @@ export interface KnowledgeRequest {
   threadId?: string;
   taskId?: string;
   agentId?: string;
+  /** Host-verified worker role from BB thread metadata, never from model arguments. */
+  role?: string;
   path?: string;
   /** File root of the thread environment (worktree/personal folder); identity stays with the binding. */
   workspacePath?: string;

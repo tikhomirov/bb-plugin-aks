@@ -5,7 +5,7 @@
 [English](README.md) | [Русский](README.ru.md)
 
 [![BB](https://img.shields.io/badge/BB-%3E%3D0.52-blue.svg)](https://getbb.app)
-[![Plugin SDK](https://img.shields.io/badge/Plugin%20SDK-%3E%3D0.6.313-green.svg)](https://getbb.app)
+[![Plugin SDK](https://img.shields.io/badge/Plugin%20SDK-%3E%3D0.6.255-green.svg)](https://getbb.app)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![GitHub release](https://img.shields.io/github/v/tikhomirov/bb-plugin-aks?label=release&color=orange)](https://github.com/tikhomirov/bb-plugin-aks/releases)
 
@@ -138,7 +138,7 @@ AKS работает с навыками на двух уровнях:
 
 - **off (по умолчанию).** Обычный BB-тред, которому явно сказано, что он не оркестратор AKS. AKS добавляет только инструменты памяти (`aks_recall`, `aks_remember`, `aks_get`, `aks_history`, `aks_skills` — чтение global+project) и короткую подсказку; задачи, роли, ворота, worker-треды и workflow-инструкции не создаются. UI composer, дашборд, CLI и `aks_mode_enter` остаются доступны. Чип в composer всегда показывает текущий режим (`AKS: off`, `AKS: orchestrator`, `AKS: worker · <роль>`), поэтому режим виден без открытия панели.
 - **orchestrator.** Выбирается явно в панели AKS (кнопки режима `off` / `orchestrator` / `worker`), включается сообщением пользователя с `/aks` или «используй AKS» (hook `message.dispatch`) либо запасным инструментом `aks_mode_enter`. Для нового треда панель даёт тот же выбор режима/роли до первого сообщения; выбранный режим хранится как pending для проекта (`aks_thread_pending_state` / `aks_thread_pending_mode`) и один раз применяется hook'ом `message.dispatch` к первому треду, созданному после выбора, после чего очищается. Оркестратор сначала уточняет задачу через навык `grill-me` (если доступен): простая задача — максимум 3–5 вопросов, средняя — 5–8, сложная дробится; каждый вопрос с рекомендуемым дефолтом, факты ищутся самостоятельно. Затем `aks_project_status` → `aks_task_start` → DoR → RED/GREEN через worker-треды → отчёт → независимый verifier → `aks_task_done` → `aks_retro`. Запрещено запускать своих провайдерских субагентов и фоновые процессы: worker-треды создаются только через `aks_spawn_worker`.
-- **worker.** Дочерний BB-тред, созданный `aks_spawn_worker` (или новый тред, явно запущенный в режиме worker), с metadata `aksMode: "worker"`, `aksRole` (`test-writer`, `implementer`, `verifier`, `researcher`) и `aksTaskId`. `configure()` выдаёт роли только её инструменты и инструкции и явно помечает её как не-оркестратора: test-writer пишет и фиксирует падающий RED-тест, implementer делает GREEN и заполняет метрики/отчёт, verifier независимо вызывает `aks_task_verify` (без `aks_task_done` и правок кода), researcher читает проект/память/навыки. Self-verify отклоняется: идентификатор агента в AKS — это id треда BB, а assignee задачи хранит тред implementer.
+- **worker.** Дочерний BB-тред, созданный `aks_spawn_worker` (или новый тред, явно запущенный в режиме worker), с metadata `aksMode: "worker"`, `aksRole` (`test-writer`, `implementer`, `verifier`, `researcher`) и `aksTaskId`. `configure()` выдаёт роли только её инструменты и инструкции и явно помечает её как не-оркестратора: test-writer пишет и фиксирует падающий RED-тест, implementer делает GREEN и заполняет метрики/отчёт, verifier независимо вызывает `aks_task_verify` (без `aks_task_done`); его инструменты памяти read-only, а хост запускает его в read-only plan mode провайдера; researcher читает проект/память/навыки без прав записи. Self-verify отклоняется: идентификатор агента в AKS — это id треда BB, а assignee задачи хранит тред implementer.
 
 Панель AKS в composer показывает текущий режим треда или нового треда с явными кнопками `off` / `orchestrator` / `worker` и выбором роли worker, компактную карточку проекта (название, код, `quality.yml` и гейты TDD/DoR/DoD с пояснением) и кнопку **«Внедрить AKS в проект»**. Кнопка создаёт или дополняет `.ai/quality.yml` и документы проекта, синхронизирует проектные навыки и проверяет историю чатов проекта: выявляет повторяющиеся темы, сверяет их с существующими навыками и создаёт черновики недостающих проектных навыков. Активные задачи и worker-треды показываются в чатах BB и не дублируются в попапе; дефолты исполнителя worker задаются через `aks_worker_execution`. Полный регламент: [docs/aks-workflow.md](https://github.com/tikhomirov/aks/blob/main/docs/aks-workflow.md).
 
@@ -198,7 +198,7 @@ bb aks status
 
 Требования:
 
-- BB 0.52+ с Plugin SDK 0.6.313+.
+- BB 0.52+ с Plugin SDK 0.6.255+.
 - Node.js 22 или новее на узле памяти (host, выбранный для AKS).
 - Подключённый основной узел BB или явно указанный `memoryHostId`.
 
@@ -219,10 +219,10 @@ bb aks status
 | `aks_task_done` | Закрыть задачу через ворота TDD/DoD; блокирует незавершённую работу; идемпотентно по `operationId` и `expectedRevision` |
 | `aks_task_get`, `aks_task_list`, `aks_task_assign`, `aks_retro`, `aks_project_status` | Просмотр задач/здоровья проекта, назначение роли/треда, retro качества |
 | `aks_project_skills_sync` | Синхронизация каталога и реестра проектных навыков |
-| `aks_spawn_worker` | Запуск дочернего BB worker-треда с ролью, задачей и настройками исполнения через `bb.sdk.threads.spawn` |
+| `aks_spawn_worker` | Запуск дочернего BB worker-треда с ролью, задачей и заданными на хосте дефолтами исполнения через `bb.sdk.threads.spawn`; verifier/researcher принудительно в read-only plan mode |
 | `aks_worker_wait`, `aks_worker_output`, `aks_worker_send`, `aks_worker_list` | Ожидание, чтение вывода, сообщения и список worker-тредов (только orchestrator) |
 
-Состав инструментов динамический через `bb.agents.configure`: off получает только инструменты памяти, каждая роль worker — минимальный набор, а оркестрационные инструменты отказывают не-orchestrator тредам. Встроенный навык `aks-memory` даёт короткий протокол: искать до вопроса, сохранять только устойчивые подтверждённые знания, использовать стабильные ключи, писать по умолчанию в проект, переиспользовать `operationId` при повторе, перечитывать запись перед заменой, использовать `grill-me` до старта задач и не запускать провайдерских субагентов/фоновые процессы вместо BB worker-тредов.
+Состав инструментов динамический через `bb.agents.configure`: off получает только инструменты памяти, каждая роль worker — минимальный набор, а оркестрационные инструменты отказывают не-orchestrator тредам. Права ролей дополнительно проверяются на хосте: `aks_remember` недоступен verifier/researcher, права и provider/model задаются метаданными хоста (`aks_worker_execution`), а не аргументами модели, а verifier/researcher требуют провайдера с read-only plan mode. Встроенный навык `aks-memory` даёт короткий протокол: искать до вопроса, сохранять только устойчивые подтверждённые знания, использовать стабильные ключи, писать по умолчанию в проект, переиспользовать `operationId` при повторе, перечитывать запись перед заменой, использовать `grill-me` до старта задач и не запускать провайдерских субагентов/фоновые процессы вместо BB worker-тредов.
 
 ## CLI
 

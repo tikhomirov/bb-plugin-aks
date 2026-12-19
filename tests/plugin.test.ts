@@ -26,6 +26,7 @@ async function setup(options: {
   threadEnvironmentId?: string | null;
   environmentPaths?: Record<string, string>;
   threadMetadata?: Record<string, Record<string, unknown>>;
+  providers?: unknown[];
   threads?: {
     get?: (args: any) => unknown;
     list?: (args: any) => unknown;
@@ -84,6 +85,22 @@ async function setup(options: {
       subscribe: ({ event, callback }: { event: string; callback: (event: unknown) => void }) => {
         realtimeSubscriptions.push({ event, callback });
         return () => {};
+      },
+      providers: {
+        list: async () => options.providers ?? [
+          ...["provider_default", "claude", "codex", "current-provider"].map((id) => ({
+            id,
+            available: true,
+            capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+            composerActions: [{ kind: "plan", command: { trigger: "/", name: "plan", trailingText: " " } }],
+          })),
+          {
+            id: "acp-opencode",
+            available: true,
+            capabilities: { permissionModes: ["accept-edits", "full"] },
+            composerActions: [],
+          },
+        ],
       },
       plugins: {
         list: async () => ({ plugins }),
@@ -1863,6 +1880,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(verifierTools).not.toContain("aks_task_done");
     expect(verifierTools).not.toContain("aks_task_record_test");
     expect(verifierTools).not.toContain("aks_task_start");
+    expect(verifierTools).not.toContain("aks_remember");
     expect(verifier.instructions).toMatch(/fail=true/);
 
     const researcher = await ctx.harness.behavior.resolveAgentConfiguration(
@@ -1872,6 +1890,14 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(researcherTools).toEqual(expect.arrayContaining(["aks_recall", "aks_skills", "aks_project_status"]));
     expect(researcherTools).not.toContain("aks_task_start");
     expect(researcherTools).not.toContain("aks_task_verify");
+    expect(researcherTools).not.toContain("aks_remember");
+
+    ctx.setThreadMode("thr_verifier_direct", "worker", { aksRole: "verifier", aksTaskId: "MOD-1" });
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_remember",
+      { text: "verifier must not write memory", key: "verifier.blocked" },
+      { projectId: "proj_mode", threadId: "thr_verifier_direct" },
+    )).rejects.toThrow(/not available/i);
 
     // RPC toggles mode and persists metadata.
     const on = await ctx.harness.behavior.callRpc("aks_thread_mode", {
@@ -2055,14 +2081,22 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(String(started)).toContain("ORC-1");
     expect(String(started)).toContain("role=orchestrator");
 
+    // Host execution defaults are chosen on the host (RPC from the UI);
+    // model arguments supplied by the orchestrator agent are ignored.
+    await ctx.harness.behavior.callRpc("aks_worker_execution", {
+      threadId: "thr_orch",
+      providerId: "claude",
+      model: "sonnet",
+      reasoningLevel: "high",
+    });
     const spawnedText = await ctx.harness.behavior.callAgentTool(
       "aks_spawn_worker",
       {
         taskId: "ORC-1",
         role: "implementer",
-        providerId: "claude",
-        model: "sonnet",
-        reasoningLevel: "high",
+        providerId: "ignored-provider",
+        model: "ignored-model",
+        reasoningLevel: "ignored",
         title: "Implement ORC-1",
         prompt: "Keep RED/GREEN evidence.",
       },
@@ -2077,7 +2111,10 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       providerId: "claude",
       model: "sonnet",
       reasoningLevel: "high",
-      executionSource: "selected",
+      permissionMode: "accept-edits",
+      readOnlyCode: false,
+      readOnlyMemory: false,
+      executionSource: "host",
     });
     const spawnCalls = ctx.harness.inspection.sdk.callsTo("threads.spawn");
     expect(spawnCalls).toHaveLength(1);
@@ -2089,6 +2126,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       providerId: "claude",
       model: "sonnet",
       reasoningLevel: "high",
+      permissionMode: "accept-edits",
       title: "Implement ORC-1",
       parentNotifications: "auto",
       pluginMetadata: { aksMode: "worker", aksRole: "implementer", aksTaskId: "ORC-1" },
@@ -2105,7 +2143,8 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(String(taskAfterAssign)).toContain("role=implementer");
     expect(String(taskAfterAssign)).toContain("assignee=thr_worker_1");
 
-    // Verifier spawn: no execution override when defaults are unset; assignee stays the implementer.
+    // Verifier spawn: inherits host execution defaults, is forced into the
+    // provider's read-only plan mode and keeps the implementer as assignee.
     const verifierText = await ctx.harness.behavior.callAgentTool(
       "aks_spawn_worker",
       { taskId: "ORC-1", role: "verifier" },
@@ -2115,14 +2154,24 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(verifierSpawn).toMatchObject({
       threadId: "thr_worker_2",
       role: "verifier",
-      providerId: null,
-      model: null,
-      executionSource: "bb-default",
+      providerId: "claude",
+      model: "sonnet",
+      readOnlyCode: true,
+      readOnlyMemory: true,
+      executionSource: "host",
     });
     const verifierSpawnArgs = ctx.harness.inspection.sdk.callsTo("threads.spawn")[1]![0] as Record<string, any>;
-    expect(verifierSpawnArgs).not.toHaveProperty("providerId");
-    expect(verifierSpawnArgs).not.toHaveProperty("model");
-    expect(verifierSpawnArgs).not.toHaveProperty("reasoningLevel");
+    expect(verifierSpawnArgs).toMatchObject({
+      providerId: "claude",
+      model: "sonnet",
+      reasoningLevel: "high",
+      permissionMode: "accept-edits",
+    });
+    expect(verifierSpawnArgs.prompt).toBeUndefined();
+    expect(Array.isArray(verifierSpawnArgs.input)).toBe(true);
+    const planInput = verifierSpawnArgs.input[0] as Record<string, any>;
+    expect(planInput.text.startsWith("/plan ")).toBe(true);
+    expect(planInput.mentions[0].resource).toMatchObject({ kind: "command", name: "plan", origin: "builtin" });
     const taskAfterVerifyAssign = await ctx.harness.behavior.callAgentTool("aks_task_get", { taskId: "ORC-1" }, context);
     expect(String(taskAfterVerifyAssign)).toContain("role=verifier");
     expect(String(taskAfterVerifyAssign)).toContain("assignee=thr_worker_1");
@@ -2158,7 +2207,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       model: "gpt-5",
       reasoningLevel: "high",
       serviceTier: "fast",
-      executionSource: "selected",
+      executionSource: "host",
     });
     const writerArgs = ctx.harness.inspection.sdk.callsTo("threads.spawn")[2]![0] as Record<string, any>;
     expect(writerArgs).toMatchObject({
@@ -2255,5 +2304,66 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       { threadId: "thr_slow", timeoutMs: 100 },
       { projectId: "proj_default", threadId: "thr_timeout" },
     )).rejects.toThrow(/did not finish within 100 ms.*aks_worker_output/);
+  });
+});
+
+describe("AKS task scope metadata regression", () => {
+  it("isolates task-scope memory for two worker threads in one project", async () => {
+    const ctx = await setup({
+      threadMetadata: {
+        thr_a: { aksMode: "worker", aksRole: "implementer", aksTaskId: "MEM-1" },
+        thr_b: { aksMode: "worker", aksRole: "implementer", aksTaskId: "MEM-2" },
+      },
+    });
+    const a = { projectId: "proj_same", threadId: "thr_a" };
+    const b = { projectId: "proj_same", threadId: "thr_b" };
+    await ctx.harness.behavior.callAgentTool("aks_remember", {
+      text: "aurorawidget alpha", key: "shared.fixture", scope: "task",
+    }, a);
+    await ctx.harness.behavior.callAgentTool("aks_remember", {
+      text: "aurorawidget beta", key: "shared.fixture", scope: "task",
+    }, b);
+    const recalled = await ctx.harness.behavior.callAgentTool("aks_recall", {
+      query: "aurorawidget", scope: "task",
+    }, b);
+    expect(String(recalled)).toContain("aurorawidget beta");
+    expect(String(recalled)).not.toContain("aurorawidget alpha");
+  });
+
+  it("refuses to spawn a read-only verifier on a provider without plan mode", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-readonly-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "readonly");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_ro", name: "Readonly BB", sources: [{ path: workspace }] }],
+      providers: [{ id: "plain-provider", available: true, capabilities: { permissionModes: ["full"] }, composerActions: [] }],
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => ({
+          id: threadId,
+          projectId: "proj_ro",
+          environmentId: null,
+          providerId: "plain-provider",
+          title: `Thread ${threadId}`,
+          status: "idle",
+          parentThreadId: null,
+        }),
+      },
+    });
+    ctx.setThreadMode("thr_ro", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_ro", name: "Readonly", path: workspace, code: "ROV" });
+    const context = { projectId: "proj_ro", threadId: "thr_ro" };
+    const started = await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Read-only verifier", kind: "docs", operationId: "ro-start" },
+      context,
+    );
+    expect(String(started)).toContain("ROV-1");
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ROV-1", role: "verifier", permissionMode: "full" },
+      context,
+    )).rejects.toThrow(/read-only.*plan mode/i);
+    expect(ctx.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
   });
 });

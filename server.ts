@@ -1387,7 +1387,8 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   // --- AKS thread modes, roles and per-mode tool sets. ---
-  const MEMORY_CORE_TOOLS = ["aks_recall", "aks_remember", "aks_get", "aks_history"] as const;
+  const MEMORY_READ_TOOLS = ["aks_recall", "aks_get", "aks_history"] as const;
+  const MEMORY_CORE_TOOLS = [...MEMORY_READ_TOOLS, "aks_remember"] as const;
   const ALL_MEMORY_TOOLS = [...MEMORY_CORE_TOOLS, "aks_skills"] as const;
   type WorkerExecution = {
     providerId?: string;
@@ -1423,12 +1424,32 @@ export default async function plugin(bb: BbPluginApi) {
       "aks_task_metrics", "aks_task_check", "aks_task_report",
     ],
     verifier: [
-      ...ALL_MEMORY_TOOLS, "aks_project_status", "aks_task_get", "aks_tdd_status", "aks_task_verify",
+      ...MEMORY_READ_TOOLS, "aks_skills", "aks_project_status", "aks_task_get", "aks_task_list",
+      "aks_tdd_status", "aks_task_verify",
     ],
     researcher: [
-      ...ALL_MEMORY_TOOLS, "aks_project_status",
+      ...MEMORY_READ_TOOLS, "aks_skills", "aks_project_status",
     ],
   };
+
+  // Host-side worker policy: roles and their limits are decided here, not by
+  // prompt text or by arguments the orchestrator model supplies.
+  const WORKER_POLICIES: Record<WorkerRole, {
+    readOnlyCode: boolean;
+    readOnlyMemory: boolean;
+    permissionMode: "accept-edits";
+  }> = {
+    "test-writer": { readOnlyCode: false, readOnlyMemory: false, permissionMode: "accept-edits" },
+    implementer: { readOnlyCode: false, readOnlyMemory: false, permissionMode: "accept-edits" },
+    verifier: { readOnlyCode: true, readOnlyMemory: true, permissionMode: "accept-edits" },
+    researcher: { readOnlyCode: true, readOnlyMemory: true, permissionMode: "accept-edits" },
+  };
+
+  function toolCallId(ctx: PluginAgentToolContext): string {
+    // SDK 0.6.255 and earlier do not expose callId on the tool context.
+    const callId = (ctx as { callId?: unknown }).callId;
+    return typeof callId === "string" && callId.trim() ? callId.trim() : randomUUID();
+  }
 
   function parseThreadMetadata(meta: Record<string, unknown>): ThreadModeState {
     const rawMode = meta.aksMode;
@@ -2143,11 +2164,9 @@ export default async function plugin(bb: BbPluginApi) {
     if (!config.serverId) throw new Error("BB server identity is unavailable");
     const threadId = context.threadId ?? undefined;
     const workspacePath = await threadWorkspacePath(threadId);
-    let taskId = context.taskId;
-    if (!taskId && threadId && String((request.input as Record<string, unknown> | undefined)?.scope ?? "").split(",").includes("task")) {
-      const metadata = await bb.sdk.threads.getPluginMetadata({ threadId }) as Record<string, unknown>;
-      if (typeof metadata.taskId === "string" && metadata.taskId.trim()) taskId = metadata.taskId;
-    }
+    const state = threadId ? await currentThreadState(threadId) : null;
+    const taskId = context.taskId ?? state?.taskId ?? undefined;
+    const role = state?.mode === "worker" && state.role ? state.role : undefined;
     const response = await host.call(
       "knowledge",
       {
@@ -2165,6 +2184,7 @@ export default async function plugin(bb: BbPluginApi) {
           workspacePath,
           threadId,
           taskId,
+          role,
         }),
       } as never,
       {
@@ -2725,6 +2745,7 @@ export default async function plugin(bb: BbPluginApi) {
       includeProposed: z.boolean().optional(),
     }),
     async execute(input, ctx) {
+      await ensureToolAllowed("aks_recall", ctx);
       const result = await knowledge(
         { operation: "recall", input: omitUndefined(input) },
         ctx,
@@ -2755,11 +2776,12 @@ export default async function plugin(bb: BbPluginApi) {
       expires: z.union([z.string().max(100), z.number()]).optional(),
     }),
     async execute(input, ctx) {
+      await ensureToolAllowed("aks_remember", ctx);
       const { operationId, ...rest } = input;
       const result = await knowledge(
         {
           operation: "remember",
-          input: omitUndefined({ ...rest, operationId: operationId ?? ctx.callId }),
+          input: omitUndefined({ ...rest, operationId: operationId ?? toolCallId(ctx) }),
         },
         ctx,
       ) as Record<string, unknown>;
@@ -2772,6 +2794,7 @@ export default async function plugin(bb: BbPluginApi) {
     description: "Read one AKS memory record in full by id (for example m_12).",
     parameters: z.object({ id: z.string().trim().min(1).max(100) }),
     async execute({ id }, ctx) {
+      await ensureToolAllowed("aks_get", ctx);
       const result = await knowledge({ operation: "get", input: { id } }, ctx) as Record<string, unknown> | null;
       if (!result) return "Memory not found or not visible in this project context.";
       return formatMemory(result);
@@ -2793,6 +2816,7 @@ export default async function plugin(bb: BbPluginApi) {
       days: z.number().int().min(1).max(36_500).optional(),
     }),
     async execute(input, ctx) {
+      await ensureToolAllowed("aks_history", ctx);
       return historyTool(input, ctx);
     },
   });
@@ -2828,6 +2852,7 @@ export default async function plugin(bb: BbPluginApi) {
       body: z.string().trim().min(1).max(8000).optional(),
     }),
     async execute(input, ctx) {
+      await ensureToolAllowed("aks_skills", ctx);
       const state = await currentThreadState(ctx.threadId);
       if (input.action === "list" || input.action === "search") {
         const query = (input.query ?? "").trim().toLowerCase();
@@ -2925,7 +2950,7 @@ export default async function plugin(bb: BbPluginApi) {
           throw new Error("Project context is required to create a project skill draft. Open a thread in a project.");
         }
         const canDraft = state.mode === "orchestrator"
-          || (state.mode === "worker" && ["test-writer", "implementer", "researcher"].includes(state.role ?? ""));
+          || (state.mode === "worker" && ["test-writer", "implementer"].includes(state.role ?? ""));
         if (!canDraft) {
           throw new Error(`AKS mode ${state.mode}${state.role ? `/${state.role}` : ""} cannot create project skill drafts; drafts are created by the orchestrator or writers.`);
         }
@@ -3193,7 +3218,7 @@ export default async function plugin(bb: BbPluginApi) {
       const result = await knowledge(
         {
           operation: "task_done",
-          input: omitUndefined({ ...rest, operationId: operationId ?? ctx.callId }),
+          input: omitUndefined({ ...rest, operationId: operationId ?? toolCallId(ctx) }),
         },
         ctx,
       ) as { task?: { id?: string; status?: string; score?: number | null; description?: string } };
@@ -3251,7 +3276,7 @@ export default async function plugin(bb: BbPluginApi) {
         operation: "task_start",
         input: omitUndefined({
           ...rest,
-          operationId: operationId ?? ctx.callId,
+          operationId: operationId ?? toolCallId(ctx),
           expectedRevision: input.expectedRevision,
         }),
       }, ctx);
@@ -3293,7 +3318,7 @@ export default async function plugin(bb: BbPluginApi) {
       const { operationId, ...rest } = input;
       const result = await knowledge({
         operation: "task_set_dor",
-        input: omitUndefined({ ...rest, operationId: operationId ?? ctx.callId }),
+        input: omitUndefined({ ...rest, operationId: operationId ?? toolCallId(ctx) }),
       }, ctx);
       return formatTaskDetail(result);
     },
@@ -3321,7 +3346,7 @@ export default async function plugin(bb: BbPluginApi) {
         operation: "task_record_test",
         input: omitUndefined({
           ...rest,
-          operationId: operationId ?? ctx.callId,
+          operationId: operationId ?? toolCallId(ctx),
           expectedRevision: input.expectedRevision,
         }),
       }, ctx) as unknown;
@@ -3354,7 +3379,7 @@ export default async function plugin(bb: BbPluginApi) {
         operation: "task_check",
         input: omitUndefined({
           ...rest,
-          operationId: operationId ?? ctx.callId,
+          operationId: operationId ?? toolCallId(ctx),
           expectedRevision: input.expectedRevision,
         }),
       }, ctx) as unknown;
@@ -3385,7 +3410,7 @@ export default async function plugin(bb: BbPluginApi) {
         operation: "task_repair",
         input: omitUndefined({
           ...rest,
-          operationId: operationId ?? ctx.callId,
+          operationId: operationId ?? toolCallId(ctx),
           expectedRevision: input.expectedRevision,
         }),
       }, ctx);
@@ -3412,7 +3437,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (input.coveragePercent === undefined && input.mutationScore === undefined) {
         throw new Error("Pass coveragePercent and/or mutationScore to aks_task_metrics.");
       }
-      const baseOperationId = input.operationId ?? ctx.callId;
+      const baseOperationId = input.operationId ?? toolCallId(ctx);
       const both = input.coveragePercent !== undefined && input.mutationScore !== undefined;
       const lines: string[] = [];
       let revision = input.expectedRevision;
@@ -3475,7 +3500,7 @@ export default async function plugin(bb: BbPluginApi) {
         input: omitUndefined({
           ...rest,
           role: "verifier",
-          operationId: operationId ?? ctx.callId,
+          operationId: operationId ?? toolCallId(ctx),
           expectedRevision: input.expectedRevision,
         }),
       }, ctx);
@@ -3501,7 +3526,7 @@ export default async function plugin(bb: BbPluginApi) {
       const { operationId, ...rest } = input;
       const result = await knowledge({
         operation: "task_unblock",
-        input: omitUndefined({ ...rest, operationId: operationId ?? ctx.callId }),
+        input: omitUndefined({ ...rest, operationId: operationId ?? toolCallId(ctx) }),
       }, ctx);
       return formatTaskDetail(result);
     },
@@ -3525,7 +3550,7 @@ export default async function plugin(bb: BbPluginApi) {
       const { operationId, ...rest } = input;
       const result = await knowledge({
         operation: "task_reopen",
-        input: omitUndefined({ ...rest, operationId: operationId ?? ctx.callId }),
+        input: omitUndefined({ ...rest, operationId: operationId ?? toolCallId(ctx) }),
       }, ctx);
       const task = taskRecordOf(result);
       if (typeof task.id === "string" && task.id) {
@@ -3554,7 +3579,7 @@ export default async function plugin(bb: BbPluginApi) {
       const { operationId, ...rest } = input;
       const result = await knowledge({
         operation: "task_report",
-        input: omitUndefined({ ...rest, operationId: operationId ?? ctx.callId }),
+        input: omitUndefined({ ...rest, operationId: operationId ?? toolCallId(ctx) }),
       }, ctx) as Record<string, unknown>;
       return bounded([
         `Report ${String(result.relative ?? result.file ?? input.taskId)}: ${String(result.action ?? "kept")}${result.dryRun ? " (dry run)" : ""}`,
@@ -3678,7 +3703,7 @@ export default async function plugin(bb: BbPluginApi) {
         operation: "task_assign",
         input: omitUndefined({
           ...rest,
-          operationId: operationId ?? ctx.callId,
+          operationId: operationId ?? toolCallId(ctx),
           expectedRevision: input.expectedRevision,
         }),
       }, ctx);
@@ -3746,20 +3771,59 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  async function providerInfoFor(providerId: string | undefined): Promise<Record<string, unknown> | null> {
+    if (!providerId) return null;
+    try {
+      const providers = await bb.sdk.providers.list() as unknown as Array<Record<string, unknown>>;
+      if (!Array.isArray(providers)) return null;
+      return providers.map((entry) => asRecord(entry)).find((entry) => entry.id === providerId) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function readOnlyModeForProvider(providerId: string | undefined): Promise<"plan-command" | "opencode-session" | null> {
+    if (!providerId) return null;
+    if (providerId === "acp-opencode") return "opencode-session";
+    const provider = await providerInfoFor(providerId);
+    if (!provider) return null;
+    const actions = Array.isArray(provider.composerActions) ? provider.composerActions : [];
+    const supportsPlan = actions.some((entry) => {
+      const action = asRecord(entry);
+      return action.kind === "plan";
+    });
+    return supportsPlan ? "plan-command" : null;
+  }
+
+  function planCommandInput(promptText: string): Array<Record<string, unknown>> {
+    return [{
+      type: "text",
+      text: `/plan ${promptText}`,
+      mentions: [{
+        start: 0,
+        end: "/plan".length,
+        resource: {
+          kind: "command",
+          trigger: "/",
+          name: "plan",
+          source: "command",
+          origin: "builtin",
+          label: "plan",
+          argumentHint: null,
+        },
+      }],
+    }];
+  }
+
   registerAgentTool({
     name: "aks_spawn_worker",
-    description: "Spawn an AKS worker in a child BB thread for a task role (test-writer, implementer, verifier, researcher). Uses BB threads.spawn with parent link, worktree/environment reuse, selected execution (provider/model/reasoning level) and AKS worker metadata. Orchestrator mode only.",
+    description: "Spawn an AKS worker in a child BB thread for a task role (test-writer, implementer, verifier, researcher). Uses BB threads.spawn with parent link, worktree/environment reuse, host-configured execution defaults (aks_worker_execution) and AKS worker metadata. Verifier/researcher run with host-enforced read-only plan mode when the provider supports it. Orchestrator mode only.",
     presentation: {
       label: { pending: "Spawning AKS worker", completed: "Spawned AKS worker" },
     },
     parameters: z.object({
       taskId: z.string().trim().min(1).max(100),
       role: z.enum(WORKER_ROLES),
-      providerId: z.string().trim().min(1).max(200).optional(),
-      model: z.string().trim().min(1).max(300).optional(),
-      reasoningLevel: z.string().trim().min(1).max(80).optional(),
-      serviceTier: z.string().trim().min(1).max(80).optional(),
-      permissionMode: z.enum(["accept-edits", "auto", "full"]).optional(),
       title: z.string().trim().min(1).max(200).optional(),
       prompt: z.string().trim().max(8000).optional(),
     }),
@@ -3767,12 +3831,13 @@ export default async function plugin(bb: BbPluginApi) {
       await ensureToolAllowed("aks_spawn_worker", ctx);
       const meta = await readThreadMetadata(ctx.threadId);
       const saved = parseExecution(meta.aksWorkerExecution) ?? {};
+      const policy = WORKER_POLICIES[input.role];
       const execution: WorkerExecution & { permissionMode?: string } = {
-        providerId: input.providerId ?? saved.providerId,
-        model: input.model ?? saved.model,
-        reasoningLevel: input.reasoningLevel ?? saved.reasoningLevel,
-        serviceTier: input.serviceTier ?? saved.serviceTier,
-        permissionMode: input.permissionMode,
+        providerId: saved.providerId,
+        model: saved.model,
+        reasoningLevel: saved.reasoningLevel,
+        serviceTier: saved.serviceTier,
+        permissionMode: policy.permissionMode,
       };
       let currentThread: Record<string, unknown> = {};
       try {
@@ -3801,7 +3866,7 @@ export default async function plugin(bb: BbPluginApi) {
       const duties: Record<WorkerRole, string> = {
         "test-writer": "напиши только падающий RED-тест, не меняй production-код; зафиксируй тест через aks_task_record_test status=failing; отчитайся именем теста, командой и выводом падения.",
         implementer: "реализуй минимальное изменение под RED-тест; зафиксируй passing через aks_task_record_test, метрики через aks_task_metrics и отчёт через aks_task_report; заполни Reports/<ID>.md с RED/GREEN; не вызывай aks_task_verify и aks_task_done.",
-        verifier: "независимо проверь задачу: aks_task_get, aks_tdd_status, тесты, отчёт и diff; при нехватке доказательств вызови aks_task_verify с fail=true и note, иначе pass; не правь код и не вызывай aks_task_done; ты должен быть другим тредом, чем assignee.",
+        verifier: "независимо проверь задачу: aks_task_get, aks_tdd_status, тесты, отчёт и diff; при нехватке доказательств вызови aks_task_verify с fail=true и note, иначе pass; не правь код и не вызывай aks_task_done; ты должен быть другим тредом, чем assignee. Память и код для тебя read-only, единственная запись — aks_task_verify.",
         researcher: "исследуй проект в режиме только чтения через aks_project_status, память и навыки; не меняй код, задачи и навыки; верни проверенные факты, риски и рекомендации.",
       };
       const title = input.title?.trim() || `${input.taskId} · ${input.role}`;
@@ -3819,16 +3884,37 @@ export default async function plugin(bb: BbPluginApi) {
         `Доступные инструменты AKS: ${WORKER_TOOL_SETS[input.role].join(", ")}. Вызывай их как native tools BB, не через shell.`,
         "Проектные навыки: проверь их через aks_skills action=list/search/get (проектные навыки приоритетны; глобальные навыки read-only и управляются человеком).",
         "Запрещено: запускать своих провайдерских субагентов, фоновые процессы, shell `bb thread spawn`; вызывать инструменты вне своей роли; менять глобальные навыки.",
+        policy.readOnlyMemory ? "Память и код для этой роли read-only; запись вердикта выполняется только через aks_task_verify." : "",
         input.prompt ? `Дополнительное задание оркестратора: ${input.prompt}` : "",
         `В конце дай краткий отчёт: что сделано, какие проверки запущены, результат и путь к отчёту (если применимо). Task ID: ${input.taskId}.`,
       ].filter(Boolean).join("\n\n");
+
+      const providerId = execution.providerId
+        ?? (typeof currentThread.providerId === "string" && currentThread.providerId ? currentThread.providerId : undefined)
+        ?? (await currentExecutionFor(ctx.threadId))?.providerId;
+      const providerInfo = await providerInfoFor(providerId);
+      const modes = providerInfo && Array.isArray(asRecord(providerInfo.capabilities).permissionModes)
+        ? (asRecord(providerInfo.capabilities).permissionModes as unknown[]).map(String)
+        : null;
+      // Host policy chooses the permission mode; agent-supplied values are ignored.
+      const spawnPermissionMode = modes === null || modes.includes(policy.permissionMode)
+        ? policy.permissionMode
+        : undefined;
+      let readOnlyMode: "plan-command" | "opencode-session" | null = null;
+      if (policy.readOnlyCode) {
+        readOnlyMode = await readOnlyModeForProvider(providerId);
+        if (!readOnlyMode) {
+          throw new Error(
+            `AKS role ${input.role} is read-only for code and memory, but provider ${providerId ?? "unknown"} exposes no read-only plan mode. Choose a plan-capable provider on the host (for example Claude Code or Codex) and retry.`,
+          );
+        }
+      }
 
       const spawnArgs: Record<string, unknown> = {
         projectId: ctx.projectId,
         environment,
         parentThreadId: ctx.threadId,
         title,
-        prompt,
         pluginMetadata: {
           aksMode: "worker",
           aksRole: input.role,
@@ -3836,8 +3922,15 @@ export default async function plugin(bb: BbPluginApi) {
         },
         parentNotifications: "auto",
       };
-      for (const key of ["providerId", "model", "reasoningLevel", "serviceTier", "permissionMode"] as const) {
+      for (const key of ["providerId", "model", "reasoningLevel", "serviceTier"] as const) {
         if (execution[key]) spawnArgs[key] = execution[key];
+      }
+      if (spawnPermissionMode) spawnArgs.permissionMode = spawnPermissionMode;
+      if (readOnlyMode === "plan-command") {
+        spawnArgs.input = planCommandInput(prompt);
+      } else {
+        spawnArgs.prompt = prompt;
+        if (readOnlyMode === "opencode-session") spawnArgs.sessionOptions = { mode: "plan" };
       }
       const spawned = asRecord(await bb.sdk.threads.spawn(spawnArgs as never));
       const threadId = typeof spawned.id === "string"
@@ -3879,12 +3972,14 @@ export default async function plugin(bb: BbPluginApi) {
       return bounded(JSON.stringify({
         threadId,
         title,
-        providerId: execution.providerId ?? null,
+        providerId: execution.providerId ?? providerId ?? null,
         model: execution.model ?? null,
         reasoningLevel: execution.reasoningLevel ?? null,
         serviceTier: execution.serviceTier ?? null,
-        permissionMode: execution.permissionMode ?? null,
-        executionSource: execution.providerId || execution.model ? "selected" : "bb-default",
+        permissionMode: spawnPermissionMode ?? null,
+        readOnlyCode: policy.readOnlyCode,
+        readOnlyMemory: policy.readOnlyMemory,
+        executionSource: execution.providerId || execution.model ? "host" : "bb-default",
         role: input.role,
         taskId: input.taskId,
         parentThreadId: ctx.threadId,

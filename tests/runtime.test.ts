@@ -66,6 +66,25 @@ describe("managed AKS on a clean machine", () => {
     expect(node).toBeTruthy();
     expect(typeof node?.updated_at).toBe("number");
   });
+  it("host role policy makes verifier memory read-only while allowing reads and the verdict", async () => {
+    const config = await fixture();
+    const base = { serverId: "server", externalProjectId: "verifier-project", projectName: "Verifier", threadId: "thread-verifier" };
+    await runKnowledge(config, {
+      ...base, operation: "remember", input: { text: "Implementer fact", key: "fact" },
+    });
+    await expect(runKnowledge(config, {
+      ...base, role: "verifier", operation: "remember", input: { text: "Verifier write", key: "fact" },
+    })).rejects.toThrow(/read-only.*remember/i);
+    await expect(runKnowledge(config, {
+      ...base, role: "verifier", operation: "forget", input: { id: "m_1", expectedRevision: 1 },
+    })).rejects.toThrow(/read-only.*forget/i);
+    expect(JSON.stringify(await runKnowledge(config, {
+      ...base, role: "verifier", operation: "recall", input: { query: "Implementer" },
+    }))).toContain("Implementer fact");
+    await expect(runKnowledge(config, {
+      ...base, role: "researcher", operation: "remember", input: { text: "Researcher write", key: "fact" },
+    })).rejects.toThrow(/read-only/i);
+  });
   it("reports missing Node instead of silently opening another storage", async () => {
     const config = await fixture();
     await expect(runKnowledge({ ...config, node: "/not-installed/node" }, {

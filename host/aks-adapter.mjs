@@ -27,6 +27,42 @@ import {
   unblockTask,
 } from './src/aks/tasks.mjs';
 
+// Host-side worker role policy. BB thread metadata is trusted host context;
+// model arguments never carry a role. Verifier/researcher are read-only for
+// memory and only the separate verification call writes a verdict.
+const ROLE_READ_OPERATIONS = [
+  'status', 'dashboard', 'graph', 'semantic_status',
+  'recall', 'get', 'history', 'project_status', 'tdd_status',
+  'task_get', 'task_list', 'retro',
+  'skills_list', 'skills_search', 'skills_get',
+  'project_skills_list', 'project_skill_get',
+];
+const ROLE_OPERATION_POLICY = {
+  'test-writer': new Set([
+    ...ROLE_READ_OPERATIONS,
+    'remember', 'forget', 'task_record_test', 'project_skill_draft',
+  ]),
+  implementer: new Set([
+    ...ROLE_READ_OPERATIONS,
+    'remember', 'forget', 'task_record_test', 'task_coverage', 'task_mutation',
+    'task_check', 'task_report', 'project_skill_draft',
+  ]),
+  verifier: new Set([...ROLE_READ_OPERATIONS, 'task_verify']),
+  researcher: new Set([...ROLE_READ_OPERATIONS]),
+};
+
+function assertRoleAllowsOperation(role, operation) {
+  if (!role) return;
+  const allowed = ROLE_OPERATION_POLICY[role];
+  if (!allowed) return;
+  if (allowed.has(operation)) return;
+  const readOnly = role === 'verifier' || role === 'researcher';
+  const message = readOnly
+    ? `AKS role ${role} is read-only for code and memory; operation ${operation} is not allowed`
+    : `AKS role ${role} is not allowed to perform operation ${operation}`;
+  throw new Error(message + (role === 'verifier' ? '; use aks_task_verify for the verdict.' : '.'));
+}
+
 async function readStdin() {
   const chunks = [];
   let bytes = 0;
@@ -2148,6 +2184,7 @@ function callTaskOperation(store, db, context, operation, input) {
 
 try {
   const request = JSON.parse(await readStdin());
+  assertRoleAllowsOperation(request.role, request.operation);
   store = createKnowledgeStore({ home: request.home || undefined });
   const context = {
     source: 'bb-plugin',
