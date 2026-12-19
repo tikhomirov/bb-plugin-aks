@@ -35,12 +35,16 @@ AKS is opt-in per BB thread:
   (`aks_task_run`) happen only in workers.
 - **worker**: a child BB thread created by the orchestrator via
   `aks_spawn_worker`, or a new thread explicitly started in worker mode from
-  the AKS panel, with roles `test-writer`, `implementer`, `verifier`,
-  `researcher` and metadata `aksMode`, `aksRole`, `aksTaskId`. Each role gets
-  only its own tools and instructions and is not the orchestrator. Verifier
-  and researcher are read-only for memory, and the host spawns them in the
-  provider's read-only plan mode; verifier writes only the verdict through
-  `aks_task_verify`. Do not spawn workers or subagents from a worker thread.
+  the AKS panel, with roles `strategist`, `planner`, `test-writer`,
+  `implementer`, `verifier`, `researcher` and metadata `aksMode`, `aksRole`,
+  `aksTaskId` (task id is optional for strategist/planner). Each role gets
+  only its own tools and instructions and is not the orchestrator. Strategist
+  owns direction, value, strategy, decisions and strategy cycles; planner
+  turns strategy into plans and task breakdown with DoR. Verifier and
+  researcher are read-only for memory; strategist, planner, verifier and
+  researcher run in the provider's read-only plan mode, and verifier writes
+  only the verdict through `aks_task_verify`. Do not spawn workers or
+  subagents from a worker thread.
 
 For a new thread the AKS panel lets you choose the mode/role before the first
 message; each composer choice is a separate pending intent claimed atomically
@@ -97,6 +101,17 @@ mode/role):
   explicit unblock/reopen with a note.
 - `aks_task_get`, `aks_task_list`, `aks_retro` — inspect tasks and quality
   retrospective.
+- `aks_strategy` — create/list/read product strategies (vision, value,
+  differentiation, goals, metrics, guardrails).
+- `aks_plan` — create/list/read plans linked to a strategy (goal, scope,
+  assumptions, risks, rollback).
+- `aks_cycle` — start/close/list/get/status development cycles with
+  hypothesis, baseline, evaluation, verdict, metrics delta, guardrail
+  violations and the stop rule. Check `action: "status"` before another cycle
+  and stop when it recommends `stop` or guardrails regress.
+- `aks_decision` — create/list/resolve/reopen decisions with options and
+  rationale. Open **blocking** decisions block task start/unblock until
+  resolved, and the task error names the decision id and resolve command.
 - `aks_task_done` — close a task only after TDD/DoR/DoD gates pass. A failing
   gate returns an error listing unmet checks; retries are idempotent with
   `operationId` and guarded by `expectedRevision`. Only the orchestrator closes
@@ -104,13 +119,35 @@ mode/role):
 - `aks_project_skills_sync` — sync `<project>/.agents/skills` with the project
   skill registry, removing old symlinks to global skills and registering real
   project directories.
-- `aks_spawn_worker` — spawn a BB worker thread for a task role with parent
-  link, environment reuse, host-configured provider/model/reasoning defaults
-  (`aks_worker_execution`) and AKS metadata (orchestrator only). Agent-supplied
-  model/permission arguments are ignored; verifier/researcher require a
-  provider with read-only plan mode.
+- `aks_spawn_worker` — spawn a BB worker thread for a role (`strategist`,
+  `planner`, `test-writer`, `implementer`, `verifier`, `researcher`) with
+  parent link, environment reuse, host-configured provider/model/reasoning
+  defaults (`aks_worker_execution`) and AKS metadata (orchestrator only).
+  Agent-supplied model/permission arguments are ignored; strategist, planner,
+  verifier and researcher require a provider with read-only plan mode.
 - `aks_worker_wait`, `aks_worker_output`, `aks_worker_send`, `aks_worker_list` —
   wait for, read, message and list child worker threads (orchestrator only).
+
+## Strategy and development cycles
+
+For direction or multi-cycle work, use the strategy loop before/around the
+task cycle:
+
+1. `aks_strategy` (`action: "create"`) — vision, value, differentiation,
+   measurable goals, metrics and guardrails. Compare options and record
+   important choices with `aks_decision` (mark `blocking: true` when work must
+   wait for the decision).
+2. `aks_plan` (`action: "create"`) — link the plan to the strategy with goal,
+   scope, assumptions, risks and rollback.
+3. `aks_cycle` (`action: "start"`) — hypothesis, baseline metrics and
+   guardrails. Close with `action: "close"`, evaluation metrics and verdict
+   (`keep|iterate|revert|stop`).
+4. `aks_cycle` (`action: "status"`) — stop-rule recommendation. Stop when it
+   recommends `stop`, the last verdict is `revert`/`stop`, guardrails are
+   violated or no verified improvement is possible; record the stop reason.
+5. Delegate direction to a **strategist** worker and decomposition to a
+   **planner** worker when the task is large; implementation still goes to
+   test-writer → implementer → verifier.
 
 ## Full task cycle in BB (orchestrator)
 
@@ -208,6 +245,15 @@ bb aks task start "<description>" [--tags code] [--kind code] [--role R] [--assi
 bb aks task assign <ID> --role R [--assignee ID] [--json]
 bb aks task done <ID> [--score N] [--report] [--expected-revision N] [--operation-id ID] [--json]
 bb aks task run <ID> --name N --command CMD [--kind test|check] [--expect pass|fail] [--reason TEXT] [--json]
+bb aks strategy create --title T [--vision V] [--value V] [--goals "A|B"] [--metrics "quality=8"] [--guardrails "coverage>=80"] [--json]
+bb aks strategy list|show [--json]
+bb aks plan create --title T --goal G [--strategy ID] [--scope S] [--risks R] [--rollback B] [--json]
+bb aks plan list|show [--json]
+bb aks cycle start --hypothesis H [--kind strategy|planning|implementation] [--plan ID] [--strategy ID] [--task ID] [--baseline "score=7"] [--guardrails "coverage>=80"] [--json]
+bb aks cycle close <id> --evaluation "score=8" --verdict keep|iterate|revert|stop [--note TEXT] [--json]
+bb aks cycle list|status|show [--json]
+bb aks decision create --key K --title T --options "A|B" [--blocking] [--json]
+bb aks decision list|resolve|reopen [--json]
 bb aks skills list [--all] [--json]
 bb aks skills search <query> [--online] [--json]
 bb aks skills get <name> [--json]

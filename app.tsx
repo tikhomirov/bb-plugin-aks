@@ -10,6 +10,7 @@ import type {
   DashboardData,
   GraphData,
   PendingThreadModeState,
+  PlanningState,
   PluginSettingsValues,
   ProjectState,
   rpcContract,
@@ -25,6 +26,7 @@ type TabId =
   | "overview"
   | "projects"
   | "tasks"
+  | "strategy"
   | "prompts"
   | "memory"
   | "cloud"
@@ -36,6 +38,7 @@ const TABS: Array<{ id: TabId; label: string; icon: string }> = [
   { id: "overview", label: "Обзор", icon: "ChartColumn" },
   { id: "projects", label: "Проекты", icon: "Folder" },
   { id: "tasks", label: "Задачи", icon: "ListTodo" },
+  { id: "strategy", label: "Стратегия", icon: "Layers" },
   { id: "prompts", label: "Промпты", icon: "MessageSquare" },
   { id: "memory", label: "Память", icon: "Brain" },
   { id: "cloud", label: "Облако", icon: "Network" },
@@ -808,6 +811,709 @@ function TasksTab({
         </div>
       )}
       {visible.length > 300 ? <p className="text-xs text-muted-foreground">Показаны первые 300 задач. Уточните фильтр.</p> : null}
+    </div>
+  );
+}
+
+type PlanningAction =
+  | "strategy_create"
+  | "plan_create"
+  | "cycle_start"
+  | "cycle_close"
+  | "decision_create"
+  | "decision_resolve"
+  | "decision_reopen";
+
+function parsePlanningList(value: string): string[] {
+  return value
+    .split(/[|\n]/u)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function compactRecord(input: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(input).filter(([, value]) => (
+    value !== undefined && value !== null && value !== ""
+  )));
+}
+
+function planningStatusTone(status: string): Tone {
+  if (["active", "ready", "in_progress", "keep", "resolved", "closed"].includes(status)) return "success";
+  if (["draft", "open", "iterate", "blocked", "candidate"].includes(status)) return "warn";
+  if (["abandoned", "revert", "stop", "superseded"].includes(status)) return "danger";
+  if (["done", "achieved"].includes(status)) return "info";
+  return "neutral";
+}
+
+function planningMetricsText(value: unknown): string {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "—";
+  const entries = Object.entries(value as Record<string, unknown>);
+  return entries.length ? entries.map(([key, item]) => `${key}=${String(item)}`).join("; ") : "—";
+}
+
+function StrategyTab({
+  data,
+  onChanged,
+}: {
+  data: DashboardData;
+  onChanged: () => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const projects = useMemo(
+    () => data.projects.filter((project) => Boolean(project.bbProjectId)),
+    [data.projects],
+  );
+  const [projectId, setProjectId] = useState<string>(() => projects[0]?.bbProjectId ?? "");
+  const [state, setState] = useState<PlanningState | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const [strategyOpen, setStrategyOpen] = useState(false);
+  const [strategyForm, setStrategyForm] = useState({
+    title: "", vision: "", valueProposition: "", differentiation: "",
+    goals: "", metrics: "", guardrails: "", horizon: "",
+  });
+  const [planOpen, setPlanOpen] = useState(false);
+  const [planForm, setPlanForm] = useState({
+    strategyId: "", title: "", goal: "", scope: "", assumptions: "", risks: "", rollbackPlan: "",
+  });
+  const [cycleOpen, setCycleOpen] = useState(false);
+  const [cycleForm, setCycleForm] = useState({
+    kind: "implementation", planId: "", strategyId: "", taskId: "",
+    hypothesis: "", baseline: "", guardrails: "",
+  });
+  const [closingCycleId, setClosingCycleId] = useState<number | null>(null);
+  const [closeForm, setCloseForm] = useState({ evaluation: "", verdict: "keep", note: "" });
+  const [decisionOpen, setDecisionOpen] = useState(false);
+  const [decisionForm, setDecisionForm] = useState({
+    key: "", title: "", context: "", options: "", blocking: false,
+  });
+  const [resolvingDecisionId, setResolvingDecisionId] = useState<number | null>(null);
+  const [resolveForm, setResolveForm] = useState({ choice: "1", rationale: "" });
+
+  useEffect(() => {
+    if (!projectId && projects[0]?.bbProjectId) setProjectId(projects[0].bbProjectId);
+  }, [projectId, projects]);
+
+  const reload = useCallback(() => {
+    if (!projectId) {
+      setState(null);
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    return rpc.call("planning_state", { projectId }).then((result) => {
+      setState(result);
+    }, (cause: unknown) => {
+      setError(errorMessage(cause));
+    }).finally(() => setLoading(false));
+  }, [projectId, rpc]);
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  const act = (
+    key: string,
+    action: PlanningAction,
+    input: Record<string, unknown>,
+    onSuccess?: () => void,
+  ) => {
+    if (!projectId) return;
+    setBusy(key);
+    setMessage(null);
+    setError(null);
+    rpc.call("planning_action", { projectId, action, input }).then((result) => {
+      if (result.ok) {
+        setMessage(result.message);
+        onSuccess?.();
+        onChanged();
+        void reload();
+      } else {
+        setError(result.message);
+      }
+    }, (cause: unknown) => {
+      setError(errorMessage(cause));
+    }).finally(() => setBusy(null));
+  };
+
+  const strategies = state?.strategies ?? [];
+  const plans = state?.plans ?? [];
+  const cycles = state?.cycles ?? [];
+  const decisions = state?.decisions ?? [];
+  const openBlocking = decisions.filter((decision) => decision.status === "open" && Number(decision.blocking) === 1);
+  const strategyTitles = new Map(strategies.map((strategy) => [strategy.id, strategy.title]));
+  const planTitles = new Map(plans.map((plan) => [plan.id, plan.title]));
+
+  const submitStrategy = () => {
+    if (!strategyForm.title.trim()) return;
+    act("strategy", "strategy_create", compactRecord({
+      title: strategyForm.title.trim(),
+      vision: strategyForm.vision.trim(),
+      valueProposition: strategyForm.valueProposition.trim(),
+      differentiation: strategyForm.differentiation.trim(),
+      goals: parsePlanningList(strategyForm.goals),
+      metrics: parsePlanningList(strategyForm.metrics),
+      guardrails: parsePlanningList(strategyForm.guardrails),
+      horizon: strategyForm.horizon.trim(),
+    }), () => {
+      setStrategyOpen(false);
+      setStrategyForm({ title: "", vision: "", valueProposition: "", differentiation: "", goals: "", metrics: "", guardrails: "", horizon: "" });
+    });
+  };
+
+  const submitPlan = () => {
+    if (!planForm.title.trim() || !planForm.goal.trim()) return;
+    act("plan", "plan_create", compactRecord({
+      strategyId: planForm.strategyId ? Number(planForm.strategyId) : undefined,
+      title: planForm.title.trim(),
+      goal: planForm.goal.trim(),
+      scope: planForm.scope.trim(),
+      assumptions: planForm.assumptions.trim(),
+      risks: planForm.risks.trim(),
+      rollbackPlan: planForm.rollbackPlan.trim(),
+    }), () => {
+      setPlanOpen(false);
+      setPlanForm({ strategyId: "", title: "", goal: "", scope: "", assumptions: "", risks: "", rollbackPlan: "" });
+    });
+  };
+
+  const submitCycle = () => {
+    if (!cycleForm.hypothesis.trim()) return;
+    act("cycle", "cycle_start", compactRecord({
+      kind: cycleForm.kind,
+      planId: cycleForm.planId ? Number(cycleForm.planId) : undefined,
+      strategyId: cycleForm.strategyId ? Number(cycleForm.strategyId) : undefined,
+      taskId: cycleForm.taskId.trim(),
+      hypothesis: cycleForm.hypothesis.trim(),
+      baseline: cycleForm.baseline.trim(),
+      guardrails: parsePlanningList(cycleForm.guardrails),
+    }), () => {
+      setCycleOpen(false);
+      setCycleForm({ kind: "implementation", planId: "", strategyId: "", taskId: "", hypothesis: "", baseline: "", guardrails: "" });
+    });
+  };
+
+  const submitCloseCycle = () => {
+    if (closingCycleId === null) return;
+    act(`close:${closingCycleId}`, "cycle_close", compactRecord({
+      id: closingCycleId,
+      evaluation: closeForm.evaluation.trim(),
+      verdict: closeForm.verdict,
+      note: closeForm.note.trim(),
+    }), () => {
+      setClosingCycleId(null);
+      setCloseForm({ evaluation: "", verdict: "keep", note: "" });
+    });
+  };
+
+  const submitDecision = () => {
+    if (!decisionForm.key.trim() || !decisionForm.title.trim()) return;
+    const options = parsePlanningList(decisionForm.options);
+    if (!options.length) return;
+    act("decision", "decision_create", compactRecord({
+      key: decisionForm.key.trim(),
+      title: decisionForm.title.trim(),
+      context: decisionForm.context.trim(),
+      options,
+      blocking: decisionForm.blocking || undefined,
+    }), () => {
+      setDecisionOpen(false);
+      setDecisionForm({ key: "", title: "", context: "", options: "", blocking: false });
+    });
+  };
+
+  const submitResolve = (memoryId: number) => {
+    if (!resolveForm.rationale.trim()) return;
+    act(`resolve:${memoryId}`, "decision_resolve", compactRecord({
+      id: `m_${memoryId}`,
+      choice: Number(resolveForm.choice),
+      rationale: resolveForm.rationale.trim(),
+    }), () => {
+      setResolvingDecisionId(null);
+      setResolveForm({ choice: "1", rationale: "" });
+    });
+  };
+
+  if (projects.length === 0) {
+    return <EmptyState>Нет проектов, привязанных к BB. Привяжите проект, чтобы работать со стратегиями и циклами.</EmptyState>;
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <select
+          aria-label="Проект стратегии"
+          value={projectId}
+          onChange={(event) => setProjectId(event.target.value)}
+          className="h-9 max-w-[260px] rounded-md border border-input bg-background px-2 text-sm"
+        >
+          {projects.map((project) => (
+            <option key={project.id} value={project.bbProjectId ?? ""}>
+              {project.name}{project.code ? ` (${project.code})` : ""}
+            </option>
+          ))}
+        </select>
+        <Button variant="outline" size="sm" onClick={() => void reload()} disabled={loading || busy !== null}>
+          <Icon name={loading ? "Spinner" : "RefreshCw"} className={cn("mr-1.5 size-4", loading && "animate-spin")} aria-hidden />
+          Обновить
+        </Button>
+        {message ? <span className="text-xs text-emerald-600 dark:text-emerald-400">{message}</span> : null}
+        {error ? <span role="alert" className="text-xs text-destructive">{error}</span> : null}
+      </div>
+
+      {openBlocking.length > 0 ? (
+        <div role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+          Открытые blocking-решения блокируют старт задач: {openBlocking.map((decision) => `m_${decision.memory_id} — ${decision.title}`).join("; ")}
+        </div>
+      ) : null}
+
+      <SectionCard
+        title="Статус циклов"
+        hint="Рекомендация stop-rule по текущему проекту"
+      >
+        {!state?.cycleStatus ? (
+          <p className="text-sm text-muted-foreground">{loading ? "Загрузка…" : "Циклов пока нет."}</p>
+        ) : (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+            <Badge tone={state.cycleStatus.recommended === "stop" ? "danger" : "success"}>
+              рекомендация: {state.cycleStatus.recommended}
+            </Badge>
+            <span className="text-muted-foreground">{state.cycleStatus.reason}</span>
+            <span className="text-xs text-muted-foreground">
+              без улучшений: {state.cycleStatus.no_improvement_streak}/{state.cycleStatus.patience}
+            </span>
+          </div>
+        )}
+      </SectionCard>
+
+      <SectionCard
+        title="Стратегии"
+        hint="Направление, ценность, цели, метрики и guardrails (роль strategist)"
+        actions={(
+          <Button variant="outline" size="sm" onClick={() => setStrategyOpen((open) => !open)}>
+            {strategyOpen ? "Скрыть форму" : "Новая стратегия"}
+          </Button>
+        )}
+      >
+        {strategyOpen ? (
+          <div className="mb-4 space-y-3 rounded-lg border border-border/70 bg-background/40 p-3">
+            <div className="grid gap-3 md:grid-cols-2">
+              <label className="text-xs font-medium">
+                Название
+                <Input className="mt-1" aria-label="Название стратегии" value={strategyForm.title} onChange={(event) => setStrategyForm({ ...strategyForm, title: event.target.value })} placeholder="Направление продукта" />
+              </label>
+              <label className="text-xs font-medium">
+                Горизонт
+                <Input className="mt-1" aria-label="Горизонт стратегии" value={strategyForm.horizon} onChange={(event) => setStrategyForm({ ...strategyForm, horizon: event.target.value })} placeholder="quarter" />
+              </label>
+              <label className="text-xs font-medium">
+                Видение
+                <Input className="mt-1" aria-label="Видение стратегии" value={strategyForm.vision} onChange={(event) => setStrategyForm({ ...strategyForm, vision: event.target.value })} placeholder="Зачем это нужно" />
+              </label>
+              <label className="text-xs font-medium">
+                Ценность
+                <Input className="mt-1" aria-label="Ценность стратегии" value={strategyForm.valueProposition} onChange={(event) => setStrategyForm({ ...strategyForm, valueProposition: event.target.value })} placeholder="Польза для пользователя" />
+              </label>
+              <label className="text-xs font-medium">
+                Отличие
+                <Input className="mt-1" aria-label="Отличие стратегии" value={strategyForm.differentiation} onChange={(event) => setStrategyForm({ ...strategyForm, differentiation: event.target.value })} placeholder="Чем отличаемся" />
+              </label>
+              <label className="text-xs font-medium">
+                Цели (через |)
+                <Input className="mt-1" aria-label="Цели стратегии" value={strategyForm.goals} onChange={(event) => setStrategyForm({ ...strategyForm, goals: event.target.value })} placeholder="Adoption|Trust" />
+              </label>
+              <label className="text-xs font-medium">
+                Метрики (через |)
+                <Input className="mt-1" aria-label="Метрики стратегии" value={strategyForm.metrics} onChange={(event) => setStrategyForm({ ...strategyForm, metrics: event.target.value })} placeholder="quality=8|coverage=90" />
+              </label>
+              <label className="text-xs font-medium">
+                Guardrails (через |)
+                <Input className="mt-1" aria-label="Guardrails стратегии" value={strategyForm.guardrails} onChange={(event) => setStrategyForm({ ...strategyForm, guardrails: event.target.value })} placeholder="coverage>=80" />
+              </label>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" onClick={submitStrategy} disabled={busy !== null || !strategyForm.title.trim()}>
+                {busy === "strategy" ? "Создание…" : "Создать стратегию"}
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => setStrategyOpen(false)} disabled={busy !== null}>Отмена</Button>
+            </div>
+          </div>
+        ) : null}
+        {strategies.length === 0 ? <EmptyState>Стратегий пока нет.</EmptyState> : (
+          <ul className="space-y-2">
+            {strategies.map((strategy) => (
+              <li key={strategy.id} className="rounded-xl border border-border/70 bg-background/40 p-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium">#{strategy.id} {strategy.title}</span>
+                      <Badge tone={planningStatusTone(strategy.status ?? "active")}>{strategy.status ?? "active"}</Badge>
+                      {strategy.horizon ? <Badge tone="neutral">{strategy.horizon}</Badge> : null}
+                    </div>
+                    {strategy.vision ? <p className="mt-1.5 text-sm text-muted-foreground">{strategy.vision}</p> : null}
+                    {strategy.value_proposition || strategy.differentiation ? (
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        {strategy.value_proposition ?? ""}{strategy.value_proposition && strategy.differentiation ? " · " : ""}{strategy.differentiation ?? ""}
+                      </p>
+                    ) : null}
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {(strategy.goals ?? []).map((goal) => <Badge key={`goal:${goal}`} tone="info">цель: {goal}</Badge>)}
+                      {(strategy.metrics ?? []).map((metric) => <Badge key={`metric:${metric}`} tone="neutral">{metric}</Badge>)}
+                      {(strategy.guardrails ?? []).map((guardrail) => <Badge key={`guard:${guardrail}`} tone="warn">{guardrail}</Badge>)}
+                    </div>
+                    <div className="mt-1.5 text-[11px] text-muted-foreground">
+                      создана {formatDate(strategy.created_at ?? null)}{strategy.owner ? ` · владелец ${strategy.owner}` : ""}
+                    </div>
+                  </div>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </SectionCard>
+
+      <SectionCard
+        title="Планы"
+        hint="Декомпозиция стратегии: цель, scope, риски и rollback (роль planner)"
+        actions={(
+          <Button variant="outline" size="sm" onClick={() => setPlanOpen((open) => !open)}>
+            {planOpen ? "Скрыть форму" : "Новый план"}
+          </Button>
+        )}
+      >
+        {planOpen ? (
+          <div className="mb-4 space-y-3 rounded-lg border border-border/70 bg-background/40 p-3">
+            <div className="grid gap-3 md:grid-cols-2">
+              <label className="text-xs font-medium">
+                Стратегия
+                <select
+                  aria-label="Стратегия плана"
+                  value={planForm.strategyId}
+                  onChange={(event) => setPlanForm({ ...planForm, strategyId: event.target.value })}
+                  className="mt-1 h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                >
+                  <option value="">Без стратегии</option>
+                  {strategies.map((strategy) => (
+                    <option key={strategy.id} value={String(strategy.id)}>#{strategy.id} {strategy.title}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="text-xs font-medium">
+                Название
+                <Input className="mt-1" aria-label="Название плана" value={planForm.title} onChange={(event) => setPlanForm({ ...planForm, title: event.target.value })} placeholder="MVP плана" />
+              </label>
+              <label className="text-xs font-medium">
+                Цель
+                <Input className="mt-1" aria-label="Цель плана" value={planForm.goal} onChange={(event) => setPlanForm({ ...planForm, goal: event.target.value })} placeholder="Что должно быть достигнуто" />
+              </label>
+              <label className="text-xs font-medium">
+                Scope
+                <Input className="mt-1" aria-label="Scope плана" value={planForm.scope} onChange={(event) => setPlanForm({ ...planForm, scope: event.target.value })} placeholder="Границы работ" />
+              </label>
+              <label className="text-xs font-medium">
+                Допущения
+                <Input className="mt-1" aria-label="Допущения плана" value={planForm.assumptions} onChange={(event) => setPlanForm({ ...planForm, assumptions: event.target.value })} placeholder="На что опираемся" />
+              </label>
+              <label className="text-xs font-medium">
+                Риски
+                <Input className="mt-1" aria-label="Риски плана" value={planForm.risks} onChange={(event) => setPlanForm({ ...planForm, risks: event.target.value })} placeholder="Основные риски" />
+              </label>
+              <label className="text-xs font-medium">
+                Rollback
+                <Input className="mt-1" aria-label="Rollback плана" value={planForm.rollbackPlan} onChange={(event) => setPlanForm({ ...planForm, rollbackPlan: event.target.value })} placeholder="Как откатить" />
+              </label>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" onClick={submitPlan} disabled={busy !== null || !planForm.title.trim() || !planForm.goal.trim()}>
+                {busy === "plan" ? "Создание…" : "Создать план"}
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => setPlanOpen(false)} disabled={busy !== null}>Отмена</Button>
+            </div>
+          </div>
+        ) : null}
+        {plans.length === 0 ? <EmptyState>Планов пока нет.</EmptyState> : (
+          <ul className="space-y-2">
+            {plans.map((plan) => (
+              <li key={plan.id} className="rounded-xl border border-border/70 bg-background/40 p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium">#{plan.id} {plan.title}</span>
+                  <Badge tone={planningStatusTone(plan.status ?? "ready")}>{plan.status ?? "ready"}</Badge>
+                  {plan.strategy_id ? <Badge tone="violet">стратегия #{plan.strategy_id}{strategyTitles.get(plan.strategy_id) ? ` · ${strategyTitles.get(plan.strategy_id)}` : ""}</Badge> : null}
+                </div>
+                <p className="mt-1.5 text-sm">{plan.goal}</p>
+                {plan.scope ? <p className="mt-1 text-xs text-muted-foreground">scope: {plan.scope}</p> : null}
+                {plan.risks ? <p className="mt-1 text-xs text-muted-foreground">риски: {plan.risks}</p> : null}
+                {plan.rollback_plan ? <p className="mt-1 text-xs text-muted-foreground">rollback: {plan.rollback_plan}</p> : null}
+              </li>
+            ))}
+          </ul>
+        )}
+      </SectionCard>
+
+      <SectionCard
+        title="Циклы разработки"
+        hint="Гипотеза → baseline → оценка → вердикт и stop-rule"
+        actions={(
+          <Button variant="outline" size="sm" onClick={() => setCycleOpen((open) => !open)}>
+            {cycleOpen ? "Скрыть форму" : "Запустить цикл"}
+          </Button>
+        )}
+      >
+        {cycleOpen ? (
+          <div className="mb-4 space-y-3 rounded-lg border border-border/70 bg-background/40 p-3">
+            <div className="grid gap-3 md:grid-cols-2">
+              <label className="text-xs font-medium">
+                Тип
+                <select
+                  aria-label="Тип цикла"
+                  value={cycleForm.kind}
+                  onChange={(event) => setCycleForm({ ...cycleForm, kind: event.target.value })}
+                  className="mt-1 h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                >
+                  <option value="implementation">implementation</option>
+                  <option value="planning">planning</option>
+                  <option value="strategy">strategy</option>
+                </select>
+              </label>
+              <label className="text-xs font-medium">
+                План
+                <select
+                  aria-label="План цикла"
+                  value={cycleForm.planId}
+                  onChange={(event) => setCycleForm({ ...cycleForm, planId: event.target.value })}
+                  className="mt-1 h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                >
+                  <option value="">Без плана</option>
+                  {plans.map((plan) => (
+                    <option key={plan.id} value={String(plan.id)}>#{plan.id} {plan.title}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="text-xs font-medium">
+                Стратегия
+                <select
+                  aria-label="Стратегия цикла"
+                  value={cycleForm.strategyId}
+                  onChange={(event) => setCycleForm({ ...cycleForm, strategyId: event.target.value })}
+                  className="mt-1 h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                >
+                  <option value="">Без стратегии</option>
+                  {strategies.map((strategy) => (
+                    <option key={strategy.id} value={String(strategy.id)}>#{strategy.id} {strategy.title}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="text-xs font-medium">
+                Задача
+                <Input className="mt-1" aria-label="Задача цикла" value={cycleForm.taskId} onChange={(event) => setCycleForm({ ...cycleForm, taskId: event.target.value })} placeholder="ABC-1" />
+              </label>
+              <label className="text-xs font-medium md:col-span-2">
+                Гипотеза
+                <Input className="mt-1" aria-label="Гипотеза цикла" value={cycleForm.hypothesis} onChange={(event) => setCycleForm({ ...cycleForm, hypothesis: event.target.value })} placeholder="Что проверяем и какой результат ожидаем" />
+              </label>
+              <label className="text-xs font-medium">
+                Baseline (метрики)
+                <Input className="mt-1" aria-label="Baseline цикла" value={cycleForm.baseline} onChange={(event) => setCycleForm({ ...cycleForm, baseline: event.target.value })} placeholder="score=7;coverage=88" />
+              </label>
+              <label className="text-xs font-medium">
+                Guardrails (через |)
+                <Input className="mt-1" aria-label="Guardrails цикла" value={cycleForm.guardrails} onChange={(event) => setCycleForm({ ...cycleForm, guardrails: event.target.value })} placeholder="coverage>=80" />
+              </label>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" onClick={submitCycle} disabled={busy !== null || !cycleForm.hypothesis.trim()}>
+                {busy === "cycle" ? "Запуск…" : "Запустить цикл"}
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => setCycleOpen(false)} disabled={busy !== null}>Отмена</Button>
+            </div>
+          </div>
+        ) : null}
+        {cycles.length === 0 ? <EmptyState>Циклов пока нет.</EmptyState> : (
+          <ul className="space-y-2">
+            {cycles.map((cycle) => (
+              <li key={cycle.id} className="rounded-xl border border-border/70 bg-background/40 p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium">#{cycle.id} {cycle.kind}</span>
+                  <Badge tone={cycle.status === "open" ? "warn" : "neutral"}>{cycle.status}</Badge>
+                  {cycle.verdict ? <Badge tone={planningStatusTone(cycle.verdict)}>{cycle.verdict}</Badge> : null}
+                  {cycle.iteration ? <Badge tone="neutral">итерация {cycle.iteration}</Badge> : null}
+                  {cycle.plan_id ? <Badge tone="violet">план #{cycle.plan_id}{planTitles.get(cycle.plan_id) ? ` · ${planTitles.get(cycle.plan_id)}` : ""}</Badge> : null}
+                  {cycle.task_id ? <Badge tone="info">задача {cycle.task_id}</Badge> : null}
+                </div>
+                {cycle.hypothesis ? <p className="mt-1.5 text-sm">{cycle.hypothesis}</p> : null}
+                <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                  <span>baseline: {planningMetricsText(cycle.baseline)}</span>
+                  <span>оценка: {planningMetricsText(cycle.evaluation)}</span>
+                  <span>дельта: {planningMetricsText(cycle.metrics_delta)}</span>
+                  {typeof cycle.improvement === "number" ? <span>улучшение: {cycle.improvement}</span> : null}
+                  {Number(cycle.guardrail_violation) === 1 ? <span className="text-destructive">guardrail violation</span> : null}
+                  {cycle.stop_reason ? <span>stop: {cycle.stop_reason}</span> : null}
+                </div>
+                {cycle.note ? <p className="mt-1 text-xs text-muted-foreground">заметка: {cycle.note}</p> : null}
+                {cycle.status === "open" ? (
+                  <div className="mt-2">
+                    {closingCycleId === cycle.id ? (
+                      <div className="space-y-2 rounded-lg border border-border/70 bg-background/50 p-3">
+                        <div className="grid gap-2 md:grid-cols-3">
+                          <label className="text-xs font-medium">
+                            Оценка (метрики)
+                            <Input className="mt-1" aria-label={`Оценка цикла ${cycle.id}`} value={closeForm.evaluation} onChange={(event) => setCloseForm({ ...closeForm, evaluation: event.target.value })} placeholder="score=8;coverage=90" />
+                          </label>
+                          <label className="text-xs font-medium">
+                            Вердикт
+                            <select
+                              aria-label={`Вердикт цикла ${cycle.id}`}
+                              value={closeForm.verdict}
+                              onChange={(event) => setCloseForm({ ...closeForm, verdict: event.target.value })}
+                              className="mt-1 h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                            >
+                              <option value="keep">keep</option>
+                              <option value="iterate">iterate</option>
+                              <option value="revert">revert</option>
+                              <option value="stop">stop</option>
+                            </select>
+                          </label>
+                          <label className="text-xs font-medium">
+                            Заметка
+                            <Input className="mt-1" aria-label={`Заметка цикла ${cycle.id}`} value={closeForm.note} onChange={(event) => setCloseForm({ ...closeForm, note: event.target.value })} placeholder="Что изменилось" />
+                          </label>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <Button size="sm" onClick={submitCloseCycle} disabled={busy !== null}>
+                            {busy === `close:${cycle.id}` ? "Закрытие…" : "Закрыть цикл"}
+                          </Button>
+                          <Button variant="ghost" size="sm" onClick={() => setClosingCycleId(null)} disabled={busy !== null}>Отмена</Button>
+                        </div>
+                      </div>
+                    ) : (
+                      <Button variant="outline" size="sm" onClick={() => { setClosingCycleId(cycle.id); setCloseForm({ evaluation: "", verdict: "keep", note: "" }); }}>
+                        Закрыть цикл #{cycle.id}
+                      </Button>
+                    )}
+                  </div>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        )}
+      </SectionCard>
+
+      <SectionCard
+        title="Решения"
+        hint="Варианты, обоснование и blocking-блокировка задач"
+        actions={(
+          <Button variant="outline" size="sm" onClick={() => setDecisionOpen((open) => !open)}>
+            {decisionOpen ? "Скрыть форму" : "Новое решение"}
+          </Button>
+        )}
+      >
+        {decisionOpen ? (
+          <div className="mb-4 space-y-3 rounded-lg border border-border/70 bg-background/40 p-3">
+            <div className="grid gap-3 md:grid-cols-2">
+              <label className="text-xs font-medium">
+                Ключ
+                <Input className="mt-1" aria-label="Ключ решения" value={decisionForm.key} onChange={(event) => setDecisionForm({ ...decisionForm, key: event.target.value })} placeholder="storage" />
+              </label>
+              <label className="text-xs font-medium">
+                Название
+                <Input className="mt-1" aria-label="Название решения" value={decisionForm.title} onChange={(event) => setDecisionForm({ ...decisionForm, title: event.target.value })} placeholder="Выбор хранилища" />
+              </label>
+              <label className="text-xs font-medium md:col-span-2">
+                Контекст
+                <Input className="mt-1" aria-label="Контекст решения" value={decisionForm.context} onChange={(event) => setDecisionForm({ ...decisionForm, context: event.target.value })} placeholder="Почему нужно решить" />
+              </label>
+              <label className="text-xs font-medium">
+                Варианты (через |)
+                <Input className="mt-1" aria-label="Варианты решения" value={decisionForm.options} onChange={(event) => setDecisionForm({ ...decisionForm, options: event.target.value })} placeholder="SQLite|Postgres" />
+              </label>
+              <label className="flex items-center gap-2 pt-5 text-xs font-medium">
+                <input
+                  type="checkbox"
+                  checked={decisionForm.blocking}
+                  onChange={(event) => setDecisionForm({ ...decisionForm, blocking: event.target.checked })}
+                />
+                Blocking: блокировать старт задач до решения
+              </label>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" onClick={submitDecision} disabled={busy !== null || !decisionForm.key.trim() || !decisionForm.title.trim() || parsePlanningList(decisionForm.options).length === 0}>
+                {busy === "decision" ? "Создание…" : "Создать решение"}
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => setDecisionOpen(false)} disabled={busy !== null}>Отмена</Button>
+            </div>
+          </div>
+        ) : null}
+        {decisions.length === 0 ? <EmptyState>Решений пока нет.</EmptyState> : (
+          <ul className="space-y-2">
+            {decisions.map((decision) => (
+              <li key={decision.memory_id} className="rounded-xl border border-border/70 bg-background/40 p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-xs text-muted-foreground">m_{decision.memory_id}</span>
+                  <span className="font-medium">{decision.title}</span>
+                  <Badge tone={planningStatusTone(decision.status)}>{decision.status}</Badge>
+                  {Number(decision.blocking) === 1 ? <Badge tone={decision.status === "open" ? "danger" : "neutral"}>blocking</Badge> : null}
+                </div>
+                {decision.context ? <p className="mt-1 text-xs text-muted-foreground">{decision.context}</p> : null}
+                <ul className="mt-1.5 space-y-0.5 text-sm">
+                  {decision.options.map((option) => (
+                    <li key={option.idx} className={cn(option.chosen ? "font-medium text-foreground" : "text-muted-foreground")}>
+                      {option.idx}. {option.label}{option.chosen ? " ✓" : ""}
+                    </li>
+                  ))}
+                </ul>
+                {decision.rationale ? <p className="mt-1 text-xs text-muted-foreground">обоснование: {decision.rationale}</p> : null}
+                {decision.status === "open" || decision.status === "candidate" ? (
+                  <div className="mt-2">
+                    {resolvingDecisionId === decision.memory_id ? (
+                      <div className="flex flex-wrap items-end gap-2 rounded-lg border border-border/70 bg-background/50 p-3">
+                        <label className="text-xs font-medium">
+                          Вариант
+                          <select
+                            aria-label={`Выбор решения m_${decision.memory_id}`}
+                            value={resolveForm.choice}
+                            onChange={(event) => setResolveForm({ ...resolveForm, choice: event.target.value })}
+                            className="mt-1 block h-9 rounded-md border border-input bg-background px-2 text-sm"
+                          >
+                            {decision.options.map((option) => (
+                              <option key={option.idx} value={String(option.idx)}>{option.idx}. {option.label}</option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="min-w-[220px] flex-1 text-xs font-medium">
+                          Обоснование
+                          <Input className="mt-1" aria-label={`Обоснование решения m_${decision.memory_id}`} value={resolveForm.rationale} onChange={(event) => setResolveForm({ ...resolveForm, rationale: event.target.value })} placeholder="Почему выбран этот вариант" />
+                        </label>
+                        <Button size="sm" onClick={() => submitResolve(decision.memory_id)} disabled={busy !== null || !resolveForm.rationale.trim()}>
+                          {busy === `resolve:${decision.memory_id}` ? "Сохранение…" : "Принять"}
+                        </Button>
+                        <Button variant="ghost" size="sm" onClick={() => setResolvingDecisionId(null)} disabled={busy !== null}>Отмена</Button>
+                      </div>
+                    ) : (
+                      <Button variant="outline" size="sm" onClick={() => { setResolvingDecisionId(decision.memory_id); setResolveForm({ choice: String(decision.options[0]?.idx ?? 1), rationale: "" }); }}>
+                        Принять решение
+                      </Button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="mt-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => act(`reopen:${decision.memory_id}`, "decision_reopen", { id: `m_${decision.memory_id}` })}
+                      disabled={busy !== null}
+                    >
+                      {busy === `reopen:${decision.memory_id}` ? "Открытие…" : "Переоткрыть"}
+                    </Button>
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </SectionCard>
     </div>
   );
 }
@@ -2474,7 +3180,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
   const groups: Array<{ label: string; ids: TabId[] }> = [
     { label: "Обзор", ids: ["overview", "projects", "tasks", "prompts"] },
     { label: "Знания", ids: ["memory", "cloud", "skills", "context"] },
-    { label: "Управление", ids: ["settings"] },
+    { label: "Управление", ids: ["strategy", "settings"] },
   ];
   const tabMeta = (id: TabId) => TABS.find((item) => item.id === id)!;
   const badgeFor = (id: TabId): string | number | null => {
@@ -2606,6 +3312,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
                   {tab === "overview" && "Ключевые показатели, состояние подключения и последние данные"}
                   {tab === "projects" && "Проекты AKS с памятью, задачами и ссылками на репозитории"}
                   {tab === "tasks" && "Задачи AKS по проектам, статусам и оценкам качества"}
+                  {tab === "strategy" && "Стратегии, планы, циклы разработки и решения проекта: роли strategist/planner и stop-rule"}
                   {tab === "prompts" && "Промпты из истории BB: частота, размер, проекты и время"}
                   {tab === "memory" && "Последние записи долговременной памяти"}
                   {tab === "cloud" && "Живое облако памяти, задач, решений и стратегий: связи, фильтры по проектам и показатели"}
@@ -2626,6 +3333,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
                 />
               ) : null}
               {tab === "tasks" ? <TasksTab data={data} initialProjectId={taskProjectId} /> : null}
+              {tab === "strategy" ? <StrategyTab data={data} onChanged={() => { void load({ silent: true }); }} /> : null}
               {tab === "prompts" ? <PromptsTab data={data} /> : null}
               {tab === "memory" ? <MemoryTab data={data} /> : null}
               {tab === "cloud" ? <CloudTab data={data} /> : null}
@@ -2649,8 +3357,14 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
 
 type ComposerScope = ReturnType<typeof useComposer>["scope"];
 type AksThreadMode = "off" | "orchestrator" | "worker";
-const WORKER_ROLE_OPTIONS = ["test-writer", "implementer", "verifier", "researcher"] as const;
+const WORKER_ROLE_OPTIONS = ["strategist", "planner", "test-writer", "implementer", "verifier", "researcher"] as const;
 type WorkerRoleOption = (typeof WORKER_ROLE_OPTIONS)[number];
+
+const PLAN_MODE_ROLES: ReadonlySet<string> = new Set(["strategist", "planner", "verifier", "researcher"]);
+
+function workerNeedsPlan(mode: string, role: string | null): boolean {
+  return mode === "orchestrator" || (mode === "worker" && Boolean(role && PLAN_MODE_ROLES.has(role)));
+}
 
 function composerThreadId(scope: ComposerScope): string | null {
   return scope.kind === "thread" || scope.kind === "queued-message"
@@ -2798,8 +3512,7 @@ function useAksComposerMode(): { mode: string; role: string | null } {
     load();
   }, [load]);
 
-  const needsPlan = mode === "orchestrator"
-    || (mode === "worker" && (role === "verifier" || role === "researcher"));
+  const needsPlan = workerNeedsPlan(mode, role);
   useEffect(() => {
     if (!needsPlan) return;
     ensurePlanMention(composer);
@@ -3021,8 +3734,7 @@ function AksPanel() {
           throw new Error("Не выбран проект для нового треда");
         }
         const effectiveRole = mode === "worker" ? (workerRole ?? currentRole) : null;
-        const needsPlan = mode === "orchestrator"
-          || (mode === "worker" && (effectiveRole === "verifier" || effectiveRole === "researcher"));
+        const needsPlan = workerNeedsPlan(mode, effectiveRole);
         if (needsPlan) ensurePlanMention(composer);
         else removePlanMention(composer);
         setNotice(modeNotice(mode, workerRole ? workerRole : currentRole, isNewThread));

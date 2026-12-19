@@ -85,6 +85,54 @@ describe("managed AKS on a clean machine", () => {
       ...base, role: "researcher", operation: "remember", input: { text: "Researcher write", key: "fact" },
     })).rejects.toThrow(/read-only/i);
   });
+  it("runs strategy, plan and cycle API and blocks tasks by open blocking decisions", async () => {
+    const config = await fixture();
+    const workspace = await mkdtemp(join(tmpdir(), "aks-strategy-work-"));
+    dirs.push(workspace);
+    const base = {
+      serverId: "server", externalProjectId: "strategy-project", projectName: "Strategy",
+      threadId: "thread-strategist", role: "strategist", path: workspace, code: "STR",
+    };
+    const call = (operation: string, input: Record<string, unknown> = {}, role = "strategist") => runKnowledge(config, {
+      ...base, role, operation, input,
+    }) as Promise<Record<string, any>>;
+    const strategy = await call("strategy_create", {
+      title: "Shared direction", vision: "Local-first memory",
+      goals: ["Adoption"], metrics: ["quality=8"], guardrails: ["coverage>=80"],
+    });
+    expect(strategy.strategy.project_id).toBeTruthy();
+    const plan = await call("plan_create", {
+      strategyId: strategy.strategy.id, title: "MVP", goal: "Ship cycles", rollbackPlan: "revert",
+    }, "planner");
+    expect(plan.plan.strategy_id).toBe(strategy.strategy.id);
+    const cycle = await call("cycle_start", {
+      kind: "implementation", planId: plan.plan.id, hypothesis: "Cycle improves quality",
+      baseline: "score=7;coverage=88", guardrails: ["coverage>=80"],
+    });
+    const closed = await call("cycle_close", {
+      id: cycle.cycle.id, evaluation: "score=8;coverage=90", verdict: "keep", note: "improved",
+    });
+    expect(closed.cycle.improvement).toBe(3);
+    const status = await call("cycle_status", { planId: plan.plan.id });
+    expect(status).toMatchObject({ recommended: "iterate", last_cycle_id: cycle.cycle.id });
+    expect(await call("strategy_list")).toHaveLength(1);
+    expect(await call("plan_list")).toHaveLength(1);
+    expect(await call("cycle_list")).toHaveLength(1);
+
+    await expect(call("strategy_create", { title: "Forbidden" }, "researcher"))
+      .rejects.toThrow(/not allowed/i);
+
+    const decision = await call("decision_create", {
+      key: "storage", title: "Choose storage", options: ["SQLite", "Postgres"], blocking: true,
+    });
+    await expect(call("task_start", { description: "Storage task", kind: "docs" }, "orchestrator"))
+      .rejects.toThrow(/blocking decision.*Choose storage/i);
+    await call("decision_resolve", {
+      id: `m_${decision.memory.id}`, choice: 1, rationale: "Local-first",
+    }, "orchestrator");
+    const started = await call("task_start", { description: "Storage task", kind: "docs" }, "orchestrator");
+    expect(started.status).toBe("in_progress");
+  });
   it("reports missing Node instead of silently opening another storage", async () => {
     const config = await fixture();
     await expect(runKnowledge({ ...config, node: "/not-installed/node" }, {

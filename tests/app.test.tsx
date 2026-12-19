@@ -217,6 +217,95 @@ describe("AKS Memory page", () => {
     slot.lifecycle.unmount();
   });
 
+  it("renders strategy, plans, cycles and decisions and creates a strategy", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const state = {
+      projectId: "proj_demo",
+      strategies: [{
+        id: 1, project_id: "p_demo", title: "Direction", vision: "Shared memory",
+        value_proposition: "Local-first", differentiation: "BB integration",
+        goals: ["Adoption"], metrics: ["quality=8"], guardrails: ["coverage>=80"],
+        horizon: "quarter", status: "active", owner: "thr_strategist",
+        created_at: 1000, updated_at: 2000,
+      }],
+      plans: [{
+        id: 2, strategy_id: 1, project_id: "p_demo", title: "MVP plan", goal: "Ship cycles",
+        scope: "core", assumptions: "", risks: "migration", rollback_plan: "revert",
+        status: "ready", created_at: 1000, updated_at: 2000,
+      }],
+      cycles: [{
+        id: 3, kind: "implementation", project_id: "p_demo", plan_id: 2, strategy_id: 1,
+        task_id: "DEM-1", iteration: 1, hypothesis: "Cycle improves quality",
+        baseline: { score: 7 }, evaluation: { score: 8 }, metrics_delta: { score: 1 },
+        guardrails: [], improvement: 1, guardrail_violation: 0, verdict: "keep",
+        stop_reason: null, note: "improved", status: "closed", created_at: 1000, closed_at: 2000,
+      }],
+      cycleStatus: {
+        cycles: [], recommended: "iterate", reason: "improvement available",
+        no_improvement_streak: 0, patience: 2, min_delta: 0.01, last_cycle_id: 3,
+      },
+      decisions: [{
+        memory_id: 5, project_id: "p_demo", status: "open", blocking: 1,
+        context: "Before storage", chosen_option: null, rationale: null,
+        created_at: 1000, updated_at: 2000, revision: 1, key: "decision.storage",
+        title: "Choose storage", body: "Choose storage", memory_status: "active", memory_revision: 1,
+        options: [
+          { idx: 1, label: "SQLite", description: null, tradeoffs: null, chosen: 0 },
+          { idx: 2, label: "Postgres", description: null, tradeoffs: null, chosen: 0 },
+        ],
+      }],
+    };
+    const planningState = vi.fn(async () => state);
+    const planningAction = vi.fn(async () => ({ ok: true, message: "Сохранено" }));
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: {
+          dashboard: () => base,
+          activation_refresh: () => base.activation,
+          planning_state: planningState,
+          planning_action: planningAction,
+        },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    try {
+      await slot.findByText("AKS Memory");
+      fireEvent.click(slot.getByRole("tab", { name: /Стратегия/ }));
+      await slot.findByText("#1 Direction");
+      expect(planningState).toHaveBeenCalledWith({ projectId: "proj_demo" });
+      await slot.findByText("#2 MVP plan");
+      await slot.findByText("Cycle improves quality");
+      await slot.findByText("Choose storage");
+      expect(slot.getByText(/blocking-решения/)).toBeTruthy();
+
+      fireEvent.click(slot.getByRole("button", { name: "Новая стратегия" }));
+      fireEvent.change(slot.getByLabelText("Название стратегии"), { target: { value: "New direction" } });
+      fireEvent.change(slot.getByLabelText("Цели стратегии"), { target: { value: "Growth|Trust" } });
+      fireEvent.click(slot.getByRole("button", { name: "Создать стратегию" }));
+      await vi.waitFor(() => expect(planningAction).toHaveBeenCalledWith(expect.objectContaining({
+        projectId: "proj_demo",
+        action: "strategy_create",
+        input: expect.objectContaining({ title: "New direction", goals: ["Growth", "Trust"] }),
+      })));
+      await slot.findByText("Сохранено");
+
+      fireEvent.click(slot.getByRole("button", { name: "Принять решение" }));
+      fireEvent.change(slot.getByLabelText("Обоснование решения m_5"), { target: { value: "Local-first" } });
+      fireEvent.click(slot.getByRole("button", { name: "Принять" }));
+      await vi.waitFor(() => expect(planningAction).toHaveBeenCalledWith(expect.objectContaining({
+        projectId: "proj_demo",
+        action: "decision_resolve",
+        input: expect.objectContaining({ id: "m_5", choice: 1, rationale: "Local-first" }),
+      })));
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
   it("renders memory cloud, filters by project and saves optional semantic settings", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const base = dashboard();
@@ -916,6 +1005,18 @@ describe("AKS Memory page", () => {
     }));
     await popupSlot.findByText(/Режим треда: worker: verifier/);
     expect(popupSlot.queryByRole("menu")).toBeNull();
+
+    const roleTriggerAgain = await popupSlot.findByRole("button", { name: /^Роль worker/ });
+    fireEvent.click(roleTriggerAgain);
+    expect(popupSlot.getByRole("menuitemradio", { name: "strategist" })).toBeTruthy();
+    expect(popupSlot.getByRole("menuitemradio", { name: "planner" })).toBeTruthy();
+    fireEvent.click(popupSlot.getByRole("menuitemradio", { name: "planner" }));
+    await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
+      threadId: "thr_ui",
+      mode: "worker",
+      role: "planner",
+    }));
+    await popupSlot.findByText(/Режим треда: worker: planner/);
 
     fireEvent.click(popupSlot.getByRole("button", { name: "off" }));
     await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({

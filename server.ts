@@ -62,6 +62,7 @@ const TOOL_INSTRUCTIONS = {
   lifecycle: "Full AKS task cycle in BB: aks_project_status first to confirm path, code, quality gates and warnings. The orchestrator starts the task with aks_task_start and fills DoR with aks_task_set_dor; code changes happen only in worker threads in a working copy. Workers record real RED/GREEN command runs with aks_task_run (kind test|check, expect pass|fail), report metrics with aks_task_metrics, create and fill Reports/<ID>.md via aks_task_report, and an independent verifier calls aks_task_verify on the same artifact. The orchestrator accepts the result and closes with aks_task_done only when all gates pass. Use aks_task_repair on failed attempts, aks_task_unblock or aks_task_reopen only with an explicit reason, aks_task_get/aks_task_list to inspect, and aks_retro for project quality trends. Prefer these tools over raw shell aks commands.",
   verify: "Use aks_task_verify with role verifier only for independent verification on the current artifact; never claim human approval from an agent. The verifier must be a different thread/agent from the assignee and from every executor of this attempt. Set fail=true with a note when evidence is missing, stale or from another revision, otherwise pass after tests, coverage, mutation, test types, static checks and report are ready. Do not verify your own unfinished work as a substitute for a separate verifier thread when one is required.",
   project: "Use aks_project_status to inspect the current project binding: path, code, quality.yml presence, enabled gates and duplicate warnings. A pathless project must be bound to its BB source path (or initialized with aks project init --code ABC) before gated task operations and reports can succeed. Use project binding RPC/CLI to rebind duplicate bb_* projects to the canonical AKS project instead of creating new duplicates.",
+  strategy: "Use aks_strategy for product direction (vision, value, differentiation, goals, metrics, guardrails), aks_plan to turn a strategy into an executable plan with scope, assumptions, risks and rollback, aks_cycle to run hypothesis-driven development cycles with baseline/evaluation/verdict and the stop rule, and aks_decision to record options and resolve blocking decisions. Check aks_cycle action=status before starting another cycle; stop when it recommends stop or guardrails regress. Blocking decisions block task start/unblock until resolved. Roles strategist and planner own direction and planning; implementation evidence stays with code worker roles.",
 } as const;
 
 export const activationStatusSchema = z.object({
@@ -185,6 +186,111 @@ const semanticReindexSchema = z.object({
   errors: z.array(z.object({ memory_id: z.number(), error: z.string() })),
   total: z.number(),
 }).passthrough();
+
+const strategyRecordSchema = z.object({
+  id: z.number(),
+  project_id: z.string().optional(),
+  title: z.string(),
+  vision: z.string().nullable().optional(),
+  value_proposition: z.string().nullable().optional(),
+  differentiation: z.string().nullable().optional(),
+  goals: z.array(z.string()).optional(),
+  metrics: z.array(z.string()).optional(),
+  guardrails: z.array(z.string()).optional(),
+  horizon: z.string().nullable().optional(),
+  status: z.string().optional(),
+  owner: z.string().nullable().optional(),
+  created_at: z.number().nullable().optional(),
+  updated_at: z.number().nullable().optional(),
+}).passthrough();
+
+const planRecordSchema = z.object({
+  id: z.number(),
+  strategy_id: z.number().nullable().optional(),
+  project_id: z.string().optional(),
+  title: z.string(),
+  goal: z.string().optional(),
+  scope: z.string().nullable().optional(),
+  assumptions: z.string().nullable().optional(),
+  risks: z.string().nullable().optional(),
+  rollback_plan: z.string().nullable().optional(),
+  status: z.string().optional(),
+  created_at: z.number().nullable().optional(),
+  updated_at: z.number().nullable().optional(),
+}).passthrough();
+
+const cycleRecordSchema = z.object({
+  id: z.number(),
+  kind: z.string(),
+  project_id: z.string().optional(),
+  parent_cycle_id: z.number().nullable().optional(),
+  strategy_id: z.number().nullable().optional(),
+  plan_id: z.number().nullable().optional(),
+  task_id: z.string().nullable().optional(),
+  iteration: z.number().optional(),
+  hypothesis: z.string().optional(),
+  baseline: z.record(z.string(), z.unknown()).nullable().optional(),
+  evaluation: z.record(z.string(), z.unknown()).nullable().optional(),
+  metrics_delta: z.record(z.string(), z.unknown()).optional(),
+  guardrails: z.array(z.unknown()).optional(),
+  improvement: z.number().optional(),
+  guardrail_violation: z.number().optional(),
+  verdict: z.string().nullable().optional(),
+  stop_reason: z.string().nullable().optional(),
+  note: z.string().nullable().optional(),
+  status: z.string(),
+  created_at: z.number().nullable().optional(),
+  closed_at: z.number().nullable().optional(),
+}).passthrough();
+
+const cycleStatusRecordSchema = z.object({
+  cycles: z.array(cycleRecordSchema),
+  recommended: z.string(),
+  reason: z.string(),
+  no_improvement_streak: z.number(),
+  patience: z.number(),
+  min_delta: z.number(),
+  last_cycle_id: z.number().nullable().optional(),
+}).passthrough();
+
+const decisionOptionSchema = z.object({
+  idx: z.number(),
+  label: z.string(),
+  description: z.string().nullable().optional(),
+  tradeoffs: z.string().nullable().optional(),
+  chosen: z.number().optional(),
+}).passthrough();
+
+const decisionRecordSchema = z.object({
+  memory_id: z.number(),
+  project_id: z.string().nullable().optional(),
+  status: z.string(),
+  blocking: z.number().optional(),
+  context: z.string().nullable().optional(),
+  chosen_option: z.number().nullable().optional(),
+  rationale: z.string().nullable().optional(),
+  resolved_by: z.string().nullable().optional(),
+  resolved_at: z.number().nullable().optional(),
+  created_at: z.number().optional(),
+  updated_at: z.number().optional(),
+  revision: z.number().optional(),
+  key: z.string().optional(),
+  title: z.string(),
+  body: z.string().optional(),
+  memory_status: z.string().optional(),
+  memory_revision: z.number().optional(),
+  options: z.array(decisionOptionSchema),
+}).passthrough();
+
+export const planningStateSchema = z.object({
+  projectId: z.string(),
+  strategies: z.array(strategyRecordSchema),
+  plans: z.array(planRecordSchema),
+  cycles: z.array(cycleRecordSchema),
+  cycleStatus: cycleStatusRecordSchema.nullable(),
+  decisions: z.array(decisionRecordSchema),
+});
+export type PlanningState = z.infer<typeof planningStateSchema>;
 
 const dashboardSchema = z.object({
   generatedAt: z.string(),
@@ -459,6 +565,23 @@ export const rpcContract = defineRpcContract({
   semantic_reindex: {
     input: z.object({ force: z.boolean().optional(), limit: z.number().optional() }).strict(),
     output: semanticReindexSchema,
+  },
+  planning_state: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(512),
+    }).strict(),
+    output: planningStateSchema,
+  },
+  planning_action: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(512),
+      action: z.enum([
+        "strategy_create", "plan_create", "cycle_start", "cycle_close",
+        "decision_create", "decision_resolve", "decision_reopen",
+      ]),
+      input: z.record(z.string(), z.unknown()),
+    }).strict(),
+    output: z.object({ ok: z.boolean(), message: z.string() }),
   },
   skills_sync: {
     input: z.object({ dryRun: z.boolean().optional(), offline: z.boolean().optional(), update: z.boolean().optional() }).strict(),
@@ -817,6 +940,17 @@ function formatRetro(result: unknown): string {
   const improvements = Array.isArray(obj.improvements) ? obj.improvements : [];
   lines.push(`improvements: ${improvements.length ? improvements.join(" | ") : "none"}`);
   return bounded(lines.join("\n"));
+}
+
+function formatCycleStatus(result: unknown): string {
+  const obj = asRecord(result);
+  const cycles = Array.isArray(obj.cycles) ? obj.cycles : [];
+  return bounded([
+    `Recommended: ${String(obj.recommended ?? "iterate")}`,
+    `Reason: ${String(obj.reason ?? "—")}`,
+    `No improvement streak: ${String(obj.no_improvement_streak ?? 0)}/${String(obj.patience ?? 2)} (min delta ${String(obj.min_delta ?? 0.01)})`,
+    `Cycles: ${cycles.length}${obj.last_cycle_id ? `, last #${String(obj.last_cycle_id)}` : ""}`,
+  ].join("\n"));
 }
 
 function formatProjectStatus(result: unknown): string {
@@ -2533,6 +2667,47 @@ export default async function plugin(bb: BbPluginApi) {
     semantic_reindex: async (input, context) => (
       await globalKnowledge({ operation: "semantic_reindex", input }, context?.experimental_signal)
     ) as { model: string; indexed: number; skipped: number; errors: Array<{ memory_id: number; error: string }>; total: number },
+    planning_state: async (input, context) => {
+      const signal = context?.experimental_signal;
+      const projectContext = { projectId: input.projectId, signal };
+      const [strategies, plans, cycles, cycleStatus, decisions] = await Promise.all([
+        knowledge({ operation: "strategy_list", input: {} }, projectContext),
+        knowledge({ operation: "plan_list", input: {} }, projectContext),
+        knowledge({ operation: "cycle_list", input: {} }, projectContext),
+        knowledge({ operation: "cycle_status", input: {} }, projectContext),
+        knowledge({ operation: "decision_list", input: { all: true } }, projectContext),
+      ]);
+      return {
+        projectId: input.projectId,
+        strategies: Array.isArray(strategies) ? strategies : [],
+        plans: Array.isArray(plans) ? plans : [],
+        cycles: Array.isArray(cycles) ? cycles : [],
+        cycleStatus: asRecord(cycleStatus) && Object.keys(asRecord(cycleStatus)).length
+          ? cycleStatus as z.infer<typeof cycleStatusRecordSchema>
+          : null,
+        decisions: Array.isArray(decisions) ? decisions : [],
+      } as PlanningState;
+    },
+    planning_action: async (input, context) => {
+      try {
+        await knowledge(
+          { operation: input.action, input: input.input },
+          { projectId: input.projectId, signal: context?.experimental_signal },
+        );
+        const messages: Record<string, string> = {
+          strategy_create: "Стратегия создана",
+          plan_create: "План создан",
+          cycle_start: "Цикл запущен",
+          cycle_close: "Цикл закрыт",
+          decision_create: "Решение создано",
+          decision_resolve: "Решение принято",
+          decision_reopen: "Решение переоткрыто",
+        };
+        return { ok: true, message: messages[input.action] ?? "Сохранено" };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
     skills_sync: async (input, context) => {
       try {
         const report = await globalKnowledge(
@@ -3774,6 +3949,219 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   registerAgentTool({
+    name: "aks_strategy",
+    description: "Create, list or read an AKS product strategy for the current project: vision, value proposition, differentiation, goals, metrics, guardrails and horizon.",
+    instructions: TOOL_INSTRUCTIONS.strategy,
+    presentation: {
+      label: { pending: "Working with AKS strategy", completed: "Updated AKS strategy" },
+    },
+    parameters: z.object({
+      action: z.enum(["create", "list", "get"]),
+      id: z.number().int().min(1).optional(),
+      title: z.string().trim().min(1).max(300).optional(),
+      vision: z.string().trim().max(4000).optional(),
+      valueProposition: z.string().trim().max(4000).optional(),
+      differentiation: z.string().trim().max(4000).optional(),
+      goals: z.union([z.array(z.string()), z.string()]).optional(),
+      metrics: z.union([z.array(z.string()), z.string()]).optional(),
+      guardrails: z.union([z.array(z.string()), z.string()]).optional(),
+      horizon: z.string().trim().max(100).optional(),
+      owner: z.string().trim().max(200).optional(),
+      status: z.string().trim().min(1).max(40).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_strategy", ctx);
+      const { action, ...rest } = input;
+      if (action === "create") {
+        const result = await knowledge({
+          operation: "strategy_create",
+          input: omitUndefined(rest),
+        }, ctx);
+        return bounded(JSON.stringify(result, null, 2));
+      }
+      if (action === "list") {
+        const result = await knowledge({
+          operation: "strategy_list",
+          input: omitUndefined({ status: input.status }),
+        }, ctx);
+        return bounded(JSON.stringify(result, null, 2));
+      }
+      const result = await knowledge({
+        operation: "strategy_get",
+        input: omitUndefined({ id: input.id }),
+      }, ctx);
+      return bounded(JSON.stringify(result, null, 2));
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_plan",
+    description: "Create, list or read an AKS plan linked to a strategy: goal, scope, assumptions, risks and rollback plan.",
+    instructions: TOOL_INSTRUCTIONS.strategy,
+    presentation: {
+      label: { pending: "Working with AKS plan", completed: "Updated AKS plan" },
+    },
+    parameters: z.object({
+      action: z.enum(["create", "list", "get"]),
+      id: z.number().int().min(1).optional(),
+      strategyId: z.number().int().min(1).optional(),
+      title: z.string().trim().min(1).max(300).optional(),
+      goal: z.string().trim().min(1).max(4000).optional(),
+      scope: z.string().trim().max(4000).optional(),
+      assumptions: z.string().trim().max(4000).optional(),
+      risks: z.string().trim().max(4000).optional(),
+      rollbackPlan: z.string().trim().max(4000).optional(),
+      status: z.string().trim().min(1).max(40).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_plan", ctx);
+      const { action, ...rest } = input;
+      if (action === "create") {
+        const result = await knowledge({
+          operation: "plan_create",
+          input: omitUndefined(rest),
+        }, ctx);
+        return bounded(JSON.stringify(result, null, 2));
+      }
+      if (action === "list") {
+        const result = await knowledge({
+          operation: "plan_list",
+          input: omitUndefined({ status: input.status, strategyId: input.strategyId }),
+        }, ctx);
+        return bounded(JSON.stringify(result, null, 2));
+      }
+      const result = await knowledge({
+        operation: "plan_get",
+        input: omitUndefined({ id: input.id }),
+      }, ctx);
+      return bounded(JSON.stringify(result, null, 2));
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_cycle",
+    description: "Start, close, list, read or check stop-rule status of AKS development cycles with hypothesis, baseline, evaluation, verdict, metrics delta and guardrail violations.",
+    instructions: TOOL_INSTRUCTIONS.strategy,
+    presentation: {
+      label: { pending: "Working with AKS cycle", completed: "Updated AKS cycle" },
+    },
+    parameters: z.object({
+      action: z.enum(["start", "close", "list", "get", "status"]),
+      id: z.number().int().min(1).optional(),
+      kind: z.enum(["strategy", "planning", "implementation"]).optional(),
+      strategyId: z.number().int().min(1).optional(),
+      planId: z.number().int().min(1).optional(),
+      taskId: z.string().trim().min(1).max(100).optional(),
+      hypothesis: z.string().trim().min(1).max(4000).optional(),
+      baseline: z.union([z.string(), z.record(z.string(), z.unknown())]).optional(),
+      guardrails: z.union([z.array(z.string()), z.string()]).optional(),
+      parentCycleId: z.number().int().min(1).optional(),
+      evaluation: z.union([z.string(), z.record(z.string(), z.unknown())]).optional(),
+      verdict: z.enum(["keep", "iterate", "revert", "stop"]).optional(),
+      note: z.string().trim().max(4000).optional(),
+      patience: z.number().int().min(1).max(100).optional(),
+      minDelta: z.number().min(0).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_cycle", ctx);
+      const { action, ...rest } = input;
+      if (action === "start") {
+        const result = await knowledge({
+          operation: "cycle_start",
+          input: omitUndefined(rest),
+        }, ctx);
+        return bounded(JSON.stringify(result, null, 2));
+      }
+      if (action === "close") {
+        const result = await knowledge({
+          operation: "cycle_close",
+          input: omitUndefined(rest),
+        }, ctx);
+        return bounded(JSON.stringify(result, null, 2));
+      }
+      if (action === "list") {
+        const result = await knowledge({
+          operation: "cycle_list",
+          input: omitUndefined({
+            kind: input.kind, strategyId: input.strategyId, planId: input.planId, taskId: input.taskId,
+          }),
+        }, ctx);
+        return bounded(JSON.stringify(result, null, 2));
+      }
+      if (action === "status") {
+        const result = await knowledge({
+          operation: "cycle_status",
+          input: omitUndefined({
+            kind: input.kind, strategyId: input.strategyId, planId: input.planId, taskId: input.taskId,
+            patience: input.patience, minDelta: input.minDelta,
+          }),
+        }, ctx);
+        return formatCycleStatus(result);
+      }
+      const result = await knowledge({
+        operation: "cycle_get",
+        input: omitUndefined({ id: input.id }),
+      }, ctx);
+      return bounded(JSON.stringify(result, null, 2));
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_decision",
+    description: "Create, list, resolve or reopen AKS decisions with options, rationale and blocking flag. Open blocking decisions block task start and unblock until resolved.",
+    instructions: TOOL_INSTRUCTIONS.strategy,
+    presentation: {
+      label: { pending: "Working with AKS decision", completed: "Updated AKS decision" },
+    },
+    parameters: z.object({
+      action: z.enum(["create", "list", "resolve", "reopen"]),
+      id: z.string().trim().min(1).max(100).optional(),
+      scope: z.enum(["project", "global"]).optional(),
+      key: z.string().trim().min(1).max(200).optional(),
+      title: z.string().trim().min(1).max(300).optional(),
+      context: z.string().trim().max(4000).optional(),
+      text: z.string().trim().max(20_000).optional(),
+      options: z.union([z.array(z.string()), z.string()]).optional(),
+      blocking: z.boolean().optional(),
+      status: z.string().trim().min(1).max(40).optional(),
+      all: z.boolean().optional(),
+      choice: z.number().int().min(1).max(100).optional(),
+      rationale: z.string().trim().min(1).max(4000).optional(),
+      note: z.string().trim().max(4000).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_decision", ctx);
+      const { action, ...rest } = input;
+      if (action === "create") {
+        const result = await knowledge({
+          operation: "decision_create",
+          input: omitUndefined(rest),
+        }, ctx);
+        return bounded(JSON.stringify(result, null, 2));
+      }
+      if (action === "list") {
+        const result = await knowledge({
+          operation: "decision_list",
+          input: omitUndefined({ status: input.status, all: input.all }),
+        }, ctx);
+        return bounded(JSON.stringify(result, null, 2));
+      }
+      if (action === "resolve") {
+        const result = await knowledge({
+          operation: "decision_resolve",
+          input: omitUndefined({ id: input.id, choice: input.choice, rationale: input.rationale }),
+        }, ctx);
+        return bounded(JSON.stringify(result, null, 2));
+      }
+      const result = await knowledge({
+        operation: "decision_reopen",
+        input: omitUndefined({ id: input.id, note: input.note }),
+      }, ctx);
+      return bounded(JSON.stringify(result, null, 2));
+    },
+  });
+
+  registerAgentTool({
     name: "aks_project_status",
     description: "Show the current AKS project binding health: path, code, quality.yml, gates, duplicates, bindings and counts.",
     instructions: TOOL_INSTRUCTIONS.project,
@@ -3819,7 +4207,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   registerAgentTool({
     name: "aks_task_assign",
-    description: "Assign an AKS task to a role (orchestrator|test-writer|implementer|verifier|human) and/or an assignee thread/agent id. Used by the orchestrator before spawning or when switching roles.",
+    description: "Assign an AKS task to a role (orchestrator|strategist|planner|test-writer|implementer|verifier|human) and/or an assignee thread/agent id. Used by the orchestrator before spawning or when switching roles.",
     instructions: TOOL_INSTRUCTIONS.lifecycle,
     presentation: {
       label: { pending: "Assigning AKS task", completed: "Assigned AKS task" },
@@ -3954,18 +4342,22 @@ export default async function plugin(bb: BbPluginApi) {
 
   registerAgentTool({
     name: "aks_spawn_worker",
-    description: "Spawn an AKS worker in a child BB thread for a task role (test-writer, implementer, verifier, researcher). Uses BB threads.spawn with parent link, worktree/environment reuse, host-configured execution defaults (aks_worker_execution) and AKS worker metadata. Verifier/researcher run with host-enforced read-only plan mode when the provider supports it. Orchestrator mode only.",
+    description: "Spawn an AKS worker in a child BB thread for a role: strategist, planner, test-writer, implementer, verifier or researcher. Uses BB threads.spawn with parent link, worktree/environment reuse, host-configured execution defaults (aks_worker_execution) and AKS worker metadata. taskId is optional for strategist/planner. Strategist, planner, verifier and researcher run with host-enforced read-only plan mode when the provider supports it. Orchestrator mode only.",
     presentation: {
       label: { pending: "Spawning AKS worker", completed: "Spawned AKS worker" },
     },
     parameters: z.object({
-      taskId: z.string().trim().min(1).max(100),
+      taskId: z.string().trim().min(1).max(100).optional(),
       role: z.enum(WORKER_ROLES),
       title: z.string().trim().min(1).max(200).optional(),
       prompt: z.string().trim().max(8000).optional(),
     }),
     async execute(input, ctx) {
       await ensureToolAllowed("aks_spawn_worker", ctx);
+      const requiresTask = input.role !== "strategist" && input.role !== "planner";
+      if (requiresTask && !input.taskId) {
+        throw new Error(`taskId is required for worker role ${input.role}`);
+      }
       const meta = await readThreadMetadata(ctx.threadId);
       const saved = parseExecution(meta.aksWorkerExecution) ?? {};
       const policy = WORKER_POLICIES[input.role];
@@ -3988,10 +4380,10 @@ export default async function plugin(bb: BbPluginApi) {
         : { type: "project-default" };
 
       const [taskResult, statusResult] = await Promise.all([
-        knowledge({ operation: "task_get", input: { taskId: input.taskId } }, ctx),
+        input.taskId ? knowledge({ operation: "task_get", input: { taskId: input.taskId } }, ctx) : Promise.resolve(null),
         knowledge({ operation: "project_status", input: {} }, ctx).catch(() => null),
       ]);
-      const task = taskRecordOf(taskResult);
+      const task = input.taskId ? taskRecordOf(taskResult) : {};
       const status = asRecord(statusResult);
       const project = asRecord(status.project);
       const health = asRecord(status.health);
@@ -4001,22 +4393,28 @@ export default async function plugin(bb: BbPluginApi) {
         : {};
       const tdd = asRecord(task.tdd);
       const duties: Record<WorkerRole, string> = {
+        strategist: "определи направление и ценность продукта: прочитай память, retro, стратегии и планы; сравни варианты, зафиксируй vision, value, differentiation, цели, метрики и guardrails через aks_strategy; принимай решения через aks_decision; веди стратегические циклы через aks_cycle и останавливайся по stop-rule. Не меняй код и не закрывай задачи.",
+        planner: "преврати стратегию в исполнимый план и граф задач: создай план через aks_plan (scope, assumptions, risks, rollback), декомпозируй в небольшие задачи с DoR через aks_task_start/aks_task_set_dor/aks_task_assign, веди planning/implementation циклы через aks_cycle и проверяй stop-rule перед новым циклом. Не меняй стратегию и не закрывай задачи.",
         "test-writer": "напиши только падающий RED-тест в рабочей копии, не меняй production-код; запиши реальный RED-прогон через aks_task_run kind=test expect=fail reason=<ожидаемый текст падения> command=<команда теста>; отчитайся именем теста, командой и путём к выводу.",
         implementer: "реализуй минимальное изменение в рабочей копии под RED-тест; запиши реальный GREEN-прогон через aks_task_run kind=test expect=pass command=<команда теста>, метрики через aks_task_metrics, проверки через aks_task_run kind=check и отчёт через aks_task_report; заполни Reports/<ID>.md с RED/GREEN; не вызывай aks_task_verify и aks_task_done.",
         verifier: "независимо проверь задачу на той же ревизии: aks_task_get, aks_tdd_status, отчёт, diff и актуальность прогонов; при нехватке или устаревании доказательств вызови aks_task_verify с fail=true и note, иначе pass; не правь код и не вызывай aks_task_done; ты должен быть другим тредом, чем assignee и исполнители прогонов. Память и код для тебя read-only, единственная запись — aks_task_verify.",
         researcher: "исследуй проект в режиме только чтения через aks_project_status, память и навыки; не меняй код, задачи и навыки; верни проверенные факты, риски и рекомендации.",
       };
-      const title = input.title?.trim() || `${input.taskId} · ${input.role}`;
+      const title = input.title?.trim() || `${input.taskId ?? "AKS"} · ${input.role}`;
       const dorLine = Object.keys(dorRecord).length
         ? Object.entries(dorRecord).map(([key, value]) => `${key}=${String(value)}`).join("; ")
         : "не заполнен";
       const prompt = [
-        `Ты — AKS worker с ролью ${input.role} для задачи ${input.taskId} в BB.`,
+        `Ты — AKS worker с ролью ${input.role}${input.taskId ? ` для задачи ${input.taskId}` : ""} в BB.`,
         `Проект: ${String(project.name ?? ctx.projectId)}${project.code ? ` (${project.code})` : ""}; path: ${String(project.path ?? "—")}.`,
         `Quality gates: TDD=${Boolean(gates.tdd)} DoR=${Boolean(gates.dor)} DoD=${Boolean(gates.dod)}; quality.yml: ${health.hasQualityFile ? String(health.qualityFile ?? "найден") : "отсутствует"}.`,
-        `Задача: ${String(task.id ?? input.taskId)} [${String(task.status ?? "?")}] ${String(task.description ?? "")}`,
-        `DoR: ${dorLine}`,
-        `TDD: failing_test_exists=${String(tdd.failing_test_exists ?? "false")} tests_pass=${String(tdd.tests_pass ?? "false")} artifact=${String(tdd.artifact_id ?? "—")} verifier=${String(asRecord(tdd.verifier).status ?? "none")}`,
+        input.taskId
+          ? `Задача: ${String(task.id ?? input.taskId)} [${String(task.status ?? "?")}] ${String(task.description ?? "")}`
+          : "Задача: не привязана (роль работает со стратегией, планом и циклами проекта).",
+        input.taskId ? `DoR: ${dorLine}` : "",
+        input.taskId
+          ? `TDD: failing_test_exists=${String(tdd.failing_test_exists ?? "false")} tests_pass=${String(tdd.tests_pass ?? "false")} artifact=${String(tdd.artifact_id ?? "—")} verifier=${String(asRecord(tdd.verifier).status ?? "none")}`
+          : "",
         `Твоя роль и обязанности: ${duties[input.role]}`,
         "Доказательства принимаются только из реальных запусков aks_task_run на текущей ревизии; aks_task_record_test/aks_task_check — legacy-заявки и ворота не закрывают.",
         `Доступные инструменты AKS: ${WORKER_TOOL_SETS[input.role].join(", ")}. Вызывай их как native tools BB, не через shell.`,
@@ -4024,7 +4422,7 @@ export default async function plugin(bb: BbPluginApi) {
         "Запрещено: запускать своих провайдерских субагентов, фоновые процессы, shell `bb thread spawn`; вызывать инструменты вне своей роли; менять глобальные навыки.",
         policy.readOnlyMemory ? "Память и код для этой роли read-only; запись вердикта выполняется только через aks_task_verify." : "",
         input.prompt ? `Дополнительное задание оркестратора: ${input.prompt}` : "",
-        `В конце дай краткий отчёт: что сделано, какие проверки запущены, результат и путь к отчёту (если применимо). Task ID: ${input.taskId}.`,
+        `В конце дай краткий отчёт: что сделано, какие проверки запущены, результат${input.taskId ? " и путь к отчёту (если применимо)" : ""}.${input.taskId ? ` Task ID: ${input.taskId}.` : ""}`,
       ].filter(Boolean).join("\n\n");
 
       const providerId = execution.providerId
@@ -4056,7 +4454,7 @@ export default async function plugin(bb: BbPluginApi) {
         pluginMetadata: {
           aksMode: "worker",
           aksRole: input.role,
-          aksTaskId: input.taskId,
+          ...(input.taskId ? { aksTaskId: input.taskId } : {}),
           ...(readOnlyMode ? { aksReadOnlyMode: readOnlyMode } : {}),
         },
         parentNotifications: "auto",
@@ -4079,7 +4477,7 @@ export default async function plugin(bb: BbPluginApi) {
           : "";
       if (!threadId) throw new Error("BB threads.spawn did not return a thread id");
       let assignmentError: string | null = null;
-      if (input.role === "test-writer" || input.role === "implementer") {
+      if (input.taskId && (input.role === "test-writer" || input.role === "implementer")) {
         try {
           await knowledge({
             operation: "task_assign",
@@ -4093,7 +4491,7 @@ export default async function plugin(bb: BbPluginApi) {
         } catch (error) {
           assignmentError = messageOf(error);
         }
-      } else if (input.role === "verifier") {
+      } else if (input.taskId && input.role === "verifier") {
         try {
           await knowledge({
             operation: "task_assign",
@@ -4107,7 +4505,7 @@ export default async function plugin(bb: BbPluginApi) {
           assignmentError = messageOf(error);
         }
       }
-      void mirrorWorkerAttach(input.taskId, threadId);
+      if (input.taskId) void mirrorWorkerAttach(input.taskId, threadId);
       return bounded(JSON.stringify({
         threadId,
         title,
@@ -4120,7 +4518,7 @@ export default async function plugin(bb: BbPluginApi) {
         readOnlyMemory: policy.readOnlyMemory,
         executionSource: execution.providerId || execution.model ? "host" : "bb-default",
         role: input.role,
-        taskId: input.taskId,
+        taskId: input.taskId ?? null,
         parentThreadId: ctx.threadId,
         assignmentError,
       }, null, 2));
@@ -4487,6 +4885,20 @@ export default async function plugin(bb: BbPluginApi) {
     "  bb aks check record <ID> --name N --status passed|failed [--command CMD] [--output TEXT] [--operation-id ID] [--json]",
     "  bb aks check status <ID> [--json]",
     "  bb aks retro [--project ID] [--json]",
+    "  bb aks strategy create --title T [--vision V] [--value V] [--differentiation D] [--goals \"A|B\"] [--metrics \"quality=8\"] [--guardrails \"coverage>=80\"] [--horizon H] [--json]",
+    "  bb aks strategy list [--status S] [--json]",
+    "  bb aks strategy show <id> [--json]",
+    "  bb aks plan create --title T --goal G [--strategy ID] [--scope S] [--assumptions A] [--risks R] [--rollback B] [--status S] [--json]",
+    "  bb aks plan list [--status S] [--strategy ID] [--json]",
+    "  bb aks plan show <id> [--json]",
+    "  bb aks cycle start --hypothesis H [--kind strategy|planning|implementation] [--plan ID] [--strategy ID] [--task ID] [--baseline \"score=7\"] [--guardrails \"coverage>=80\"] [--parent ID] [--json]",
+    "  bb aks cycle close <id> [--evaluation \"score=8\"] [--verdict keep|iterate|revert|stop] [--note TEXT] [--json]",
+    "  bb aks cycle list|status [--kind K] [--plan ID] [--strategy ID] [--task ID] [--patience N] [--min-delta N] [--all] [--json]",
+    "  bb aks cycle show <id> [--json]",
+    "  bb aks decision create --key K --title T --options \"A|B\" [--context C] [--blocking] [--scope project|global] [--json]",
+    "  bb aks decision list [--status S] [--all] [--json]",
+    "  bb aks decision resolve <id> --choice N --rationale R [--json]",
+    "  bb aks decision reopen <id> [--note TEXT] [--json]",
     "  bb aks project status [--project ID] [--json]",
     "  bb aks project rebind --to <aksProjectId> [--external ID] [--dry-run] [--project ID] [--json]",
     "  bb aks project reconcile [--all] [--dry-run] [--project ID] [--json]",
@@ -4509,11 +4921,15 @@ export default async function plugin(bb: BbPluginApi) {
     "value", "status", "percent", "error", "note", "to", "external", "server",
     "kind", "field", "tags", "tag", "role", "assignee", "command", "output",
     "expect", "reason", "timeout",
+    "vision", "value", "differentiation", "goals", "metrics", "guardrails", "horizon", "owner",
+    "strategy", "goal", "scope", "assumptions", "risks", "rollback",
+    "plan", "hypothesis", "baseline", "evaluation", "verdict", "patience", "min-delta", "parent",
+    "context", "options", "choice", "rationale",
   ]);
   const booleanOptions = new Set([
     "json", "brief", "replace", "include-proposed", "help",
     "all", "online", "dry-run", "offline", "update", "report",
-    "force", "fail",
+    "force", "fail", "blocking",
   ]);
 
   function parseCli(argv: string[]): {
@@ -4601,6 +5017,10 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "test", summary: "Record tests, repairs, coverage, mutation and TDD status", usage: "bb aks test <record|repair|coverage|mutation|status> [options]" },
       { name: "check", summary: "Record static analysis and security checks and show check status", usage: "bb aks check <record|status> [options]" },
       { name: "retro", summary: "Show project quality retrospective", usage: "bb aks retro [--json]" },
+      { name: "strategy", summary: "Create, list or read project strategies", usage: "bb aks strategy <create|list|show> [options]" },
+      { name: "plan", summary: "Create, list or read project plans", usage: "bb aks plan <create|list|show> [options]" },
+      { name: "cycle", summary: "Run development cycles and check the stop rule", usage: "bb aks cycle <start|close|list|show|status> [options]" },
+      { name: "decision", summary: "Create, list, resolve or reopen project decisions", usage: "bb aks decision <create|list|resolve|reopen> [options]" },
       { name: "project", summary: "Inspect project binding health and rebind to a canonical AKS project", usage: "bb aks project <status|rebind> [options]" },
       { name: "skills", summary: "List, search, read, draft, promote, archive and sync AKS global or project skills", usage: "bb aks skills <list|search|get|draft|promote|archive|sync|project> [options]" },
     ],
@@ -5264,6 +5684,182 @@ export default async function plugin(bb: BbPluginApi) {
               return { exitCode: result.ok === false ? 1 : 0, stdout: lines.join("\n") };
             }
             throw new Error(`Unknown skills action: ${action}`);
+          }
+          case "strategy": {
+            const action = positionals[0] ?? "list";
+            const rest = positionals.slice(1);
+            if (action === "create") {
+              const result = await knowledge({
+                operation: "strategy_create",
+                input: omitUndefined({
+                  title: values.title,
+                  vision: values.vision,
+                  valueProposition: values.value,
+                  differentiation: values.differentiation,
+                  goals: values.goals,
+                  metrics: values.metrics,
+                  guardrails: values.guardrails,
+                  horizon: values.horizon,
+                  owner: values.owner,
+                }),
+              }, context);
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : `Strategy created: ${String(asRecord(asRecord(result).strategy).title ?? "")}` };
+            }
+            if (action === "list") {
+              const result = await knowledge({
+                operation: "strategy_list",
+                input: omitUndefined({ status: values.status }),
+              }, context);
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : String(result) };
+            }
+            if (action === "show" || action === "get") {
+              const id = parseIntOption(values, "id", 1, 1_000_000) ?? Number(rest[0]);
+              if (!Number.isInteger(id) || id < 1) throw new Error("strategy show requires an id");
+              const result = await knowledge({ operation: "strategy_get", input: { id } }, context);
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : String(asRecord(result).title ?? "") };
+            }
+            throw new Error(`Unknown strategy action: ${action}`);
+          }
+          case "plan": {
+            const action = positionals[0] ?? "list";
+            const rest = positionals.slice(1);
+            if (action === "create") {
+              const result = await knowledge({
+                operation: "plan_create",
+                input: omitUndefined({
+                  strategyId: parseIntOption(values, "strategy", 1, 1_000_000),
+                  title: values.title,
+                  goal: values.goal,
+                  scope: values.scope,
+                  assumptions: values.assumptions,
+                  risks: values.risks,
+                  rollbackPlan: values.rollback,
+                  status: values.status,
+                }),
+              }, context);
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : `Plan created: ${String(asRecord(asRecord(result).plan).title ?? "")}` };
+            }
+            if (action === "list") {
+              const result = await knowledge({
+                operation: "plan_list",
+                input: omitUndefined({
+                  status: values.status,
+                  strategyId: parseIntOption(values, "strategy", 1, 1_000_000),
+                }),
+              }, context);
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : String(result) };
+            }
+            if (action === "show" || action === "get") {
+              const id = parseIntOption(values, "id", 1, 1_000_000) ?? Number(rest[0]);
+              if (!Number.isInteger(id) || id < 1) throw new Error("plan show requires an id");
+              const result = await knowledge({ operation: "plan_get", input: { id } }, context);
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : String(asRecord(result).title ?? "") };
+            }
+            throw new Error(`Unknown plan action: ${action}`);
+          }
+          case "cycle": {
+            const action = positionals[0] ?? "list";
+            const rest = positionals.slice(1);
+            if (action === "start") {
+              const result = await knowledge({
+                operation: "cycle_start",
+                input: omitUndefined({
+                  kind: values.kind,
+                  strategyId: parseIntOption(values, "strategy", 1, 1_000_000),
+                  planId: parseIntOption(values, "plan", 1, 1_000_000),
+                  taskId: values.task,
+                  hypothesis: values.hypothesis,
+                  baseline: values.baseline,
+                  guardrails: values.guardrails,
+                  parentCycleId: parseIntOption(values, "parent", 1, 1_000_000),
+                }),
+              }, context);
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : `Cycle #${String(asRecord(asRecord(result).cycle).id ?? "?")} started` };
+            }
+            if (action === "close") {
+              const id = parseIntOption(values, "id", 1, 1_000_000) ?? Number(rest[0]);
+              if (!Number.isInteger(id) || id < 1) throw new Error("cycle close requires an id");
+              const result = await knowledge({
+                operation: "cycle_close",
+                input: omitUndefined({
+                  id, evaluation: values.evaluation, verdict: values.verdict, note: values.note,
+                }),
+              }, context);
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : `Cycle #${id}: ${String(asRecord(asRecord(result).cycle).verdict ?? "")}` };
+            }
+            if (action === "list") {
+              const result = await knowledge({
+                operation: "cycle_list",
+                input: omitUndefined({
+                  kind: values.kind,
+                  strategyId: parseIntOption(values, "strategy", 1, 1_000_000),
+                  planId: parseIntOption(values, "plan", 1, 1_000_000),
+                  taskId: values.task,
+                }),
+              }, context);
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : String(result) };
+            }
+            if (action === "status") {
+              const result = await knowledge({
+                operation: "cycle_status",
+                input: omitUndefined({
+                  kind: values.kind,
+                  strategyId: parseIntOption(values, "strategy", 1, 1_000_000),
+                  planId: parseIntOption(values, "plan", 1, 1_000_000),
+                  taskId: values.task,
+                  patience: parseIntOption(values, "patience", 1, 100),
+                  minDelta: parseNumberOption(values, "min-delta", 0, 1_000_000),
+                }),
+              }, context);
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : formatCycleStatus(result) };
+            }
+            if (action === "show" || action === "get") {
+              const id = parseIntOption(values, "id", 1, 1_000_000) ?? Number(rest[0]);
+              if (!Number.isInteger(id) || id < 1) throw new Error("cycle show requires an id");
+              const result = await knowledge({ operation: "cycle_get", input: { id } }, context);
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : String(asRecord(result).id ?? "") };
+            }
+            throw new Error(`Unknown cycle action: ${action}`);
+          }
+          case "decision": {
+            const action = positionals[0] ?? "list";
+            const rest = positionals.slice(1);
+            if (action === "create") {
+              const result = await knowledge({
+                operation: "decision_create",
+                input: omitUndefined({
+                  scope: values.scope,
+                  key: values.key,
+                  title: values.title,
+                  context: values.context,
+                  options: values.options,
+                  blocking: flags.has("blocking") || undefined,
+                }),
+              }, context);
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : `Decision m_${String(asRecord(asRecord(result).memory).id ?? "?")} created` };
+            }
+            if (action === "list") {
+              const result = await knowledge({
+                operation: "decision_list",
+                input: omitUndefined({ status: values.status, all: flags.has("all") || undefined }),
+              }, context);
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : String(result) };
+            }
+            if (action === "resolve" || action === "reopen") {
+              const id = values.id ?? rest[0];
+              if (!id) throw new Error(`decision ${action} requires an id`);
+              const result = await knowledge({
+                operation: action === "resolve" ? "decision_resolve" : "decision_reopen",
+                input: omitUndefined({
+                  id,
+                  choice: parseIntOption(values, "choice", 1, 100),
+                  rationale: values.rationale,
+                  note: values.note,
+                }),
+              }, context);
+              return { exitCode: 0, stdout: jsonOutput ? json(result) : `Decision m_${String(asRecord(asRecord(result).decision).memory_id ?? "?")}: ${String(asRecord(asRecord(result).decision).status ?? "")}` };
+            }
+            throw new Error(`Unknown decision action: ${action}`);
           }
           default:
             throw new Error(`Unknown command: ${command}`);

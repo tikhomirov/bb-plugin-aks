@@ -36,6 +36,8 @@ const ROLE_READ_OPERATIONS = [
   'task_get', 'task_list', 'retro',
   'skills_list', 'skills_search', 'skills_get',
   'project_skills_list', 'project_skill_get',
+  'strategy_list', 'strategy_get', 'plan_list', 'plan_get',
+  'cycle_list', 'cycle_get', 'cycle_status', 'decision_list',
 ];
 const ROLE_OPERATION_POLICY = {
   orchestrator: new Set([
@@ -45,6 +47,22 @@ const ROLE_OPERATION_POLICY = {
     'project_adopt', 'project_bind', 'project_rebind', 'project_reconcile', 'project_resolve',
     'task_start', 'task_set_dor', 'task_assign', 'task_report', 'task_repair',
     'task_unblock', 'task_reopen', 'task_done',
+    'cycle_start', 'cycle_close',
+    'decision_create', 'decision_resolve', 'decision_reopen',
+  ]),
+  strategist: new Set([
+    ...ROLE_READ_OPERATIONS,
+    'remember', 'forget',
+    'strategy_create', 'plan_create',
+    'cycle_start', 'cycle_close',
+    'decision_create', 'decision_resolve', 'decision_reopen',
+  ]),
+  planner: new Set([
+    ...ROLE_READ_OPERATIONS,
+    'remember', 'forget',
+    'plan_create', 'task_start', 'task_set_dor', 'task_assign',
+    'cycle_start', 'cycle_close',
+    'decision_create',
   ]),
   'test-writer': new Set([
     ...ROLE_READ_OPERATIONS,
@@ -2378,6 +2396,51 @@ try {
         break;
       case 'project_adopt':
         result = callProjectAdopt(store, db, context, input, request.home);
+        break;
+      case 'strategy_create':
+        result = store.strategyCreate(context, input);
+        break;
+      case 'strategy_list':
+        result = store.strategyList(context, input);
+        break;
+      case 'strategy_get':
+        result = store.strategyGet(context, input);
+        break;
+      case 'plan_create':
+        result = store.planCreate(context, input);
+        break;
+      case 'plan_list':
+        result = store.planList(context, input);
+        break;
+      case 'plan_get':
+        result = store.planGet(context, input);
+        break;
+      case 'cycle_start':
+        result = store.cycleStart(context, input);
+        break;
+      case 'cycle_close':
+        result = store.cycleClose(context, input);
+        break;
+      case 'cycle_list':
+        result = store.cycleList(context, input);
+        break;
+      case 'cycle_get':
+        result = store.cycleGet(context, input);
+        break;
+      case 'cycle_status':
+        result = store.cycleStatus(context, input);
+        break;
+      case 'decision_create':
+        result = store.decisionCreate(context, input);
+        break;
+      case 'decision_list':
+        result = store.decisionList(context, input);
+        break;
+      case 'decision_resolve':
+        result = store.decisionResolve(context, input);
+        break;
+      case 'decision_reopen':
+        result = store.decisionReopen(context, input);
         break;
       default:
         throw new Error(`Unsupported operation: ${request.operation}`);

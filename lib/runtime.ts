@@ -60,7 +60,26 @@ export interface KnowledgeRequest {
     | "project_skill_draft"
     | "project_skill_transition"
     | "project_skills_sync"
-    | "project_adopt";
+    | "project_adopt"
+    | "graph"
+    | "semantic_status"
+    | "semantic_update"
+    | "semantic_reindex"
+    | "strategy_create"
+    | "strategy_list"
+    | "strategy_get"
+    | "plan_create"
+    | "plan_list"
+    | "plan_get"
+    | "cycle_start"
+    | "cycle_close"
+    | "cycle_list"
+    | "cycle_get"
+    | "cycle_status"
+    | "decision_create"
+    | "decision_list"
+    | "decision_resolve"
+    | "decision_reopen";
   input?: Record<string, unknown>;
   serverId?: string;
   externalProjectId?: string;

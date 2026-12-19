@@ -1686,6 +1686,131 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     expect(JSON.parse(cliRetro.stdout)).toMatchObject({ project: "LIF", tasks: 1 });
   }, 45000);
 
+  it("exposes strategy, plan, cycle and decision tools with blocking decision enforcement", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-strategy-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "strategy");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_strategy", name: "Strategy BB", sources: [{ path: workspace }] }],
+    });
+    ctx.setThreadMode("thr_strategy", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_strategy", name: "Strategy", path: workspace, code: "STR" });
+    const context = { projectId: "proj_strategy", threadId: "thr_strategy" };
+    const strategistContext = { projectId: "proj_strategy", threadId: "thr_strategist" };
+    ctx.setThreadMode("thr_strategist", "worker", { aksRole: "strategist" });
+
+    const strategyText = await ctx.harness.behavior.callAgentTool(
+      "aks_strategy",
+      {
+        action: "create", title: "Direction", vision: "Shared memory",
+        goals: ["Adoption"], metrics: ["quality=8"], guardrails: ["coverage>=80"],
+      },
+      strategistContext,
+    );
+    expect(String(strategyText)).toContain("Direction");
+    const strategies = JSON.parse(String(await ctx.harness.behavior.callAgentTool(
+      "aks_strategy", { action: "list" }, strategistContext,
+    )));
+    expect(strategies).toHaveLength(1);
+    const strategyId = strategies[0].id as number;
+
+    const planText = await ctx.harness.behavior.callAgentTool(
+      "aks_plan",
+      { action: "create", strategyId, title: "MVP plan", goal: "Ship cycles", rollbackPlan: "revert cycle" },
+      strategistContext,
+    );
+    expect(String(planText)).toContain("MVP plan");
+    const plans = JSON.parse(String(await ctx.harness.behavior.callAgentTool(
+      "aks_plan", { action: "list", strategyId }, strategistContext,
+    )));
+    expect(plans).toHaveLength(1);
+    const planId = plans[0].id as number;
+
+    const cycleText = await ctx.harness.behavior.callAgentTool(
+      "aks_cycle",
+      {
+        action: "start", kind: "implementation", planId, hypothesis: "Cycle improves quality",
+        baseline: "score=7;coverage=88", guardrails: ["coverage>=80"],
+      },
+      strategistContext,
+    );
+    expect(String(cycleText)).toContain("open");
+    const cycles = JSON.parse(String(await ctx.harness.behavior.callAgentTool(
+      "aks_cycle", { action: "list", planId }, strategistContext,
+    )));
+    expect(cycles).toHaveLength(1);
+    const closedText = await ctx.harness.behavior.callAgentTool(
+      "aks_cycle",
+      {
+        action: "close", id: cycles[0].id, evaluation: "score=8;coverage=90", verdict: "keep", note: "improved",
+      },
+      strategistContext,
+    );
+    expect(String(closedText)).toContain("closed");
+    const cycleStatusText = await ctx.harness.behavior.callAgentTool(
+      "aks_cycle", { action: "status", planId }, strategistContext,
+    );
+    expect(String(cycleStatusText)).toContain("Recommended: iterate");
+
+    const decisionText = await ctx.harness.behavior.callAgentTool(
+      "aks_decision",
+      {
+        action: "create", key: "storage", title: "Choose storage", options: ["SQLite", "Postgres"], blocking: true,
+      },
+      context,
+    );
+    expect(String(decisionText)).toContain("Choose storage");
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Storage task", kind: "docs" },
+      context,
+    )).rejects.toThrow(/blocking decision.*Choose storage/i);
+    const decisions = JSON.parse(String(await ctx.harness.behavior.callAgentTool(
+      "aks_decision", { action: "list" }, context,
+    )));
+    expect(decisions).toHaveLength(1);
+    await ctx.harness.behavior.callAgentTool(
+      "aks_decision",
+      { action: "resolve", id: `m_${decisions[0].memory_id}`, choice: 1, rationale: "Local-first" },
+      context,
+    );
+    const started = await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Storage task", kind: "docs", operationId: "strategy-task-start" },
+      context,
+    );
+    expect(String(started)).toContain("STR-1");
+
+    const cliStrategy = await ctx.harness.behavior.runCli(
+      ["strategy", "list", "--json"],
+      context,
+    );
+    expect(cliStrategy.exitCode).toBe(0);
+    expect(JSON.parse(cliStrategy.stdout)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ title: "Direction" }),
+    ]));
+
+    const planning = await ctx.harness.behavior.callRpc("planning_state", {
+      projectId: "proj_strategy",
+    }) as Record<string, any>;
+    expect(planning.strategies).toHaveLength(1);
+    expect(planning.plans).toHaveLength(1);
+    expect(planning.cycles).toHaveLength(1);
+    expect(planning.cycleStatus).toMatchObject({ recommended: "iterate", last_cycle_id: cycles[0].id });
+    expect(planning.decisions).toHaveLength(1);
+    const uiDecision = await ctx.harness.behavior.callRpc("planning_action", {
+      projectId: "proj_strategy",
+      action: "decision_create",
+      input: { key: "ui", title: "UI decision", options: ["A", "B"] },
+    }) as Record<string, any>;
+    expect(uiDecision.ok).toBe(true);
+    const planningAfter = await ctx.harness.behavior.callRpc("planning_state", {
+      projectId: "proj_strategy",
+    }) as Record<string, any>;
+    expect(planningAfter.decisions.some((decision: { title: string }) => decision.title === "UI decision")).toBe(true);
+  });
+
   it("syncs internal skills during activation and links them into the BB skills catalog", async () => {
     const ctx = await setup();
     const status = await ctx.harness.behavior.callRpc("activation_status", null) as Record<string, any>;
@@ -1973,6 +2098,33 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(researcherTools).not.toContain("aks_task_start");
     expect(researcherTools).not.toContain("aks_task_verify");
     expect(researcherTools).not.toContain("aks_remember");
+    expect(researcherTools).not.toContain("aks_strategy");
+
+    const strategist = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "worker", aksRole: "strategist" }),
+    );
+    const strategistTools = strategist.tools.map((tool) => tool.name);
+    expect(strategistTools).toEqual(expect.arrayContaining([
+      "aks_recall", "aks_remember", "aks_project_status", "aks_strategy", "aks_plan",
+      "aks_cycle", "aks_decision",
+    ]));
+    expect(strategistTools).not.toContain("aks_spawn_worker");
+    expect(strategistTools).not.toContain("aks_task_done");
+    expect(strategist.instructions).toMatch(/strategist|стратег/i);
+    expect(strategist.instructions).toMatch(/cycle|цикл/i);
+
+    const planner = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "worker", aksRole: "planner" }),
+    );
+    const plannerTools = planner.tools.map((tool) => tool.name);
+    expect(plannerTools).toEqual(expect.arrayContaining([
+      "aks_plan", "aks_strategy", "aks_cycle", "aks_task_start", "aks_task_set_dor",
+      "aks_task_assign",
+    ]));
+    expect(plannerTools).not.toContain("aks_task_done");
+    expect(plannerTools).not.toContain("aks_spawn_worker");
+    expect(planner.instructions).toMatch(/planner|планиров/i);
+    expect(planner.instructions).toMatch(/DoR/);
 
     ctx.setThreadMode("thr_verifier_direct", "worker", { aksRole: "verifier", aksTaskId: "MOD-1" });
     await expect(ctx.harness.behavior.callAgentTool(
