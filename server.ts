@@ -4439,7 +4439,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (state.mode === "orchestrator" || (state.mode === "worker" && activePolicy.readOnlyCode)) {
         const roleLabel = state.mode === "orchestrator" ? "orchestrator" : `worker role ${state.role}`;
         const readOnlyMode = await enforceReadOnlyProvider(threadId, providerId, roleLabel);
-        if (readOnlyMode === "plan-command" && !hasPlanCommandMention(blocks) && !/^\/plan(?:\s|$)/u.test(text.trim())) {
+        if (readOnlyMode === "plan-command" && !hasPlanCommandMention(blocks)) {
           return {
             action: "reject",
             message: `AKS ${roleLabel} is read-only: editor and shell writes are blocked by provider plan mode. Send the request in plan mode — use the composer's /plan command (the AKS panel inserts it automatically) or start the message with /plan.`,
