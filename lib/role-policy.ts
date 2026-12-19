@@ -2,9 +2,10 @@
 // instructions. Both `bb.agents.configure` and host-side checks derive from
 // this table, so a thread never receives conflicting role instructions.
 
-export const WORKER_ROLES = ["strategist", "planner", "test-writer", "implementer", "verifier", "researcher"] as const;
+export const WORKER_ROLES = ["planner", "test-writer", "implementer", "verifier", "researcher"] as const;
 export type WorkerRole = (typeof WORKER_ROLES)[number];
-export type AksMode = "off" | "orchestrator" | "worker";
+export const DEFAULT_WORKER_ROLE: WorkerRole = "implementer";
+export type AksMode = "off" | "strategist" | "orchestrator" | "worker";
 
 export const MEMORY_READ_TOOLS = ["aks_recall", "aks_get", "aks_history"] as const;
 export const MEMORY_CORE_TOOLS = [...MEMORY_READ_TOOLS, "aks_remember"] as const;
@@ -28,13 +29,11 @@ export const ORCHESTRATOR_TOOLS = [
   ...ORCHESTRATION_TOOLS,
 ] as const;
 
+export const STRATEGIST_TOOLS = ORCHESTRATOR_TOOLS;
+
 export const OFF_TOOLS = [...ALL_MEMORY_TOOLS, "aks_mode_enter"] as const;
 
 export const WORKER_TOOL_SETS: Record<WorkerRole, string[]> = {
-  strategist: [
-    ...ALL_MEMORY_TOOLS, "aks_project_status", "aks_task_get", "aks_task_list",
-    ...STRATEGY_TOOLS,
-  ],
   planner: [
     ...ALL_MEMORY_TOOLS, "aks_project_status", "aks_task_get", "aks_task_list",
     "aks_task_start", "aks_task_set_dor", "aks_task_assign",
@@ -79,6 +78,15 @@ export const ORCHESTRATOR_POLICY: RolePolicy = {
   permissionMode: "accept-edits",
 };
 
+export const STRATEGIST_POLICY: RolePolicy = {
+  mode: "strategist",
+  role: null,
+  tools: STRATEGIST_TOOLS,
+  readOnlyCode: true,
+  readOnlyMemory: false,
+  permissionMode: "accept-edits",
+};
+
 export const OFF_POLICY: RolePolicy = {
   mode: "off",
   role: null,
@@ -89,14 +97,6 @@ export const OFF_POLICY: RolePolicy = {
 };
 
 export const WORKER_POLICIES: Record<WorkerRole, RolePolicy> = {
-  strategist: {
-    mode: "worker",
-    role: "strategist",
-    tools: WORKER_TOOL_SETS.strategist,
-    readOnlyCode: true,
-    readOnlyMemory: false,
-    permissionMode: "accept-edits",
-  },
   planner: {
     mode: "worker",
     role: "planner",
@@ -155,7 +155,7 @@ export function normalizeModeRole(
   role?: string | null,
 ): { mode: AksMode; role: WorkerRole | null } {
   if (mode === "worker") {
-    return { mode, role: isWorkerRole(role) ? role : "researcher" };
+    return { mode, role: isWorkerRole(role) ? role : DEFAULT_WORKER_ROLE };
   }
   return { mode, role: null };
 }
@@ -163,10 +163,12 @@ export function normalizeModeRole(
 /** Canonical thread metadata parser used everywhere taskId/mode/role are read. */
 export function parseThreadMetadata(meta: Record<string, unknown>): ThreadModeState {
   const rawMode = meta.aksMode;
-  const mode: AksMode = rawMode === "orchestrator" || rawMode === "worker" ? rawMode : "off";
+  const mode: AksMode = rawMode === "strategist" || rawMode === "orchestrator" || rawMode === "worker"
+    ? rawMode
+    : "off";
   let role = typeof meta.aksRole === "string" && meta.aksRole.trim() ? meta.aksRole.trim() : null;
   if (mode === "worker") {
-    if (!isWorkerRole(role)) role = "researcher";
+    if (!isWorkerRole(role)) role = DEFAULT_WORKER_ROLE;
   } else {
     role = null;
   }
@@ -206,12 +208,17 @@ export function resolveCanonicalTaskId(
 }
 
 export function policyForState(state: Pick<ThreadModeState, "mode" | "role">): RolePolicy {
+  if (state.mode === "strategist") return STRATEGIST_POLICY;
   if (state.mode === "orchestrator") return ORCHESTRATOR_POLICY;
   if (state.mode === "worker") {
-    const role = isWorkerRole(state.role) ? state.role : "researcher";
+    const role = isWorkerRole(state.role) ? state.role : DEFAULT_WORKER_ROLE;
     return WORKER_POLICIES[role];
   }
   return OFF_POLICY;
+}
+
+export function requiresPlanMode(state: Pick<ThreadModeState, "mode" | "role">): boolean {
+  return policyForState(state).readOnlyCode;
 }
 
 export function toolsForState(state: Pick<ThreadModeState, "mode" | "role">): string[] {
@@ -228,6 +235,18 @@ export function instructionsForState(state: ThreadModeState): string {
     ].join("\n");
   }
   const taskLine = state.taskId ? ` Current AKS task: ${JSON.stringify(state.taskId)}.` : "";
+  if (state.mode === "strategist") {
+    return [
+      "AKS mode: strategist. You are the AKS strategist for this thread: own product direction, value, strategy, decisions and development cycles; AKS is the single durable memory and task system for this project.",
+      "Execution environment: code read-only (plan mode). You cannot edit files or run write commands; all code changes and evidence runs happen in worker threads in a working copy.",
+      "1. Read memory, history, retro, project docs and existing strategies/plans/decisions. Compare options explicitly before choosing; state vision, user value, differentiation, measurable goals, metrics and guardrails.",
+      "2. Create strategies with aks_strategy, plans with aks_plan, and decisions with aks_decision. Mark a decision blocking when work must wait for the choice; open blocking decisions block task start/unblock until resolved.",
+      "3. Run strategy cycles with aks_cycle: start with hypothesis/baseline/guardrails, close with evaluation and verdict, and check aks_cycle action=status before another cycle. Stop when the stop-rule recommends stop, guardrails regress or no verified improvement is possible; record the stop reason.",
+      "4. You have orchestrator-level tools: inspect project/tasks, start tasks with DoR, assign roles and delegate with aks_spawn_worker using planner, test-writer, implementer, verifier or researcher. Manage workers with aks_worker_wait, aks_worker_output, aks_worker_send and aks_worker_list. Never start provider subagents, background processes or shell `bb thread spawn`.",
+      "5. Use project and global skills through aks_skills. Drafts are for repeatable procedures not already covered; global skills are managed by the human.",
+      "6. Do not edit code, do not silently rewrite rules, do not set tasks done without gates and verification. Close only with aks_task_done after all gates pass, then aks_retro and a brief human report.",
+    ].join("\n");
+  }
   if (state.mode === "orchestrator") {
     return [
       "AKS mode: orchestrator. You are the AKS orchestrator for this thread and own the AKS task workflow; AKS is the single durable memory and task system for this project.",
@@ -235,25 +254,19 @@ export function instructionsForState(state: ThreadModeState): string {
       "1. Clarify first with the `grill-me` skill when available. Simple task: at most 3–5 questions; medium: 5–8; split a complex task into parts. Offer a recommended default, look up facts yourself and ask one round at a time. Stop once the goal plus DoR (acceptance_criteria, test_plan, dependencies, constraints) and kind/role are clear.",
       "2. Run aks_project_status to verify path, code and gates; fix a pathless or duplicate binding first.",
       "3. Start the task with aks_task_start and fill DoR with aks_task_set_dor. Do not implement code yourself and do not record test claims; worker evidence is a real command run recorded with aks_task_run.",
-      "4. Delegate with aks_spawn_worker using roles: strategist (direction, value, strategy and strategy cycles), planner (plan, task breakdown and DoR), test-writer (RED run with expect=fail and reason), implementer (GREEN run with expect=pass, metrics, report), verifier (independent aks_task_verify). Manage workers with aks_worker_wait, aks_worker_output, aks_worker_send and aks_worker_list. Never start provider subagents, background processes or shell `bb thread spawn`.",
+      "4. Delegate with aks_spawn_worker using roles: planner (plan, task breakdown and DoR), test-writer (RED run with expect=fail and reason), implementer (GREEN run with expect=pass, metrics, report), verifier (independent aks_task_verify), researcher (read-only investigation). For product direction and strategy creation use strategist mode. Manage workers with aks_worker_wait, aks_worker_output, aks_worker_send and aks_worker_list. Never start provider subagents, background processes or shell `bb thread spawn`.",
       "5. Use project and global skills through aks_skills. Drafts are for repeatable procedures not already covered; global skills are managed by the human.",
       "6. Track development cycles with aks_cycle: check aks_cycle action=status before another cycle, record baseline/evaluation/verdict honestly, and stop when the stop-rule recommends stop or guardrails are violated.",
       "7. Accept results, verify evidence is bound to the current revision, close only with aks_task_done after all gates pass, then aks_retro and a brief human report.",
     ].join("\n");
   }
-  const role = (isWorkerRole(state.role) ? state.role : "researcher") as WorkerRole;
+  const role = (isWorkerRole(state.role) ? state.role : DEFAULT_WORKER_ROLE) as WorkerRole;
   const common = [
     `AKS mode: worker, role: ${role}. You are a worker child thread, NOT the AKS orchestrator.${taskLine}`,
     "Do not take over the orchestrator task cycle: do not spawn subagents, background processes or workers (no aks_spawn_worker, no provider subagents).",
     "Use project skills through aks_skills (global skills are read-only and managed by the human). Report concisely back to the orchestrator in your final answer.",
   ];
   const duties: Record<WorkerRole, string[]> = {
-    strategist: [
-      "You own product direction and value, not implementation details.",
-      "Read memory, retro, project docs and existing strategies/plans. State vision, user value, differentiation, measurable goals and guardrails; compare options before choosing.",
-      "Create or inspect strategies with aks_strategy, plans with aks_plan, and record blocking decisions with aks_decision. Run strategy cycles with aks_cycle and close them with evidence; stop when aks_cycle action=status recommends stop or guardrails regress.",
-      "Do not edit code, do not set tasks done and do not silently rewrite rules; escalate contradictions to the human.",
-    ],
     planner: [
       "Turn the strategy into an executable plan and task graph.",
       "Create a plan with aks_plan (scope, assumptions, risks, rollback), then decompose it into small vertical tasks with DoR fields and a test plan using aks_task_start, aks_task_set_dor and aks_task_assign.",

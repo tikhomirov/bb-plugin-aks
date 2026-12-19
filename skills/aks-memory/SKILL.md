@@ -23,35 +23,40 @@ AKS is opt-in per BB thread:
   («используй AKS» or `/aks`), the plugin enables orchestrator mode via the
   dispatch hook; if tools become available next turn, you can also call
   `aks_mode_enter`.
+- **strategist**: selected explicitly in the AKS panel or chosen as the new
+  thread's mode after creation. Owns direction, value, strategy, plans, cycles
+  and decisions with orchestrator-level task/worker tools, while remaining
+  read-only for code in provider-enforced plan mode.
 - **orchestrator**: selected explicitly in the AKS panel (mode buttons
-  `off` / `orchestrator` / `worker`, plus a worker role selector), enabled by
-  `/aks` or «используй AKS», or via `aks_mode_enter`. Only this mode follows
-  the full cycle below. Has memory, project/task/skills/retro and worker
-  orchestration tools. The orchestrator is read-only for code: its turns must
-  run in provider-enforced plan mode (`/plan` command mention added by the
-  AKS composer, or OpenCode plan session), and providers without read-only
-  plan mode fail closed. It never edits files, runs write shell commands or
-  records test evidence; code changes and real RED/GREEN evidence runs
-  (`aks_task_run`) happen only in workers.
+  `off` / `strategist` / `orchestrator` / `worker`, plus a worker role
+  selector), enabled by `/aks` or «используй AKS», or via `aks_mode_enter`.
+  Only this mode follows the full cycle below. Has memory,
+  project/task/skills/retro and worker orchestration tools. The orchestrator
+  is read-only for code: its turns must run in provider-enforced plan mode
+  (`/plan` command mention added by the AKS composer, or OpenCode plan
+  session), and providers without read-only plan mode fail closed. It never
+  edits files, runs write shell commands or records test evidence; code
+  changes and real RED/GREEN evidence runs (`aks_task_run`) happen only in
+  workers.
 - **worker**: a child BB thread created by the orchestrator via
   `aks_spawn_worker`, or a new thread explicitly started in worker mode from
-  the AKS panel, with roles `strategist`, `planner`, `test-writer`,
-  `implementer`, `verifier`, `researcher` and metadata `aksMode`, `aksRole`,
-  `aksTaskId` (task id is optional for strategist/planner). Each role gets
-  only its own tools and instructions and is not the orchestrator. Strategist
-  owns direction, value, strategy, decisions and strategy cycles; planner
-  turns strategy into plans and task breakdown with DoR. Verifier and
-  researcher are read-only for memory; strategist, planner, verifier and
-  researcher run in the provider's read-only plan mode, and verifier writes
-  only the verdict through `aks_task_verify`. Do not spawn workers or
-  subagents from a worker thread.
+  the AKS panel, with roles `planner`, `test-writer`, `implementer`,
+  `verifier`, `researcher` (default `implementer`) and metadata `aksMode`,
+  `aksRole`, `aksTaskId` (task id is optional for planner). Each role gets
+  only its own tools and instructions and is not the orchestrator. Planner
+  turns strategy into plans and task breakdown with DoR and is read-only for
+  code in provider plan mode. Verifier and researcher are read-only for
+  memory; verifier writes only the verdict through `aks_task_verify`. Do not
+  spawn workers or subagents from a worker thread.
 
-For a new thread the AKS panel lets you choose the mode/role before the first
-message; each composer choice is a separate pending intent claimed atomically
-by exactly one new thread (two new threads of one project never steal each
-other's mode) and stored in its metadata. The composer chip always shows the
-active mode/role. Workers are bound to `aksTaskId`; task-scope memory and
-operations always use that canonical task ID.
+A new thread starts in `off`; the mode/role is chosen explicitly in the AKS
+panel after the thread exists. The plugin never assigns a pending mode by FIFO
+or creation time: `message.dispatch` applies an intent only from this plugin's
+trusted `experimental_submission` with the exact `intentId`, validates the
+project and plugin ownership, binds it to that specific thread and stays
+idempotent on repeats (another thread cannot claim it). The composer chip
+always shows the active mode/role. Workers are bound to `aksTaskId`; task-scope
+memory and operations always use that canonical task ID.
 
 **Never start provider-native subagents, background processes or shell
 `bb thread spawn`.** In AKS mode, workers are BB threads created only with
@@ -119,12 +124,17 @@ mode/role):
 - `aks_project_skills_sync` — sync `<project>/.agents/skills` with the project
   skill registry, removing old symlinks to global skills and registering real
   project directories.
-- `aks_spawn_worker` — spawn a BB worker thread for a role (`strategist`,
-  `planner`, `test-writer`, `implementer`, `verifier`, `researcher`) with
+- `aks_spawn_worker` — spawn a BB worker thread for a role (`planner`,
+  `test-writer`, `implementer`, `verifier`, `researcher`) with
   parent link, environment reuse, host-configured provider/model/reasoning
   defaults (`aks_worker_execution`) and AKS metadata (orchestrator only).
-  Agent-supplied model/permission arguments are ignored; strategist, planner,
-  verifier and researcher require a provider with read-only plan mode.
+  The spawn attempt is durable and keyed by project, parent thread, task, role
+  and `attemptId`: its first input is held in `message.dispatch` until
+  `task_assign` is confirmed, and retrying with the same `attemptId` recovers
+  an unknown spawn from BB metadata instead of creating a duplicate thread
+  (use a new `attemptId` only for a deliberate new launch). Agent-supplied
+  model/permission arguments are ignored; planner, verifier and researcher
+  require a provider with read-only plan mode.
 - `aks_worker_wait`, `aks_worker_output`, `aks_worker_send`, `aks_worker_list` —
   wait for, read, message and list child worker threads (orchestrator only).
 
@@ -145,7 +155,7 @@ task cycle:
 4. `aks_cycle` (`action: "status"`) — stop-rule recommendation. Stop when it
    recommends `stop`, the last verdict is `revert`/`stop`, guardrails are
    violated or no verified improvement is possible; record the stop reason.
-5. Delegate direction to a **strategist** worker and decomposition to a
+5. Use **strategist** mode for direction and delegate decomposition to a
    **planner** worker when the task is large; implementation still goes to
    test-writer → implementer → verifier.
 

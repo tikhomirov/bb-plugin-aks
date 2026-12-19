@@ -921,7 +921,7 @@ describe("AKS Memory page", () => {
       state: {
         ...baseState,
         mode: input.mode,
-        role: input.mode === "worker" ? (input.role ?? "researcher") : null,
+        role: input.mode === "worker" ? (input.role ?? "implementer") : null,
       },
     }));
     const composer = {
@@ -976,6 +976,14 @@ describe("AKS Memory page", () => {
     }));
     await popupSlot.findByText(/AKS внедрён в проект/);
 
+    fireEvent.click(popupSlot.getByRole("button", { name: "strategist" }));
+    await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
+      threadId: "thr_ui",
+      mode: "strategist",
+    }));
+    await popupSlot.findByText(/Режим треда: strategist/);
+    expect(popupSlot.getByRole("button", { name: "strategist" }).getAttribute("aria-pressed")).toBe("true");
+
     fireEvent.click(popupSlot.getByRole("button", { name: "orchestrator" }));
     await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
       threadId: "thr_ui",
@@ -988,15 +996,16 @@ describe("AKS Memory page", () => {
     await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
       threadId: "thr_ui",
       mode: "worker",
-      role: "researcher",
+      role: "implementer",
     }));
     const roleTrigger = await popupSlot.findByRole("button", { name: /^Роль worker/ });
     expect(roleTrigger.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(roleTrigger);
     expect(popupSlot.getByRole("menu", { name: "Роль worker" })).toBeTruthy();
     expect(
-      popupSlot.getByRole("menuitemradio", { name: "researcher" }).getAttribute("aria-checked"),
+      popupSlot.getByRole("menuitemradio", { name: "implementer" }).getAttribute("aria-checked"),
     ).toBe("true");
+    expect(popupSlot.queryByRole("menuitemradio", { name: "strategist" })).toBeNull();
     fireEvent.click(popupSlot.getByRole("menuitemradio", { name: "verifier" }));
     await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
       threadId: "thr_ui",
@@ -1008,7 +1017,6 @@ describe("AKS Memory page", () => {
 
     const roleTriggerAgain = await popupSlot.findByRole("button", { name: /^Роль worker/ });
     fireEvent.click(roleTriggerAgain);
-    expect(popupSlot.getByRole("menuitemradio", { name: "strategist" })).toBeTruthy();
     expect(popupSlot.getByRole("menuitemradio", { name: "planner" })).toBeTruthy();
     fireEvent.click(popupSlot.getByRole("menuitemradio", { name: "planner" }));
     await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
@@ -1026,6 +1034,74 @@ describe("AKS Memory page", () => {
     await popupSlot.findByText(/Режим треда: off/);
     expect(popupSlot.queryByRole("menu")).toBeNull();
     popupSlot.lifecycle.unmount();
+  });
+
+  it("adds /plan for read-only modes and removes it when switching to a write-capable mode", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const popup = loaded.composerCustomizations[0]!.experimental_popups![0]!;
+    const baseState = {
+      threadId: "thr_plan_ui",
+      mode: "off",
+      role: null,
+      taskId: null,
+      project: null,
+      activeTasks: [],
+      workerThreads: [],
+      executionDefaults: null,
+      currentExecution: null,
+    };
+    const threadState = vi.fn(async () => baseState);
+    const threadMode = vi.fn(async (input: { threadId: string; mode: string; role?: string }) => ({
+      ok: true,
+      state: {
+        ...baseState,
+        mode: input.mode,
+        role: input.mode === "worker" ? (input.role ?? "implementer") : null,
+      },
+    }));
+    const composer = {
+      scope: {
+        kind: "thread" as const,
+        threadId: "thr_plan_ui",
+        projectId: "proj_demo",
+        environmentId: null,
+      },
+      text: "Привет",
+      mentions: [],
+    };
+    const slot = renderSlot({ component: popup.component }, {}, {
+      context: { projectId: "proj_demo", threadId: "thr_plan_ui" },
+      composer,
+      rpc: { aks_thread_state: threadState, aks_thread_mode: threadMode },
+    });
+    try {
+      await slot.findByRole("button", { name: "strategist" });
+      fireEvent.click(slot.getByRole("button", { name: "strategist" }));
+      await vi.waitFor(() => expect(slot.composer.draft.text).toMatch(/^\/plan /));
+      expect(slot.composer.draft.mentions.some((mention: any) => (
+        mention.kind === "command" && mention.name === "plan"
+      ))).toBe(true);
+
+      fireEvent.click(slot.getByRole("button", { name: "worker" }));
+      await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
+        threadId: "thr_plan_ui",
+        mode: "worker",
+        role: "implementer",
+      }));
+      await vi.waitFor(() => expect(slot.composer.draft.text).toBe("Привет"));
+      expect(slot.composer.draft.mentions.some((mention: any) => (
+        mention.kind === "command" && mention.name === "plan"
+      ))).toBe(false);
+
+      fireEvent.click(slot.getByRole("button", { name: /^Роль worker/ }));
+      fireEvent.click(slot.getByRole("menuitemradio", { name: "planner" }));
+      await vi.waitFor(() => expect(slot.composer.draft.text).toMatch(/^\/plan /));
+
+      fireEvent.click(slot.getByRole("button", { name: "off" }));
+      await vi.waitFor(() => expect(slot.composer.draft.text).toBe("Привет"));
+    } finally {
+      slot.lifecycle.unmount();
+    }
   });
 
   it("shows an adopted status instead of the adopt button when AKS is already set up in the project", async () => {
@@ -1089,6 +1165,7 @@ describe("AKS Memory page", () => {
 
     const cases = [
       { mode: "off", expected: "bg-muted-foreground/50", label: /AKS: off/ },
+      { mode: "strategist", expected: "bg-violet-400", label: /AKS: strategist/ },
       { mode: "orchestrator", expected: "bg-emerald-500", label: /AKS: orchestrator/ },
       { mode: "worker", expected: "bg-amber-400", label: /AKS: worker, роль implementer/ },
     ];
@@ -1120,9 +1197,11 @@ describe("AKS Memory page", () => {
       });
       const visible = item.mode === "off"
         ? "AKS: off"
-        : item.mode === "orchestrator"
-          ? "AKS: orchestrator"
-          : "AKS: worker · implementer";
+        : item.mode === "strategist"
+          ? "AKS: strategist"
+          : item.mode === "orchestrator"
+            ? "AKS: orchestrator"
+            : "AKS: worker · implementer";
       expect(button.textContent).toContain(visible);
       slot.lifecycle.unmount();
     }
@@ -1171,7 +1250,7 @@ describe("AKS Memory page", () => {
     compactWithText.lifecycle.unmount();
   });
 
-  it("shows project gates, selects the new-thread mode and adopts AKS from the new-thread panel", async () => {
+  it("shows project gates and adopts AKS in a new thread without guessing a pending mode", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const customization = loaded.composerCustomizations[0]!;
     const popup = customization.experimental_popups![0]!;
@@ -1201,18 +1280,13 @@ describe("AKS Memory page", () => {
     }));
     const pendingState = vi.fn(async () => ({
       projectId: "proj_demo",
-      mode: "off",
+      mode: "orchestrator",
       role: null,
-      updatedAt: null,
+      updatedAt: 123,
     }));
-    const pendingMode = vi.fn(async (input: { projectId: string; mode: string; role?: string }) => ({
+    const pendingMode = vi.fn(async () => ({
       ok: true,
-      state: {
-        projectId: "proj_demo",
-        mode: input.mode,
-        role: input.mode === "worker" ? (input.role ?? "researcher") : null,
-        updatedAt: 123,
-      },
+      state: { projectId: "proj_demo", mode: "orchestrator", role: null, updatedAt: 123 },
     }));
 
     const newThreadAction = renderSlot(customization.actions![0]!, {}, {
@@ -1222,6 +1296,8 @@ describe("AKS Memory page", () => {
     });
     const chip = await newThreadAction.findByRole("button", { name: /AKS: off/ });
     expect(chip).toBeTruthy();
+    expect(chip.textContent).toContain("AKS: off");
+    expect(pendingState).not.toHaveBeenCalled();
     newThreadAction.lifecycle.unmount();
 
     const slot = renderSlot({ component: popup.component }, {}, {
@@ -1236,56 +1312,15 @@ describe("AKS Memory page", () => {
     });
     await slot.findByText("Demo BB");
     expect(projectState).toHaveBeenCalledWith({ projectId: "proj_demo" });
-    expect(pendingState).toHaveBeenCalledWith(expect.objectContaining({ projectId: "proj_demo" }));
-    expect(slot.getByRole("button", { name: "off" })).toBeTruthy();
-    expect(slot.getByRole("button", { name: "orchestrator" })).toBeTruthy();
-    expect(slot.getByRole("button", { name: "worker" })).toBeTruthy();
-
-    fireEvent.click(slot.getByRole("button", { name: "orchestrator" }));
-    await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith(expect.objectContaining({
-      projectId: "proj_demo",
-      mode: "orchestrator",
-    })));
-    await vi.waitFor(() => expect(slot.composer.draft.text).toMatch(/^\/plan /));
-    expect(slot.composer.draft.mentions.some((mention) => (
-      mention.kind === "command" && mention.name === "plan"
-    ))).toBe(true);
-    await slot.findByText(/Режим нового треда: orchestrator/);
-
-    fireEvent.click(slot.getByRole("button", { name: "worker" }));
-    await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith(expect.objectContaining({
-      projectId: "proj_demo",
-      mode: "worker",
-      role: "researcher",
-    })));
-    const roleTrigger = await slot.findByRole("button", { name: /^Роль worker/ });
-    fireEvent.click(roleTrigger);
-    fireEvent.click(slot.getByRole("menuitemradio", { name: "verifier" }));
-    await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith(expect.objectContaining({
-      projectId: "proj_demo",
-      mode: "worker",
-      role: "verifier",
-    })));
-    await slot.findByText(/Режим нового треда: worker: verifier/);
+    expect(pendingState).not.toHaveBeenCalled();
+    expect(pendingMode).not.toHaveBeenCalled();
+    expect(slot.queryByRole("button", { name: "orchestrator" })).toBeNull();
+    expect(slot.queryByRole("button", { name: "worker" })).toBeNull();
+    expect(slot.getAllByText(/Режим AKS выбирается после создания треда/i).length).toBeGreaterThan(0);
+    expect(slot.composer.draft?.text ?? "").not.toMatch(/\/plan/);
 
     fireEvent.click(slot.getByRole("button", { name: "Внедрить AKS в проект" }));
     await vi.waitFor(() => expect(projectAdopt).toHaveBeenCalledWith({ projectId: "proj_demo" }));
     slot.lifecycle.unmount();
-
-    const pendingOrchestratorAction = renderSlot(customization.actions![0]!, {}, {
-      context: { projectId: "proj_demo" },
-      composer: { scope: composer.scope, text: "" },
-      rpc: {
-        aks_thread_pending_state: vi.fn(async () => ({
-          projectId: "proj_demo",
-          mode: "orchestrator",
-          role: null,
-          updatedAt: 123,
-        })),
-      },
-    });
-    const orchestratedChip = await pendingOrchestratorAction.findByRole("button", { name: /AKS: orchestrator/ });
-    expect(orchestratedChip.textContent).toContain("AKS: orchestrator");
-    pendingOrchestratorAction.lifecycle.unmount();
   });
 });

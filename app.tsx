@@ -9,7 +9,6 @@ import {
 import type {
   DashboardData,
   GraphData,
-  PendingThreadModeState,
   PlanningState,
   PluginSettingsValues,
   ProjectState,
@@ -21,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { DEFAULT_WORKER_ROLE, requiresPlanMode } from "./lib/role-policy";
 
 type TabId =
   | "overview"
@@ -1091,7 +1091,7 @@ function StrategyTab({
 
       <SectionCard
         title="Стратегии"
-        hint="Направление, ценность, цели, метрики и guardrails (роль strategist)"
+        hint="Направление, ценность, цели, метрики и guardrails (режим strategist)"
         actions={(
           <Button variant="outline" size="sm" onClick={() => setStrategyOpen((open) => !open)}>
             {strategyOpen ? "Скрыть форму" : "Новая стратегия"}
@@ -3312,7 +3312,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
                   {tab === "overview" && "Ключевые показатели, состояние подключения и последние данные"}
                   {tab === "projects" && "Проекты AKS с памятью, задачами и ссылками на репозитории"}
                   {tab === "tasks" && "Задачи AKS по проектам, статусам и оценкам качества"}
-                  {tab === "strategy" && "Стратегии, планы, циклы разработки и решения проекта: роли strategist/planner и stop-rule"}
+                  {tab === "strategy" && "Стратегии, планы, циклы разработки и решения проекта: режим strategist, роль planner и stop-rule"}
                   {tab === "prompts" && "Промпты из истории BB: частота, размер, проекты и время"}
                   {tab === "memory" && "Последние записи долговременной памяти"}
                   {tab === "cloud" && "Живое облако памяти, задач, решений и стратегий: связи, фильтры по проектам и показатели"}
@@ -3356,14 +3356,12 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
 }
 
 type ComposerScope = ReturnType<typeof useComposer>["scope"];
-type AksThreadMode = "off" | "orchestrator" | "worker";
-const WORKER_ROLE_OPTIONS = ["strategist", "planner", "test-writer", "implementer", "verifier", "researcher"] as const;
+type AksThreadMode = "off" | "strategist" | "orchestrator" | "worker";
+const WORKER_ROLE_OPTIONS = ["planner", "test-writer", "implementer", "verifier", "researcher"] as const;
 type WorkerRoleOption = (typeof WORKER_ROLE_OPTIONS)[number];
 
-const PLAN_MODE_ROLES: ReadonlySet<string> = new Set(["strategist", "planner", "verifier", "researcher"]);
-
-function workerNeedsPlan(mode: string, role: string | null): boolean {
-  return mode === "orchestrator" || (mode === "worker" && Boolean(role && PLAN_MODE_ROLES.has(role)));
+function modeNeedsPlan(mode: string, role: string | null): boolean {
+  return requiresPlanMode({ mode: mode as AksThreadMode, role });
 }
 
 function composerThreadId(scope: ComposerScope): string | null {
@@ -3389,9 +3387,9 @@ function hasPlanMention(draft: { mentions?: ReadonlyArray<Record<string, unknown
   )));
 }
 
-// Orchestrator turns must run in provider-enforced plan mode. The provider
-// recognizes the builtin /plan command mention; add it at the start of the
-// draft when missing without touching any user text.
+// Read-only AKS modes and roles must run in provider-enforced plan mode. The
+// provider recognizes the builtin /plan command mention; add it at the start
+// of the draft when missing and remove it when switching to a write-capable mode.
 function removePlanMention(composer: unknown): void {
   const api = composer as unknown as PlanAwareComposer;
   const draft = api?.draft;
@@ -3451,26 +3449,28 @@ function errorMessage(cause: unknown): string {
 }
 
 function aksModeLabel(mode: string, role: string | null): string {
+  if (mode === "strategist") return "AKS: strategist";
   if (mode === "orchestrator") return "AKS: orchestrator";
-  if (mode === "worker") return `AKS: worker · ${role ?? "researcher"}`;
+  if (mode === "worker") return `AKS: worker · ${role ?? DEFAULT_WORKER_ROLE}`;
   return "AKS: off";
 }
 
 function aksModeDescription(mode: string, role: string | null): string {
+  if (mode === "strategist") {
+    return "Режим стратега: направление, ценность, стратегии, планы, циклы, решения и оркестрация worker-тредов; код read-only";
+  }
   if (mode === "orchestrator") {
     return "Режим оркестратора: задачи, ворота, проектные навыки и worker-треды BB";
   }
   if (mode === "worker") {
-    return `Worker-тред (${role ?? "researcher"}): только инструменты и обязанности этой роли, без оркестрации`;
+    return `Worker-тред (${role ?? DEFAULT_WORKER_ROLE}): только инструменты и обязанности этой роли, без оркестрации`;
   }
   return "Обычный BB-агент: доступна только память AKS, задачи и ворота не создаются";
 }
 
-function modeNotice(mode: AksThreadMode, role: string | null, forNewThread: boolean): string {
-  const label = mode === "worker" ? `worker: ${role ?? "researcher"}` : mode;
-  return forNewThread
-    ? `Режим нового треда: ${label}. Применится к первому сообщению.`
-    : `Режим треда: ${label}. Изменение применится к следующему сообщению.`;
+function modeNotice(mode: AksThreadMode, role: string | null): string {
+  const label = mode === "worker" ? `worker: ${role ?? DEFAULT_WORKER_ROLE}` : mode;
+  return `Режим треда: ${label}. Изменение применится к следующему сообщению.`;
 }
 
 function useAksComposerMode(): { mode: string; role: string | null } {
@@ -3478,11 +3478,6 @@ function useAksComposerMode(): { mode: string; role: string | null } {
   const rpc = useRpc<typeof rpcContract>();
   const scope = composer.scope;
   const threadId = composerThreadId(scope);
-  const projectId = composerProjectId(scope);
-  const isNewThread = scope.kind === "new-thread";
-  const intentId = typeof (composer as unknown as PlanAwareComposer).key === "string"
-    ? (composer as unknown as PlanAwareComposer).key
-    : undefined;
   const [mode, setMode] = useState<string>("off");
   const [role, setRole] = useState<string | null>(null);
 
@@ -3494,31 +3489,26 @@ function useAksComposerMode(): { mode: string; role: string | null } {
       }, () => { /* mode indicator is best effort */ });
       return;
     }
-    if (isNewThread && projectId) {
-      rpc.call("aks_thread_pending_state", { projectId, ...(intentId ? { intentId } : {}) }).then((pending) => {
-        setMode(pending.mode);
-        setRole(pending.role);
-      }, () => {
-        setMode("off");
-        setRole(null);
-      });
-      return;
-    }
+    // A new-thread composer has no mode yet: ordinary threads stay off and the
+    // mode is chosen explicitly after the thread exists.
     setMode("off");
     setRole(null);
-  }, [intentId, isNewThread, projectId, rpc, threadId]);
+  }, [rpc, threadId]);
 
   useEffect(() => {
     load();
   }, [load]);
 
-  const needsPlan = workerNeedsPlan(mode, role);
+  const needsPlan = modeNeedsPlan(mode, role);
   useEffect(() => {
-    if (!needsPlan) return;
-    ensurePlanMention(composer);
+    if (needsPlan) ensurePlanMention(composer);
+    else removePlanMention(composer);
     const api = composer as unknown as PlanAwareComposer;
     if (typeof api.onSubmitted === "function") {
-      return api.onSubmitted(() => ensurePlanMention(composer));
+      return api.onSubmitted(() => {
+        if (needsPlan) ensurePlanMention(composer);
+        else removePlanMention(composer);
+      });
     }
     return undefined;
   }, [composer, needsPlan]);
@@ -3542,16 +3532,20 @@ function AksComposerChip({
   const active = mode !== "off";
   const label = aksModeLabel(mode, role);
   const description = mode === "worker"
-    ? `AKS: worker, роль ${role ?? "researcher"}`
+    ? `AKS: worker, роль ${role ?? DEFAULT_WORKER_ROLE}`
     : `AKS: ${mode}`;
-  const indicatorTone = mode === "orchestrator"
-    ? "bg-emerald-500"
-    : mode === "worker"
-      ? "bg-amber-400"
-      : "bg-muted-foreground/50";
+  const indicatorTone = mode === "strategist"
+    ? "bg-violet-400"
+    : mode === "orchestrator"
+      ? "bg-emerald-500"
+      : mode === "worker"
+        ? "bg-amber-400"
+        : "bg-muted-foreground/50";
   const activeClasses = mode === "worker"
     ? "border-amber-500/40 bg-amber-500/10 text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
-    : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300";
+    : mode === "strategist"
+      ? "border-violet-500/40 bg-violet-500/10 text-violet-700 hover:bg-violet-500/15 dark:text-violet-300"
+      : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300";
   return (
     <button
       type="button"
@@ -3615,7 +3609,6 @@ function AksPanel() {
   const threadId = composerThreadId(scope);
   const projectId = composerProjectId(scope);
   const [state, setState] = useState<ThreadState | null>(null);
-  const [pending, setPending] = useState<PendingThreadModeState | null>(null);
   const [projectState, setProjectState] = useState<ProjectState | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -3655,21 +3648,10 @@ function AksPanel() {
     }
     if (projectId) {
       setLoading(true);
-      const intentId = typeof (composer as unknown as PlanAwareComposer).key === "string"
-        ? (composer as unknown as PlanAwareComposer).key
-        : undefined;
-      void Promise.allSettled([
-        rpc.call("project_state", { projectId }),
-        rpc.call("aks_thread_pending_state", { projectId, ...(intentId ? { intentId } : {}) }),
-      ]).then(([projectResult, pendingResult]) => {
-        if (projectResult.status === "fulfilled") {
-          setProjectState(projectResult.value);
-        } else {
-          setError(errorMessage(projectResult.reason));
-        }
-        setPending(pendingResult.status === "fulfilled"
-          ? pendingResult.value
-          : { projectId, mode: "off", role: null, updatedAt: null });
+      rpc.call("project_state", { projectId }).then((next) => {
+        setProjectState(next);
+      }, (cause: unknown) => {
+        setError(errorMessage(cause));
       }).finally(() => setLoading(false));
       return;
     }
@@ -3681,25 +3663,13 @@ function AksPanel() {
   }, [load]);
 
   useRealtime("aks-thread-state", () => {
-    if (threadId) {
-      void load();
-      return;
-    }
-    if (projectId) {
-      const intentId = typeof (composer as unknown as PlanAwareComposer).key === "string"
-        ? (composer as unknown as PlanAwareComposer).key
-        : undefined;
-      rpc.call("aks_thread_pending_state", { projectId, ...(intentId ? { intentId } : {}) }).then((next) => {
-        setPending(next);
-      }, () => { /* pending mode is best effort */ });
-    }
+    if (threadId) void load();
   });
 
-  const isNewThread = !threadId;
   const currentMode: AksThreadMode = threadId
     ? ((state?.mode as AksThreadMode | undefined) ?? "off")
-    : ((pending?.mode as AksThreadMode | undefined) ?? "off");
-  const currentRole = threadId ? (state?.role ?? null) : (pending?.role ?? null);
+    : "off";
+  const currentRole = threadId ? (state?.role ?? null) : null;
   const active = currentMode !== "off";
 
   const applyMode = (mode: AksThreadMode, role?: WorkerRoleOption) => {
@@ -3708,36 +3678,26 @@ function AksPanel() {
     setNotice(null);
     setError(null);
     const workerRole = mode === "worker"
-      ? (role ?? (currentRole as WorkerRoleOption | null) ?? "researcher")
+      ? (role ?? (currentRole as WorkerRoleOption | null) ?? DEFAULT_WORKER_ROLE)
       : undefined;
+    if (!threadId) {
+      setBusy(false);
+      setError("Режим AKS выбирается после создания треда: создайте тред, затем откройте панель AKS в нём.");
+      return;
+    }
     const run = async () => {
       try {
-        if (threadId) {
-          const result = await rpc.call("aks_thread_mode", {
-            threadId,
-            mode,
-            ...(workerRole ? { role: workerRole } : {}),
-          });
-          setState(result.state);
-        } else if (projectId) {
-          const intentId = typeof (composer as unknown as PlanAwareComposer).key === "string"
-            ? (composer as unknown as PlanAwareComposer).key
-            : undefined;
-          const result = await rpc.call("aks_thread_pending_mode", {
-            projectId,
-            mode,
-            ...(workerRole ? { role: workerRole } : {}),
-            ...(intentId ? { intentId } : {}),
-          });
-          setPending(result.state);
-        } else {
-          throw new Error("Не выбран проект для нового треда");
-        }
+        const result = await rpc.call("aks_thread_mode", {
+          threadId,
+          mode,
+          ...(workerRole ? { role: workerRole } : {}),
+        });
+        setState(result.state);
         const effectiveRole = mode === "worker" ? (workerRole ?? currentRole) : null;
-        const needsPlan = workerNeedsPlan(mode, effectiveRole);
+        const needsPlan = modeNeedsPlan(mode, effectiveRole);
         if (needsPlan) ensurePlanMention(composer);
         else removePlanMention(composer);
-        setNotice(modeNotice(mode, workerRole ? workerRole : currentRole, isNewThread));
+        setNotice(modeNotice(mode, workerRole ? workerRole : currentRole));
       } catch (cause) {
         setError(errorMessage(cause));
       } finally {
@@ -3842,7 +3802,7 @@ function AksPanel() {
           <p className="mt-1 text-xs text-muted-foreground">
             {threadId
               ? aksModeDescription(currentMode, currentRole)
-              : "Режим AKS нового треда. Выбранный режим применится к первому сообщению; проект можно проверить и внедрить заранее."}
+              : "Новый тред стартует как обычный BB-агент (off). Режим AKS выбирается после создания треда; проект можно проверить и внедрить заранее."}
           </p>
         </div>
         <Button variant="ghost" size="sm" onClick={() => composer.experimental_closePopup()}>
@@ -3864,107 +3824,104 @@ function AksPanel() {
       <section className="rounded-lg border border-border/70 bg-background/40 p-3" aria-label="Режим AKS">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            {threadId ? "Режим треда" : "Режим нового треда"}
+            Режим треда
           </span>
           <Badge tone={currentMode === "worker" ? "warn" : active ? "success" : "neutral"}>
             {currentMode === "worker" && currentRole ? `worker: ${currentRole}` : currentMode}
           </Badge>
         </div>
-        <div className="mt-2 grid grid-cols-3 gap-1" role="group" aria-label="Выбор режима AKS">
-          {(["off", "orchestrator"] as const).map((mode) => (
-            <Button
-              key={mode}
-              type="button"
-              size="sm"
-              variant={currentMode === mode ? "default" : "outline"}
-              aria-pressed={currentMode === mode}
-              disabled={busy || loading}
-              onClick={() => applyMode(mode)}
-            >
-              {mode}
-            </Button>
-          ))}
-          <div ref={workerMenuRef} className="relative flex min-w-0">
-            <Button
-              type="button"
-              size="sm"
-              variant={currentMode === "worker" ? "default" : "outline"}
-              aria-pressed={currentMode === "worker"}
-              className="min-w-0 flex-1 rounded-r-none px-2"
-              disabled={busy || loading}
-              onClick={() => applyMode("worker")}
-            >
-              worker
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant={currentMode === "worker" ? "default" : "outline"}
-              aria-label={`Роль worker${currentRole ? `: ${currentRole}` : ""}`}
-              aria-haspopup="menu"
-              aria-expanded={workerMenuOpen}
-              className={cn(
-                "w-7 shrink-0 rounded-l-none px-0",
-                currentMode === "worker"
-                  ? "border-l border-l-background/25"
-                  : "border-l-0",
-              )}
-              disabled={busy || loading}
-              onClick={() => setWorkerMenuOpen((open) => !open)}
-            >
-              <Icon name="ChevronDown" className="size-3.5" aria-hidden />
-            </Button>
-            {workerMenuOpen ? (
-              <div
-                role="menu"
-                aria-label="Роль worker"
-                className="absolute right-0 top-full z-50 mt-1 w-44 overflow-hidden rounded-md border border-border bg-background p-1 text-xs text-foreground shadow-md"
-              >
-                {WORKER_ROLE_OPTIONS.map((role) => {
-                  const selected = currentMode === "worker" && (currentRole ?? "researcher") === role;
-                  return (
-                    <button
-                      key={role}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={selected}
-                      className={cn(
-                        "flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left transition-colors hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none",
-                        selected ? "font-medium text-foreground" : "text-muted-foreground",
-                      )}
-                      onClick={() => applyMode("worker", role)}
-                    >
-                      <span>{role}</span>
-                      {selected ? <Icon name="Check" className="size-3.5" aria-hidden /> : null}
-                    </button>
-                  );
-                })}
+        {threadId ? (
+          <>
+            <div className="mt-2 grid grid-cols-4 gap-1" role="group" aria-label="Выбор режима AKS">
+              {(["off", "strategist", "orchestrator"] as const).map((mode) => (
+                <Button
+                  key={mode}
+                  type="button"
+                  size="sm"
+                  variant={currentMode === mode ? "default" : "outline"}
+                  aria-pressed={currentMode === mode}
+                  disabled={busy || loading}
+                  onClick={() => applyMode(mode)}
+                >
+                  {mode}
+                </Button>
+              ))}
+              <div ref={workerMenuRef} className="relative flex min-w-0">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={currentMode === "worker" ? "default" : "outline"}
+                  aria-pressed={currentMode === "worker"}
+                  className="min-w-0 flex-1 rounded-r-none px-2"
+                  disabled={busy || loading}
+                  onClick={() => applyMode("worker")}
+                >
+                  worker
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={currentMode === "worker" ? "default" : "outline"}
+                  aria-label={`Роль worker${currentRole ? `: ${currentRole}` : ""}`}
+                  aria-haspopup="menu"
+                  aria-expanded={workerMenuOpen}
+                  className={cn(
+                    "w-7 shrink-0 rounded-l-none px-0",
+                    currentMode === "worker"
+                      ? "border-l border-l-background/25"
+                      : "border-l-0",
+                  )}
+                  disabled={busy || loading}
+                  onClick={() => setWorkerMenuOpen((open) => !open)}
+                >
+                  <Icon name="ChevronDown" className="size-3.5" aria-hidden />
+                </Button>
+                {workerMenuOpen ? (
+                  <div
+                    role="menu"
+                    aria-label="Роль worker"
+                    className="absolute right-0 top-full z-50 mt-1 w-44 overflow-hidden rounded-md border border-border bg-background p-1 text-xs text-foreground shadow-md"
+                  >
+                    {WORKER_ROLE_OPTIONS.map((role) => {
+                      const selected = currentMode === "worker" && (currentRole ?? DEFAULT_WORKER_ROLE) === role;
+                      return (
+                        <button
+                          key={role}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={selected}
+                          className={cn(
+                            "flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-1.5 py-1.5 text-left transition-colors hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none",
+                            selected ? "font-medium text-foreground" : "text-muted-foreground",
+                          )}
+                          onClick={() => applyMode("worker", role)}
+                        >
+                          <span>{role}</span>
+                          {selected ? <Icon name="Check" className="size-3.5" aria-hidden /> : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
               </div>
+            </div>
+            {loading && !state ? (
+              <p className="mt-1 text-xs text-muted-foreground">Загрузка состояния…</p>
             ) : null}
-          </div>
-        </div>
-        {loading && (threadId ? !state : !pending) ? (
-          <p className="mt-1 text-xs text-muted-foreground">Загрузка состояния…</p>
-        ) : null}
-        <p className="mt-1 text-xs text-muted-foreground">
-          {threadId
-            ? aksModeDescription(currentMode, currentRole)
-            : currentMode === "off"
-              ? "Новый тред стартует как обычный BB-агент: только память AKS. Выберите orchestrator, чтобы работать по полному циклу AKS."
-              : currentMode === "worker"
-                ? `Новый тред стартует как worker (${currentRole ?? "researcher"}): только инструменты и обязанности роли, без оркестрации.`
-                : "Новый тред стартует в режиме оркестратора: задачи, ворота, проектные навыки и worker-треды BB."}
-        </p>
-        {!threadId && currentMode !== "off" ? (
-          <p className="mt-1 text-xs text-muted-foreground">
-            Применится к первому сообщению нового треда и сохранится в его metadata.
+            <p className="mt-1 text-xs text-muted-foreground">
+              {aksModeDescription(currentMode, currentRole)}
+            </p>
+            {state?.mode === "worker" ? (
+              <p className="mt-1 text-xs text-muted-foreground">
+                Режим worker обычно задаёт оркестратор через aks_spawn_worker; смена режима здесь изменит metadata треда.
+              </p>
+            ) : null}
+          </>
+        ) : (
+          <p className="mt-2 text-xs text-muted-foreground">
+            Режим AKS выбирается после создания треда: новый тред стартует как обычный BB-агент (off), затем выберите strategist, orchestrator или worker в панели AKS этого треда.
           </p>
-        ) : null}
-        {threadId && state?.mode === "worker" ? (
-          <p className="mt-1 text-xs text-muted-foreground">
-            Режим worker обычно задаёт оркестратор через aks_spawn_worker; смена режима здесь изменит metadata треда.
-          </p>
-        ) : null}
+        )}
       </section>
 
       <section className="rounded-lg border border-border/70 bg-background/40 p-3">

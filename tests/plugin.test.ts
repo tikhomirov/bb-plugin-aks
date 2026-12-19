@@ -17,6 +17,7 @@ async function setup(options: {
   plugins?: Array<{ id: string; enabled: boolean }>;
   settings?: Record<string, unknown>;
   failPrepare?: () => Error | null;
+  failKnowledge?: (request: Record<string, any>) => Error | null;
   bbProjects?: unknown[];
   prompts?: unknown[];
   projects?: {
@@ -33,6 +34,7 @@ async function setup(options: {
     wait?: (args: any) => unknown;
     output?: (args: any) => unknown;
     send?: (args: any) => unknown;
+    update?: (args: any) => unknown;
     spawn?: (args: any) => unknown;
     defaultExecutionOptions?: (args: any) => unknown;
     childSummary?: (args: any) => unknown;
@@ -161,6 +163,10 @@ async function setup(options: {
           threadMetadata.set(threadId, next);
           return { ...next };
         },
+        update: async (args: any) => {
+          if (options.threads?.update) return options.threads.update(args);
+          return { ok: true, ...args };
+        },
         experimental_listPluginMetadata: async ({ threadIds }: { threadIds: string[] }) => ({
           threads: threadIds.map((threadId) => ({
             threadId,
@@ -235,6 +241,11 @@ async function setup(options: {
       hostCalls.push({ method: call.method, input: call.input, hostId: call.hostId });
       const failure = call.method === "prepare" ? options.failPrepare?.() : null;
       if (failure) throw failure;
+      if (call.method === "knowledge") {
+        const request = (call.input as { request?: Record<string, any> })?.request;
+        const knowledgeFailure = request ? options.failKnowledge?.(request) : null;
+        if (knowledgeFailure) throw knowledgeFailure;
+      }
       return hostHarness.experimental_call(call.method, call.input as never, {
         ...(call.signal ? { signal: call.signal } : {}),
       });
@@ -1698,7 +1709,7 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     insertProject(ctx.root, { id: "p_strategy", name: "Strategy", path: workspace, code: "STR" });
     const context = { projectId: "proj_strategy", threadId: "thr_strategy" };
     const strategistContext = { projectId: "proj_strategy", threadId: "thr_strategist" };
-    ctx.setThreadMode("thr_strategist", "worker", { aksRole: "strategist" });
+    ctx.setThreadMode("thr_strategist", "strategist");
 
     const strategyText = await ctx.harness.behavior.callAgentTool(
       "aks_strategy",
@@ -2101,17 +2112,25 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(researcherTools).not.toContain("aks_strategy");
 
     const strategist = await ctx.harness.behavior.resolveAgentConfiguration(
-      agentConfigContext({ aksMode: "worker", aksRole: "strategist" }),
+      agentConfigContext({ aksMode: "strategist" }),
     );
     const strategistTools = strategist.tools.map((tool) => tool.name);
     expect(strategistTools).toEqual(expect.arrayContaining([
       "aks_recall", "aks_remember", "aks_project_status", "aks_strategy", "aks_plan",
-      "aks_cycle", "aks_decision",
+      "aks_cycle", "aks_decision", "aks_task_start", "aks_task_done",
+      "aks_spawn_worker", "aks_worker_wait", "aks_worker_list",
     ]));
-    expect(strategistTools).not.toContain("aks_spawn_worker");
-    expect(strategistTools).not.toContain("aks_task_done");
     expect(strategist.instructions).toMatch(/strategist|стратег/i);
     expect(strategist.instructions).toMatch(/cycle|цикл/i);
+    expect(strategist.instructions).toMatch(/read-only|plan mode/i);
+    expect(strategist.instructions).toMatch(/stop-rule|stop/i);
+
+    const defaultWorker = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "worker" }),
+    );
+    const defaultWorkerTools = defaultWorker.tools.map((tool) => tool.name);
+    expect(defaultWorkerTools).toEqual(expect.arrayContaining(["aks_task_run", "aks_task_report"]));
+    expect(defaultWorker.instructions).toMatch(/implementer/i);
 
     const planner = await ctx.harness.behavior.resolveAgentConfiguration(
       agentConfigContext({ aksMode: "worker", aksRole: "planner" }),
@@ -2157,6 +2176,20 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(workerViaRpc.ok).toBe(true);
     expect(workerViaRpc.state).toMatchObject({ threadId: "thr_rpc", mode: "worker", role: "verifier" });
     expect(ctx.threadMetadata.get("thr_rpc")).toMatchObject({ aksMode: "worker", aksRole: "verifier" });
+    const defaultWorkerViaRpc = await ctx.harness.behavior.callRpc("aks_thread_mode", {
+      threadId: "thr_rpc_default",
+      mode: "worker",
+    }) as Record<string, any>;
+    expect(defaultWorkerViaRpc.ok).toBe(true);
+    expect(defaultWorkerViaRpc.state).toMatchObject({ threadId: "thr_rpc_default", mode: "worker", role: "implementer" });
+    expect(ctx.threadMetadata.get("thr_rpc_default")).toMatchObject({ aksMode: "worker", aksRole: "implementer" });
+    const strategistViaRpc = await ctx.harness.behavior.callRpc("aks_thread_mode", {
+      threadId: "thr_rpc_strategist",
+      mode: "strategist",
+    }) as Record<string, any>;
+    expect(strategistViaRpc.ok).toBe(true);
+    expect(strategistViaRpc.state).toMatchObject({ threadId: "thr_rpc_strategist", mode: "strategist", role: null });
+    expect(ctx.threadMetadata.get("thr_rpc_strategist")).toMatchObject({ aksMode: "strategist" });
     const orchestratorAgain = await ctx.harness.behavior.callRpc("aks_thread_mode", {
       threadId: "thr_rpc",
       mode: "orchestrator",
@@ -2223,13 +2256,56 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(ctx.threadMetadata.get("thr_fallback")?.aksMode).toBe("orchestrator");
   });
 
-  it("applies a pending new-thread mode once to a new thread and clears it", async () => {
+  it("syncs provider plan mode when switching between strategist and implementer", async () => {
+    const ctx = await setup({
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => ({
+          id: threadId,
+          projectId: "proj_plan_sync",
+          environmentId: null,
+          providerId: "acp-opencode",
+          title: `Thread ${threadId}`,
+          status: "idle",
+          parentThreadId: null,
+        }),
+      },
+    });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    const strategist = await ctx.harness.behavior.callRpc("aks_thread_mode", {
+      threadId: "thr_plan_sync",
+      mode: "strategist",
+    }) as Record<string, any>;
+    expect(strategist.ok).toBe(true);
+    expect(strategist.state).toMatchObject({
+      threadId: "thr_plan_sync", mode: "strategist", role: null, readOnlyCode: true,
+    });
+    expect(ctx.threadMetadata.get("thr_plan_sync")).toMatchObject({
+      aksMode: "strategist", aksReadOnlyMode: "opencode-session",
+    });
+    let updates = ctx.harness.inspection.sdk.callsTo("threads.update").map((call) => call[0]);
+    expect(updates).toContainEqual({ threadId: "thr_plan_sync", sessionOptions: { mode: "plan" } });
+
+    const worker = await ctx.harness.behavior.callRpc("aks_thread_mode", {
+      threadId: "thr_plan_sync",
+      mode: "worker",
+    }) as Record<string, any>;
+    expect(worker.ok).toBe(true);
+    expect(worker.state).toMatchObject({
+      threadId: "thr_plan_sync", mode: "worker", role: "implementer", readOnlyCode: false,
+    });
+    expect(ctx.threadMetadata.get("thr_plan_sync")).toMatchObject({
+      aksMode: "worker", aksRole: "implementer",
+    });
+    expect(ctx.threadMetadata.get("thr_plan_sync")?.aksReadOnlyMode).toBeUndefined();
+    updates = ctx.harness.inspection.sdk.callsTo("threads.update").map((call) => call[0]);
+    expect(updates).toContainEqual({ threadId: "thr_plan_sync", sessionOptions: { mode: "build" } });
+  });
+
+  it("binds pending mode only through a trusted plugin submission, never FIFO by creation time", async () => {
     const ctx = await setup();
     expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
     const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
     expect(hook).toBeTruthy();
-    const pendingState = async (projectId: string) =>
-      await ctx.harness.behavior.callRpc("aks_thread_pending_state", { projectId }) as Record<string, any>;
     const planBlocks = (text: string) => [{
       type: "text",
       text: `/plan ${text}`,
@@ -2247,89 +2323,108 @@ describe("AKS modes, roles and BB thread orchestration", () => {
         },
       }],
     }];
-    const dispatch = (thread: Record<string, unknown>, projectId = "proj_pending", text = "привет", withPlan = false) => hook!({
+    const dispatch = (
+      threadId: string,
+      options: {
+        projectId?: string;
+        createdAt?: number;
+        intentId?: string;
+        pluginId?: string;
+        text?: string;
+        withPlan?: boolean;
+      } = {},
+    ) => hook!({
       initiator: "user",
-      input: { text, blocks: withPlan ? planBlocks(text) : [] },
-      project: { id: projectId, kind: "standard", name: "Pending", gitRemoteUrl: null },
-      thread,
+      input: {
+        text: options.text ?? "привет",
+        blocks: options.withPlan === false ? [] : planBlocks(options.text ?? "привет"),
+      },
+      project: {
+        id: options.projectId ?? "proj_pending",
+        kind: "standard",
+        name: "Pending",
+        gitRemoteUrl: null,
+      },
+      thread: {
+        id: threadId,
+        createdAt: options.createdAt ?? Date.now(),
+        projectId: options.projectId ?? "proj_pending",
+      },
+      queuedMessages: [],
+      ...(options.intentId
+        ? { experimental_submission: { pluginId: options.pluginId ?? "aks", data: { intentId: options.intentId } } }
+        : {}),
     } as never);
-
-    expect(await pendingState("proj_pending")).toEqual({
-      projectId: "proj_pending",
-      mode: "off",
-      role: null,
-      updatedAt: null,
-    });
-
     const chosen = await ctx.harness.behavior.callRpc("aks_thread_pending_mode", {
       projectId: "proj_pending",
       mode: "orchestrator",
+      intentId: "intent-a",
     }) as Record<string, any>;
     expect(chosen.ok).toBe(true);
-    expect(chosen.state).toMatchObject({ projectId: "proj_pending", mode: "orchestrator", role: null });
-    expect(typeof chosen.state.updatedAt).toBe("number");
     const chosenAt = chosen.state.updatedAt as number;
-    expect(await pendingState("proj_pending")).toEqual(chosen.state);
-    expect((await pendingState("proj_other")).mode).toBe("off");
 
-    // A thread created before the choice, a child thread and a thread that
-    // already carries AKS metadata never consume the pending mode.
-    expect(await dispatch({ id: "thr_before", createdAt: chosenAt - 1000, projectId: "proj_pending" }))
-      .toEqual({ action: "proceed" });
-    expect(ctx.threadMetadata.has("thr_before")).toBe(false);
-    expect(await dispatch({ id: "thr_child", createdAt: chosenAt + 100, projectId: "proj_pending", parentThreadId: "thr_parent" }))
-      .toEqual({ action: "proceed" });
-    expect(ctx.threadMetadata.has("thr_child")).toBe(false);
-    ctx.setThreadMetadata("thr_known", { aksMode: "off" });
-    expect(await dispatch({ id: "thr_known", createdAt: chosenAt + 200, projectId: "proj_pending" }))
-      .toEqual({ action: "proceed" });
-    expect(ctx.threadMetadata.get("thr_known")?.aksMode).toBe("off");
-    expect((await pendingState("proj_pending")).mode).toBe("orchestrator");
+    // A thread created after the choice stays off without a trusted submission
+    // bound to this exact thread: no FIFO or creation-time guessing.
+    expect(await dispatch("thr_plain", { createdAt: chosenAt + 1000 })).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.has("thr_plain")).toBe(false);
+    expect((await ctx.harness.behavior.callRpc("aks_thread_pending_state", { projectId: "proj_pending" })).mode)
+      .toBe("orchestrator");
 
-    // The first new thread of the project gets the mode and clears pending.
-    expect(await dispatch({ id: "thr_after", createdAt: chosenAt + 500, projectId: "proj_pending" }, "proj_pending", "привет", true))
-      .toEqual({ action: "proceed" });
-    expect(ctx.threadMetadata.get("thr_after")).toMatchObject({ aksMode: "orchestrator", aksReadOnlyMode: "plan-command" });
-    expect(ctx.threadMetadata.get("thr_after")?.aksRole).toBeUndefined();
-    expect((await pendingState("proj_pending")).mode).toBe("off");
-    expect(await dispatch({ id: "thr_later", createdAt: chosenAt + 600, projectId: "proj_pending" }))
-      .toEqual({ action: "proceed" });
-    expect(ctx.threadMetadata.has("thr_later")).toBe(false);
-
-    // Worker pending mode persists the role and is cleared when set to off.
-    const workerChosen = await ctx.harness.behavior.callRpc("aks_thread_pending_mode", {
-      projectId: "proj_pending",
-      mode: "worker",
-      role: "verifier",
+    // Foreign plugin submissions are ignored; a mismatched project is rejected
+    // before any model call and leaves metadata untouched.
+    expect(await dispatch("thr_foreign", {
+      pluginId: "other-plugin",
+      intentId: "intent-a",
+      withPlan: true,
+    })).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.has("thr_foreign")).toBe(false);
+    const wrongProject = await dispatch("thr_wrong_project", {
+      projectId: "proj_other",
+      intentId: "intent-a",
     }) as Record<string, any>;
-    expect(workerChosen.state).toMatchObject({ mode: "worker", role: "verifier" });
-    const workerAt = workerChosen.state.updatedAt as number;
-    expect(await dispatch({ id: "thr_worker_new", createdAt: workerAt + 10, projectId: "proj_pending" }, "proj_pending", "привет", true))
-      .toEqual({ action: "proceed" });
-    expect(ctx.threadMetadata.get("thr_worker_new")).toMatchObject({ aksMode: "worker", aksRole: "verifier" });
+    expect(wrongProject.action).toBe("reject");
+    expect(ctx.threadMetadata.has("thr_wrong_project")).toBe(false);
 
-    await ctx.harness.behavior.callRpc("aks_thread_pending_mode", {
-      projectId: "proj_pending",
-      mode: "worker",
-      role: "researcher",
+    // The trusted submission binds the intent to this exact thread even when
+    // its creation timestamp is older than the selection.
+    expect(await dispatch("thr_bound", { createdAt: 1, intentId: "intent-a" })).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.get("thr_bound")).toMatchObject({
+      aksMode: "orchestrator",
+      aksReadOnlyMode: "plan-command",
     });
-    expect((await pendingState("proj_pending")).mode).toBe("worker");
-    const cleared = await ctx.harness.behavior.callRpc("aks_thread_pending_mode", {
-      projectId: "proj_pending",
-      mode: "off",
+    expect(ctx.threadMetadata.get("thr_bound")?.aksRole).toBeUndefined();
+    const boundMetadata = { ...ctx.threadMetadata.get("thr_bound") };
+
+    // Repeating the dispatch for the same thread is idempotent.
+    expect(await dispatch("thr_bound", { createdAt: 1, intentId: "intent-a" })).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.get("thr_bound")).toEqual(boundMetadata);
+
+    // Another thread cannot steal an intent already bound to thr_bound.
+    const stolen = await dispatch("thr_thief", {
+      intentId: "intent-a",
+      withPlan: true,
     }) as Record<string, any>;
-    expect(cleared.state).toMatchObject({ mode: "off", role: null, updatedAt: null });
-    expect((await pendingState("proj_pending")).mode).toBe("off");
+    expect(stolen.action).toBe("reject");
+    expect(String(stolen.message)).toMatch(/bound|another thread/i);
+    expect(ctx.threadMetadata.has("thr_thief")).toBe(false);
+
+    // Unknown intent fails before the model call.
+    const unknown = await dispatch("thr_unknown_intent", {
+      intentId: "missing",
+      withPlan: true,
+    }) as Record<string, any>;
+    expect(unknown.action).toBe("reject");
+    expect(ctx.threadMetadata.has("thr_unknown_intent")).toBe(false);
   });
 
-  it("binds pending modes per thread, never stealing another new thread's mode", async () => {
+  it("binds two concurrent plugin-submitted threads to their own intents in any arrival order", async () => {
     const ctx = await setup();
     expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
     const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
     expect(hook).toBeTruthy();
-    const planBlocks = [{
+    const planBlocks = (text: string) => [{
       type: "text",
-      text: "/plan mode binding test",
+      text: `/plan ${text}`,
       mentions: [{
         start: 0,
         end: 5,
@@ -2344,56 +2439,47 @@ describe("AKS modes, roles and BB thread orchestration", () => {
         },
       }],
     }];
-    const dispatch = (threadId: string, createdAt: number, projectId = "proj_race") => hook!({
+    for (const [intentId, mode, role] of [
+      ["intent-a", "orchestrator", undefined],
+      ["intent-b", "worker", "implementer"],
+    ] as const) {
+      await ctx.harness.behavior.callRpc("aks_thread_pending_mode", {
+        projectId: "proj_race",
+        mode,
+        ...(role ? { role } : {}),
+        intentId,
+      });
+    }
+    const dispatch = (threadId: string, intentId: string, createdAt: number) => hook!({
       initiator: "user",
-      input: { text: "mode binding test", blocks: planBlocks },
-      project: { id: projectId, kind: "standard", name: "Race", gitRemoteUrl: null },
-      thread: { id: threadId, createdAt, projectId },
-    } as never);
-
-    const first = await ctx.harness.behavior.callRpc("aks_thread_pending_mode", {
-      projectId: "proj_race",
-      mode: "orchestrator",
-    }) as Record<string, any>;
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    const second = await ctx.harness.behavior.callRpc("aks_thread_pending_mode", {
-      projectId: "proj_race",
-      mode: "worker",
-      role: "implementer",
-    }) as Record<string, any>;
-    expect(first.state.mode).toBe("orchestrator");
-    expect(second.state.mode).toBe("worker");
-    const after = second.state.updatedAt as number;
-
-    const results = await Promise.all([
-      dispatch("thr_race_a", after + 10),
-      dispatch("thr_race_b", after + 20),
-    ]);
-    expect(results).toEqual([{ action: "proceed" }, { action: "proceed" }]);
-    expect(ctx.threadMetadata.get("thr_race_a")).toMatchObject({ aksMode: "orchestrator", aksReadOnlyMode: "plan-command" });
-    expect(ctx.threadMetadata.get("thr_race_b")).toMatchObject({ aksMode: "worker", aksRole: "implementer" });
-    expect(ctx.threadMetadata.get("thr_race_b")?.aksTaskId).toBeUndefined();
-    const pending = await ctx.harness.behavior.callRpc("aks_thread_pending_state", { projectId: "proj_race" }) as Record<string, any>;
-    expect(pending.mode).toBe("off");
-
-    // Explicit /aks in one thread must not consume another thread's pending mode.
-    await ctx.harness.behavior.callRpc("aks_thread_pending_mode", {
-      projectId: "proj_race",
-      mode: "worker",
-      role: "researcher",
-    });
-    const explicit = await hook!({
-      initiator: "user",
-      input: { text: "/aks", blocks: planBlocks },
+      input: { text: "привет", blocks: planBlocks("привет") },
       project: { id: "proj_race", kind: "standard", name: "Race", gitRemoteUrl: null },
-      thread: { id: "thr_race_explicit", createdAt: after + 100, projectId: "proj_race" },
+      thread: { id: threadId, createdAt, projectId: "proj_race" },
+      queuedMessages: [],
+      experimental_submission: { pluginId: "aks", data: { intentId } },
     } as never);
-    expect(explicit).toEqual({ action: "proceed" });
-    expect(ctx.threadMetadata.get("thr_race_explicit")?.aksMode).toBe("orchestrator");
-    const stillPending = await ctx.harness.behavior.callRpc("aks_thread_pending_state", { projectId: "proj_race" }) as Record<string, any>;
-    expect(stillPending).toMatchObject({ mode: "worker", role: "researcher" });
-    expect(await dispatch("thr_race_c", after + 200)).toEqual({ action: "proceed" });
-    expect(ctx.threadMetadata.get("thr_race_c")).toMatchObject({ aksMode: "worker", aksRole: "researcher" });
+    const [b, a] = await Promise.all([
+      dispatch("thr_race_b", "intent-b", 2),
+      dispatch("thr_race_a", "intent-a", 1),
+    ]);
+    expect(a).toEqual({ action: "proceed" });
+    expect(b).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.get("thr_race_a")).toMatchObject({
+      aksMode: "orchestrator",
+      aksReadOnlyMode: "plan-command",
+    });
+    expect(ctx.threadMetadata.get("thr_race_b")).toMatchObject({
+      aksMode: "worker",
+      aksRole: "implementer",
+    });
+    const aBefore = { ...ctx.threadMetadata.get("thr_race_a") };
+    const bBefore = { ...ctx.threadMetadata.get("thr_race_b") };
+    await Promise.all([
+      dispatch("thr_race_a", "intent-a", 1),
+      dispatch("thr_race_b", "intent-b", 2),
+    ]);
+    expect(ctx.threadMetadata.get("thr_race_a")).toEqual(aBefore);
+    expect(ctx.threadMetadata.get("thr_race_b")).toEqual(bBefore);
   });
 
   it("fails closed when the provider cannot enforce read-only orchestrator mode and hides write/evidence tools", async () => {
@@ -2437,79 +2523,6 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       { taskId: "X-1", name: "x", command: "echo hi" },
       { projectId: "proj_ro_orch", threadId: "thr_plain_orch" },
     )).rejects.toThrow(/not available/i);
-  });
-
-  it("binds two concurrent new threads of one project to their own pending modes", async () => {
-    const ctx = await setup();
-    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
-    const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
-    expect(hook).toBeTruthy();
-    const planBlocks = [{
-      type: "text",
-      text: "/plan привет",
-      mentions: [{
-        start: 0,
-        end: 5,
-        resource: {
-          kind: "command",
-          trigger: "/",
-          name: "plan",
-          source: "command",
-          origin: "builtin",
-          label: "plan",
-          argumentHint: null,
-        },
-      }],
-    }];
-    const first = await ctx.harness.behavior.callRpc("aks_thread_pending_mode", {
-      projectId: "proj_race",
-      mode: "orchestrator",
-      intentId: "intent-a",
-    }) as Record<string, any>;
-    const second = await ctx.harness.behavior.callRpc("aks_thread_pending_mode", {
-      projectId: "proj_race",
-      mode: "worker",
-      role: "implementer",
-      intentId: "intent-b",
-    }) as Record<string, any>;
-    expect(first.state.mode).toBe("orchestrator");
-    expect(second.state).toMatchObject({ mode: "worker", role: "implementer" });
-    const createdAt = Date.now() + 1000;
-    const dispatch = (threadId: string, offset: number) => hook!({
-      initiator: "user",
-      input: { text: "привет", blocks: planBlocks },
-      project: { id: "proj_race", kind: "standard", name: "Race", gitRemoteUrl: null },
-      thread: { id: threadId, createdAt: createdAt + offset, projectId: "proj_race" },
-    } as never);
-    const [a, b] = await Promise.all([
-      dispatch("thr_race_a", 1),
-      dispatch("thr_race_b", 2),
-    ]);
-    expect(a).toEqual({ action: "proceed" });
-    expect(b).toEqual({ action: "proceed" });
-    const stateA = ctx.threadMetadata.get("thr_race_a");
-    const stateB = ctx.threadMetadata.get("thr_race_b");
-    const modes = [
-      `${stateA?.aksMode}:${stateA?.aksRole ?? ""}`,
-      `${stateB?.aksMode}:${stateB?.aksRole ?? ""}`,
-    ].sort();
-    expect(modes).toEqual(["orchestrator:", "worker:implementer"]);
-    expect(stateA?.aksMode).not.toBe(stateB?.aksMode);
-    const pending = await ctx.harness.behavior.callRpc("aks_thread_pending_state", { projectId: "proj_race" }) as Record<string, any>;
-    expect(pending.mode).toBe("off");
-
-    // Changing the mode in the same new-thread composer updates that intent
-    // instead of leaving a stale mode for another thread.
-    await ctx.harness.behavior.callRpc("aks_thread_pending_mode", {
-      projectId: "proj_race", mode: "orchestrator", intentId: "composer-1",
-    });
-    await ctx.harness.behavior.callRpc("aks_thread_pending_mode", {
-      projectId: "proj_race", mode: "worker", role: "test-writer", intentId: "composer-1",
-    });
-    const updated = await ctx.harness.behavior.callRpc("aks_thread_pending_state", {
-      projectId: "proj_race", intentId: "composer-1",
-    }) as Record<string, any>;
-    expect(updated).toMatchObject({ mode: "worker", role: "test-writer" });
   });
 
   it("enforces orchestrator read-only plan mode and refuses providers without it", async () => {
@@ -2559,6 +2572,449 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     } as never) as Record<string, any>;
     expect(rejected.action).toBe("reject");
     expect(String(rejected.message)).toMatch(/read-only.*plan mode/i);
+  });
+
+  it("holds the worker's first input until task assignment is confirmed, then releases it", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-spawn-order-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    const decisions: Array<Record<string, any>> = [];
+    let ctxRef: Awaited<ReturnType<typeof setup>> | null = null;
+    const spawnContext = (args: Record<string, any>, threadId: string, blocks: unknown[]) => ({
+      initiator: "user",
+      input: {
+        text: (blocks as Array<Record<string, any>>)
+          .filter((block) => block.type === "text")
+          .map((block) => String(block.text ?? ""))
+          .join("\n"),
+        blocks,
+      },
+      project: { id: args.projectId, kind: "standard", name: "Orchestrate BB", gitRemoteUrl: null },
+      thread: {
+        id: threadId,
+        projectId: args.projectId,
+        parentThreadId: args.parentThreadId,
+        createdAt: Date.now(),
+        status: "pending",
+      },
+      parentThreadId: args.parentThreadId,
+      attempt: "start-turn",
+      senderThreadId: null,
+      experimental_submission: null,
+      origin: "plugin",
+      originPluginId: "aks",
+      queuedMessages: [],
+    } as never);
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_orch", name: "Orchestrate BB", sources: [{ path: workspace }] }],
+      threadEnvironmentId: "env_orch",
+      threads: {
+        spawn: async (args: any) => {
+          const threadId = String(args.threadId);
+          ctxRef!.threadMetadata.set(threadId, { ...(args.pluginMetadata ?? {}) });
+          const hook = ctxRef!.harness.inspection.registrations.hooks["message.dispatch"];
+          const blocks = Array.isArray(args.input)
+            ? args.input as unknown[]
+            : [{ type: "text", text: String(args.prompt ?? "") }];
+          decisions.push(await hook!(spawnContext(args, threadId, blocks)) as Record<string, any>);
+          return {
+            id: threadId,
+            projectId: args.projectId,
+            parentThreadId: args.parentThreadId,
+            status: "pending",
+            title: args.title ?? `Worker ${threadId}`,
+          };
+        },
+      },
+    });
+    ctxRef = ctx;
+    ctx.setThreadMode("thr_orch", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_orch", name: "Orchestrate", path: workspace, code: "ORC" });
+    const context = { projectId: "proj_orch", threadId: "thr_orch" };
+    const started = await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Worker spawn gating", kind: "docs", role: "orchestrator", operationId: "spawn-order-start" },
+      context,
+    );
+    expect(String(started)).toContain("ORC-1");
+
+    const spawnedText = await ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      {
+        taskId: "ORC-1",
+        role: "implementer",
+        attemptId: "attempt-order-1",
+        prompt: "Keep RED/GREEN evidence.",
+      },
+      context,
+    );
+    const spawned = JSON.parse(String(spawnedText)) as Record<string, any>;
+    expect(spawned).toMatchObject({
+      threadId: "thr_worker_1",
+      attemptId: "attempt-order-1",
+      role: "implementer",
+      taskId: "ORC-1",
+    });
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]).toMatchObject({ action: "wait" });
+    expect(ctx.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+    expect(ctx.harness.recheckCount).toBeGreaterThanOrEqual(1);
+    const task = await ctx.harness.behavior.callAgentTool("aks_task_get", { taskId: "ORC-1" }, context);
+    expect(String(task)).toContain("role=implementer");
+    expect(String(task)).toContain("assignee=thr_worker_1");
+
+    const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
+    const spawnArgs = ctx.harness.inspection.sdk.callsTo("threads.spawn")[0]![0] as Record<string, any>;
+    const blocks = Array.isArray(spawnArgs.input)
+      ? spawnArgs.input as unknown[]
+      : [{ type: "text", text: String(spawnArgs.prompt ?? "") }];
+    const reattempt = await hook!(spawnContext(spawnArgs, "thr_worker_1", blocks));
+    expect(reattempt).toEqual({ action: "proceed" });
+  });
+
+  it("does not dispatch or report success when task_assign fails for a spawned worker", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-spawn-fail-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    const decisions: Array<Record<string, any>> = [];
+    let ctxRef: Awaited<ReturnType<typeof setup>> | null = null;
+    const dispatchContext = (args: Record<string, any>, threadId: string, blocks: unknown[]) => ({
+      initiator: "user",
+      input: {
+        text: (blocks as Array<Record<string, any>>)
+          .filter((block) => block.type === "text")
+          .map((block) => String(block.text ?? ""))
+          .join("\n"),
+        blocks,
+      },
+      project: { id: args.projectId, kind: "standard", name: "Orchestrate BB", gitRemoteUrl: null },
+      thread: {
+        id: threadId,
+        projectId: args.projectId,
+        parentThreadId: args.parentThreadId,
+        createdAt: Date.now(),
+        status: "pending",
+      },
+      parentThreadId: args.parentThreadId,
+      attempt: "start-turn",
+      senderThreadId: null,
+      experimental_submission: null,
+      origin: "plugin",
+      originPluginId: "aks",
+      queuedMessages: [],
+    } as never);
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_orch", name: "Orchestrate BB", sources: [{ path: workspace }] }],
+      threadEnvironmentId: "env_orch",
+      failKnowledge: (request) => (
+        request.operation === "task_assign"
+          ? new Error("assignment storage unavailable")
+          : null
+      ),
+      threads: {
+        spawn: async (args: any) => {
+          const threadId = String(args.threadId);
+          ctxRef!.threadMetadata.set(threadId, { ...(args.pluginMetadata ?? {}) });
+          const hook = ctxRef!.harness.inspection.registrations.hooks["message.dispatch"];
+          const blocks = Array.isArray(args.input)
+            ? args.input as unknown[]
+            : [{ type: "text", text: String(args.prompt ?? "") }];
+          decisions.push(await hook!(dispatchContext(args, threadId, blocks)) as Record<string, any>);
+          return {
+            id: threadId,
+            projectId: args.projectId,
+            parentThreadId: args.parentThreadId,
+            status: "pending",
+            title: args.title ?? `Worker ${threadId}`,
+          };
+        },
+      },
+    });
+    ctxRef = ctx;
+    ctx.setThreadMode("thr_orch", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_orch", name: "Orchestrate", path: workspace, code: "ORC" });
+    const context = { projectId: "proj_orch", threadId: "thr_orch" };
+    await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Worker assignment failure", kind: "docs", role: "orchestrator", operationId: "spawn-fail-start" },
+      context,
+    );
+
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "implementer", attemptId: "attempt-fail-1" },
+      context,
+    )).rejects.toThrow(/assignment storage unavailable|assignment.*failed/i);
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0]).toMatchObject({ action: "wait" });
+    expect(ctx.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+    expect(ctx.harness.recheckCount).toBeGreaterThanOrEqual(1);
+
+    // The reassessment rejects the held first input instead of invoking the model.
+    const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
+    const spawnArgs = ctx.harness.inspection.sdk.callsTo("threads.spawn")[0]![0] as Record<string, any>;
+    const blocks = Array.isArray(spawnArgs.input)
+      ? spawnArgs.input as unknown[]
+      : [{ type: "text", text: String(spawnArgs.prompt ?? "") }];
+    const afterFailure = await hook!(dispatchContext(spawnArgs, "thr_worker_1", blocks)) as Record<string, any>;
+    expect(afterFailure.action).toBe("reject");
+    expect(String(afterFailure.message)).toMatch(/assignment storage unavailable|assignment.*failed/i);
+
+    // Retrying the same attempt is an explicit failure, not a second spawn.
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "implementer", attemptId: "attempt-fail-1" },
+      context,
+    )).rejects.toThrow(/assignment storage unavailable|failed/i);
+    expect(ctx.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+  });
+
+  it("recovers a thread after an unknown spawn outcome by attempt metadata without spawning twice", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-spawn-recover-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    const createdRows: Array<Record<string, unknown>> = [];
+    let spawnCount = 0;
+    let failFirstSpawn = true;
+    let ctxRef: Awaited<ReturnType<typeof setup>> | null = null;
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_orch", name: "Orchestrate BB", sources: [{ path: workspace }] }],
+      threadEnvironmentId: "env_orch",
+      threads: {
+        spawn: async (args: any) => {
+          spawnCount += 1;
+          const threadId = String(args.threadId);
+          createdRows.push({
+            id: threadId,
+            projectId: args.projectId,
+            parentThreadId: args.parentThreadId,
+            originPluginId: "aks",
+            title: args.title,
+            status: "pending",
+          });
+          ctxRef!.threadMetadata.set(threadId, { ...(args.pluginMetadata ?? {}) });
+          if (failFirstSpawn) {
+            failFirstSpawn = false;
+            throw new Error("timed out waiting for threads.spawn response");
+          }
+          return {
+            id: threadId,
+            projectId: args.projectId,
+            parentThreadId: args.parentThreadId,
+            status: "pending",
+            title: args.title ?? `Worker ${threadId}`,
+          };
+        },
+        list: async ({ projectId, parentThreadId }: any) => createdRows.filter((row) => (
+          (!projectId || row.projectId === projectId)
+          && (!parentThreadId || row.parentThreadId === parentThreadId)
+        )),
+      },
+    });
+    ctxRef = ctx;
+    const decoyTitle = "ORC-1 · implementer";
+    createdRows.push({
+      id: "thr_decoy",
+      projectId: "proj_orch",
+      parentThreadId: "thr_orch",
+      originPluginId: "aks",
+      title: decoyTitle,
+      status: "pending",
+    });
+    ctx.threadMetadata.set("thr_decoy", {
+      aksMode: "worker",
+      aksRole: "implementer",
+      aksTaskId: "ORC-1",
+      aksSpawnAttemptKey: "different-attempt",
+    });
+    ctx.setThreadMode("thr_orch", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_orch", name: "Orchestrate", path: workspace, code: "ORC" });
+    const context = { projectId: "proj_orch", threadId: "thr_orch" };
+    await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Worker recovery", kind: "docs", role: "orchestrator", operationId: "spawn-recover-start" },
+      context,
+    );
+
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "implementer", attemptId: "attempt-recover-1", title: decoyTitle },
+      context,
+    )).rejects.toThrow(/timed out|timeout/i);
+    expect(spawnCount).toBe(1);
+
+    const recoveredText = await ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "implementer", attemptId: "attempt-recover-1", title: decoyTitle },
+      context,
+    );
+    const recovered = JSON.parse(String(recoveredText)) as Record<string, any>;
+    expect(recovered).toMatchObject({
+      threadId: "thr_worker_1",
+      attemptId: "attempt-recover-1",
+      role: "implementer",
+      taskId: "ORC-1",
+    });
+    expect(spawnCount).toBe(1);
+    const task = await ctx.harness.behavior.callAgentTool("aks_task_get", { taskId: "ORC-1" }, context);
+    expect(String(task)).toContain("assignee=thr_worker_1");
+
+    // A deliberate new attempt gets a new ID and may create a new thread.
+    const secondText = await ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "implementer", attemptId: "attempt-recover-2", title: decoyTitle },
+      context,
+    );
+    const second = JSON.parse(String(secondText)) as Record<string, any>;
+    expect(second.attemptId).toBe("attempt-recover-2");
+    expect(second.threadId).toBe("thr_worker_2");
+    expect(second.threadId).not.toBe(recovered.threadId);
+    expect(spawnCount).toBe(2);
+  });
+
+  it("collapses parallel spawn retries with the same key into one thread and one first dispatch", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-spawn-parallel-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    let ctxRef: Awaited<ReturnType<typeof setup>> | null = null;
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_orch", name: "Orchestrate BB", sources: [{ path: workspace }] }],
+      threadEnvironmentId: "env_orch",
+      threads: {
+        spawn: async (args: any) => {
+          const threadId = String(args.threadId);
+          ctxRef!.threadMetadata.set(threadId, { ...(args.pluginMetadata ?? {}) });
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          return {
+            id: threadId,
+            projectId: args.projectId,
+            parentThreadId: args.parentThreadId,
+            status: "pending",
+            title: args.title ?? `Worker ${threadId}`,
+          };
+        },
+      },
+    });
+    ctxRef = ctx;
+    ctx.setThreadMode("thr_orch", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_orch", name: "Orchestrate", path: workspace, code: "ORC" });
+    const context = { projectId: "proj_orch", threadId: "thr_orch" };
+    await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Worker parallel spawn", kind: "docs", role: "orchestrator", operationId: "spawn-parallel-start" },
+      context,
+    );
+
+    const input = {
+      taskId: "ORC-1",
+      role: "implementer",
+      attemptId: "attempt-parallel-1",
+    } as const;
+    const [first, second] = await Promise.all([
+      ctx.harness.behavior.callAgentTool("aks_spawn_worker", input, context),
+      ctx.harness.behavior.callAgentTool("aks_spawn_worker", input, context),
+    ]);
+    const firstResult = JSON.parse(String(first)) as Record<string, any>;
+    const secondResult = JSON.parse(String(second)) as Record<string, any>;
+    expect(firstResult.threadId).toBe("thr_worker_1");
+    expect(secondResult.threadId).toBe("thr_worker_1");
+    expect(ctx.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+    const assignCalls = ctx.hostCalls.filter((call) => (
+      call.method === "knowledge"
+      && (call.input as { request?: Record<string, unknown> })?.request?.operation === "task_assign"
+    ));
+    expect(assignCalls).toHaveLength(1);
+  });
+
+  it("restores an in-flight spawn attempt from storage after a server restart", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-spawn-restart-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    const createdRows: Array<Record<string, unknown>> = [];
+    let spawnCount = 0;
+    let failFirstSpawn = true;
+    let ctxRef: Awaited<ReturnType<typeof setup>> | null = null;
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_orch", name: "Orchestrate BB", sources: [{ path: workspace }] }],
+      threadEnvironmentId: "env_orch",
+      threads: {
+        spawn: async (args: any) => {
+          spawnCount += 1;
+          const threadId = String(args.threadId);
+          createdRows.push({
+            id: threadId,
+            projectId: args.projectId,
+            parentThreadId: args.parentThreadId,
+            originPluginId: "aks",
+            title: args.title,
+            status: "pending",
+          });
+          ctxRef!.threadMetadata.set(threadId, { ...(args.pluginMetadata ?? {}) });
+          if (failFirstSpawn) {
+            failFirstSpawn = false;
+            throw new Error("timed out waiting for threads.spawn response");
+          }
+          return {
+            id: threadId,
+            projectId: args.projectId,
+            parentThreadId: args.parentThreadId,
+            status: "pending",
+            title: args.title ?? `Worker ${threadId}`,
+          };
+        },
+        list: async ({ projectId, parentThreadId }: any) => createdRows.filter((row) => (
+          (!projectId || row.projectId === projectId)
+          && (!parentThreadId || row.parentThreadId === parentThreadId)
+        )),
+      },
+    });
+    ctxRef = ctx;
+    ctx.setThreadMode("thr_orch", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_orch", name: "Orchestrate", path: workspace, code: "ORC" });
+    const context = { projectId: "proj_orch", threadId: "thr_orch" };
+    await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Worker restart recovery", kind: "docs", role: "orchestrator", operationId: "spawn-restart-start" },
+      context,
+    );
+
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "implementer", attemptId: "attempt-restart-1" },
+      context,
+    )).rejects.toThrow(/timed out|timeout/i);
+    expect(spawnCount).toBe(1);
+
+    const restarted = await ctx.harness.lifecycle.reload(server);
+    cleanups.push(() => restarted.harness.lifecycle.dispose());
+    const restartedText = await restarted.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "implementer", attemptId: "attempt-restart-1" },
+      context,
+    );
+    const restartedResult = JSON.parse(String(restartedText)) as Record<string, any>;
+    expect(restartedResult).toMatchObject({
+      threadId: "thr_worker_1",
+      attemptId: "attempt-restart-1",
+    });
+    expect(spawnCount).toBe(1);
+
+    const newAttemptText = await restarted.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "implementer", attemptId: "attempt-restart-2" },
+      context,
+    );
+    const newAttempt = JSON.parse(String(newAttemptText)) as Record<string, any>;
+    expect(newAttempt).toMatchObject({
+      threadId: "thr_worker_2",
+      attemptId: "attempt-restart-2",
+    });
+    expect(spawnCount).toBe(2);
   });
 
   it("spawns workers through BB threads.spawn, assigns task roles, waits and messages them", async () => {

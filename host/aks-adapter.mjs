@@ -39,24 +39,19 @@ const ROLE_READ_OPERATIONS = [
   'strategy_list', 'strategy_get', 'plan_list', 'plan_get',
   'cycle_list', 'cycle_get', 'cycle_status', 'decision_list',
 ];
+const ORCHESTRATOR_OPERATIONS = new Set([
+  ...ROLE_READ_OPERATIONS,
+  'remember', 'forget', 'skills_draft', 'skills_transition', 'skills_sync',
+  'project_skill_draft', 'project_skill_transition', 'project_skills_sync',
+  'project_adopt', 'project_bind', 'project_rebind', 'project_reconcile', 'project_resolve',
+  'task_start', 'task_set_dor', 'task_assign', 'task_report', 'task_repair',
+  'task_unblock', 'task_reopen', 'task_done',
+  'cycle_start', 'cycle_close',
+  'decision_create', 'decision_resolve', 'decision_reopen',
+]);
 const ROLE_OPERATION_POLICY = {
-  orchestrator: new Set([
-    ...ROLE_READ_OPERATIONS,
-    'remember', 'forget', 'skills_draft', 'skills_transition', 'skills_sync',
-    'project_skill_draft', 'project_skill_transition', 'project_skills_sync',
-    'project_adopt', 'project_bind', 'project_rebind', 'project_reconcile', 'project_resolve',
-    'task_start', 'task_set_dor', 'task_assign', 'task_report', 'task_repair',
-    'task_unblock', 'task_reopen', 'task_done',
-    'cycle_start', 'cycle_close',
-    'decision_create', 'decision_resolve', 'decision_reopen',
-  ]),
-  strategist: new Set([
-    ...ROLE_READ_OPERATIONS,
-    'remember', 'forget',
-    'strategy_create', 'plan_create',
-    'cycle_start', 'cycle_close',
-    'decision_create', 'decision_resolve', 'decision_reopen',
-  ]),
+  strategist: new Set([...ORCHESTRATOR_OPERATIONS, 'strategy_create', 'plan_create']),
+  orchestrator: ORCHESTRATOR_OPERATIONS,
   planner: new Set([
     ...ROLE_READ_OPERATIONS,
     'remember', 'forget',

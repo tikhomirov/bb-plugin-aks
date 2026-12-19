@@ -16,6 +16,7 @@ import { hostContract } from "./contract";
 import { activate, findConflicts } from "./lib/activation";
 import {
   ALL_MEMORY_TOOLS,
+  DEFAULT_WORKER_ROLE,
   MEMORY_READ_TOOLS,
   OFF_TOOLS,
   ORCHESTRATION_TOOLS,
@@ -62,7 +63,7 @@ const TOOL_INSTRUCTIONS = {
   lifecycle: "Full AKS task cycle in BB: aks_project_status first to confirm path, code, quality gates and warnings. The orchestrator starts the task with aks_task_start and fills DoR with aks_task_set_dor; code changes happen only in worker threads in a working copy. Workers record real RED/GREEN command runs with aks_task_run (kind test|check, expect pass|fail), report metrics with aks_task_metrics, create and fill Reports/<ID>.md via aks_task_report, and an independent verifier calls aks_task_verify on the same artifact. The orchestrator accepts the result and closes with aks_task_done only when all gates pass. Use aks_task_repair on failed attempts, aks_task_unblock or aks_task_reopen only with an explicit reason, aks_task_get/aks_task_list to inspect, and aks_retro for project quality trends. Prefer these tools over raw shell aks commands.",
   verify: "Use aks_task_verify with role verifier only for independent verification on the current artifact; never claim human approval from an agent. The verifier must be a different thread/agent from the assignee and from every executor of this attempt. Set fail=true with a note when evidence is missing, stale or from another revision, otherwise pass after tests, coverage, mutation, test types, static checks and report are ready. Do not verify your own unfinished work as a substitute for a separate verifier thread when one is required.",
   project: "Use aks_project_status to inspect the current project binding: path, code, quality.yml presence, enabled gates and duplicate warnings. A pathless project must be bound to its BB source path (or initialized with aks project init --code ABC) before gated task operations and reports can succeed. Use project binding RPC/CLI to rebind duplicate bb_* projects to the canonical AKS project instead of creating new duplicates.",
-  strategy: "Use aks_strategy for product direction (vision, value, differentiation, goals, metrics, guardrails), aks_plan to turn a strategy into an executable plan with scope, assumptions, risks and rollback, aks_cycle to run hypothesis-driven development cycles with baseline/evaluation/verdict and the stop rule, and aks_decision to record options and resolve blocking decisions. Check aks_cycle action=status before starting another cycle; stop when it recommends stop or guardrails regress. Blocking decisions block task start/unblock until resolved. Roles strategist and planner own direction and planning; implementation evidence stays with code worker roles.",
+  strategy: "Use aks_strategy for product direction (vision, value, differentiation, goals, metrics, guardrails), aks_plan to turn a strategy into an executable plan with scope, assumptions, risks and rollback, aks_cycle to run hypothesis-driven development cycles with baseline/evaluation/verdict and the stop rule, and aks_decision to record options and resolve blocking decisions. Check aks_cycle action=status before starting another cycle; stop when it recommends stop or guardrails regress. Blocking decisions block task start/unblock until resolved. Strategist mode owns direction, and the planner role owns planning; implementation evidence stays with code worker roles.",
 } as const;
 
 export const activationStatusSchema = z.object({
@@ -471,7 +472,7 @@ export type ProjectState = z.infer<typeof projectStateSchema>;
 
 export const threadStateSchema = z.object({
   threadId: z.string(),
-  mode: z.enum(["off", "orchestrator", "worker"]),
+  mode: z.enum(["off", "strategist", "orchestrator", "worker"]),
   role: z.string().nullable(),
   taskId: z.string().nullable(),
   readOnlyCode: z.boolean().optional(),
@@ -499,7 +500,7 @@ export const threadStateSchema = z.object({
 
 export type ThreadState = z.infer<typeof threadStateSchema>;
 
-const aksModeSchema = z.enum(["off", "orchestrator", "worker"]);
+const aksModeSchema = z.enum(["off", "strategist", "orchestrator", "worker"]);
 const workerRoleSchema = z.enum(WORKER_ROLES);
 
 export const pendingThreadModeSchema = z.object({
@@ -1589,11 +1590,10 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
-  // Mode chosen in the new-thread composer before the thread exists. Each
-  // composer selection is a pending intent bound to a project; the
-  // message.dispatch hook atomically claims one intent for the specific
-  // thread that receives its first message. Intents are never shared between
-  // threads, so two new threads of one project cannot steal each other's mode.
+  // A pending composer mode is never guessed by project order or creation
+  // time. It can only be applied when the dispatch carries this plugin's
+  // experimental_submission with the exact intentId, and the intent is then
+  // bound to that one thread forever (repeats stay idempotent).
   const PENDING_THREAD_MODES_PREFIX = "pending-thread-modes:";
   const PENDING_THREAD_MODE_LEGACY_PREFIX = "pending-thread-mode:";
   const PENDING_THREAD_MODE_TTL_MS = 12 * 60 * 60 * 1000;
@@ -1603,6 +1603,7 @@ export default async function plugin(bb: BbPluginApi) {
     mode: Exclude<AksMode, "off">;
     role: string | null;
     createdAt: number;
+    claimedThreadId: string | null;
   };
   type StoredPendingThreadModes = {
     version: 2;
@@ -1645,17 +1646,21 @@ export default async function plugin(bb: BbPluginApi) {
     } satisfies StoredPendingThreadModes);
   }
 
+  function isPendingAksMode(value: unknown): value is Exclude<AksMode, "off"> {
+    return value === "strategist" || value === "orchestrator" || value === "worker";
+  }
+
   async function readPendingIntentsUnlocked(projectId: string): Promise<PendingModeIntent[]> {
     const now = Date.now();
     let intents: PendingModeIntent[] = [];
     try {
       const stored = await bb.storage.kv.get<StoredPendingThreadModes>(pendingModesKey(projectId));
       if (stored && Array.isArray(stored.intents)) {
-        intents = stored.intents.filter((entry): entry is PendingModeIntent => Boolean(
+        intents = stored.intents.filter((entry) => Boolean(
           entry
           && typeof entry === "object"
           && typeof entry.id === "string"
-          && (entry.mode === "orchestrator" || entry.mode === "worker")
+          && isPendingAksMode(entry.mode)
           && typeof entry.createdAt === "number"
           && entry.createdAt > 0
           && now - entry.createdAt <= PENDING_THREAD_MODE_TTL_MS,
@@ -1666,13 +1671,16 @@ export default async function plugin(bb: BbPluginApi) {
             mode: normalized.mode as Exclude<AksMode, "off">,
             role: normalized.role,
             createdAt: entry.createdAt,
+            claimedThreadId: typeof entry.claimedThreadId === "string" && entry.claimedThreadId.trim()
+              ? entry.claimedThreadId.trim()
+              : null,
           };
         });
       }
       if (intents.length === 0) {
         const legacy = await bb.storage.kv.get<StoredLegacyPendingThreadMode>(legacyPendingModeKey(projectId));
         if (legacy && typeof legacy === "object"
-          && (legacy.mode === "orchestrator" || legacy.mode === "worker")
+          && isPendingAksMode(legacy.mode)
           && typeof legacy.createdAt === "number"
           && legacy.createdAt > 0
           && now - legacy.createdAt <= PENDING_THREAD_MODE_TTL_MS) {
@@ -1682,6 +1690,7 @@ export default async function plugin(bb: BbPluginApi) {
             mode: normalized.mode as Exclude<AksMode, "off">,
             role: normalized.role,
             createdAt: legacy.createdAt,
+            claimedThreadId: null,
           }];
         }
       }
@@ -1744,6 +1753,7 @@ export default async function plugin(bb: BbPluginApi) {
         mode: normalized.mode as Exclude<AksMode, "off">,
         role: normalized.role,
         createdAt,
+        claimedThreadId: existingIndex >= 0 ? intents[existingIndex]!.claimedThreadId : null,
       };
       const next = existingIndex >= 0
         ? intents.map((entry, index) => index === existingIndex ? intent : entry)
@@ -1753,22 +1763,234 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
-  async function claimPendingThreadMode(
+  type PendingSubmissionBinding = {
+    intent: PendingModeIntent;
+    alreadyClaimed: boolean;
+  };
+
+  async function bindPendingThreadModeFromSubmission(
     projectId: string,
-    threadCreatedAt: number,
-  ): Promise<PendingModeIntent | null> {
+    threadId: string,
+    submission: unknown,
+  ): Promise<PendingSubmissionBinding | null> {
+    if (!submission || typeof submission !== "object" || Array.isArray(submission)) return null;
+    const entry = submission as Record<string, unknown>;
+    // The submission must be authored by this plugin; foreign or forged
+    // submissions cannot claim an AKS composer intent.
+    if (entry.pluginId !== bb.pluginId) return null;
+    const data = entry.data && typeof entry.data === "object" && !Array.isArray(entry.data)
+      ? entry.data as Record<string, unknown>
+      : null;
+    const intentId = typeof data?.intentId === "string" ? data.intentId.trim() : "";
+    if (!intentId) {
+      throw new Error("AKS composer submission did not include a valid mode intentId.");
+    }
     return withPendingModeLock(projectId, async () => {
       const intents = await readPendingIntentsUnlocked(projectId);
-      if (!intents.length) return null;
-      const eligible = intents
-        .filter((entry) => entry.createdAt <= threadCreatedAt)
-        .sort((left, right) => left.createdAt - right.createdAt);
-      const claimed = eligible[0] ?? null;
-      if (!claimed) return null;
-      const next = intents.filter((entry) => entry.id !== claimed.id);
+      const intent = intents.find((item) => item.id === intentId);
+      if (!intent) {
+        throw new Error(`AKS mode intent ${intentId} was not found for project ${projectId}.`);
+      }
+      if (intent.claimedThreadId && intent.claimedThreadId !== threadId) {
+        throw new Error(
+          `AKS mode intent ${intentId} is already bound to another thread (${intent.claimedThreadId}); refusing to apply it to ${threadId}.`,
+        );
+      }
+      if (intent.claimedThreadId === threadId) {
+        return { intent, alreadyClaimed: true };
+      }
+      const claimed = { ...intent, claimedThreadId: threadId };
+      const next = intents.map((item) => item.id === intentId ? claimed : item);
       await writePendingIntents(projectId, next);
-      return claimed;
+      return { intent: claimed, alreadyClaimed: false };
     });
+  }
+
+  // --- Durable spawn attempts ------------------------------------------------
+  // The stable key binds project, parent thread, task, role and the caller's
+  // attemptId. The attempt is persisted before BB is called; message.dispatch
+  // holds the worker's first input until the assignment is confirmed, so the
+  // model cannot run before task_assign succeeds. Parallel retries with the
+  // same key converge to one thread, and an unknown spawn outcome is recovered
+  // from BB plugin metadata instead of blindly starting a second thread.
+  const SPAWN_ATTEMPT_PREFIX = "spawn-attempt:";
+  type SpawnAttemptStatus = "spawning" | "thread_created" | "assigned" | "failed";
+  type SpawnAttemptRecord = {
+    version: 1;
+    key: string;
+    attemptId: string;
+    projectId: string;
+    parentThreadId: string;
+    taskId: string | null;
+    role: WorkerRole;
+    title: string;
+    threadId: string | null;
+    status: SpawnAttemptStatus;
+    error: string | null;
+    assignmentRequired: boolean;
+    result: Record<string, unknown> | null;
+    createdAt: number;
+    updatedAt: number;
+  };
+  const spawnAttemptLocks = new Map<string, Promise<unknown>>();
+
+  function withSpawnAttemptLock<T>(key: string, run: () => Promise<T>): Promise<T> {
+    const previous = spawnAttemptLocks.get(key) ?? Promise.resolve();
+    const next = previous.catch(() => {}).then(run);
+    spawnAttemptLocks.set(key, next);
+    void next.finally(() => {
+      if (spawnAttemptLocks.get(key) === next) spawnAttemptLocks.delete(key);
+    }).catch(() => {});
+    return next;
+  }
+
+  function buildSpawnAttemptKey(args: {
+    projectId: string;
+    parentThreadId: string;
+    taskId: string | null;
+    role: WorkerRole;
+    attemptId: string;
+  }): string {
+    return JSON.stringify({
+      projectId: args.projectId,
+      parentThreadId: args.parentThreadId,
+      taskId: args.taskId,
+      role: args.role,
+      attemptId: args.attemptId,
+    });
+  }
+
+  function spawnAttemptStorageKey(key: string): string {
+    return `${SPAWN_ATTEMPT_PREFIX}${Buffer.from(key, "utf8").toString("base64url")}`;
+  }
+
+  async function readSpawnAttemptByKey(key: string): Promise<SpawnAttemptRecord | null> {
+    try {
+      const raw = await bb.storage.kv.get<unknown>(spawnAttemptStorageKey(key));
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const record = raw as Partial<SpawnAttemptRecord>;
+      if (
+        record.version !== 1
+        || record.key !== key
+        || typeof record.attemptId !== "string"
+        || typeof record.projectId !== "string"
+        || typeof record.parentThreadId !== "string"
+        || typeof record.role !== "string"
+        || typeof record.status !== "string"
+      ) return null;
+      return record as SpawnAttemptRecord;
+    } catch {
+      return null;
+    }
+  }
+
+  async function writeSpawnAttempt(record: SpawnAttemptRecord): Promise<void> {
+    const next = { ...record, updatedAt: Date.now() };
+    await bb.storage.kv.set(spawnAttemptStorageKey(record.key), next);
+  }
+
+  async function readSpawnAttemptForThread(threadId: string): Promise<SpawnAttemptRecord | null> {
+    const meta = await readThreadMetadata(threadId);
+    const key = typeof meta.aksSpawnAttemptKey === "string" && meta.aksSpawnAttemptKey.trim()
+      ? meta.aksSpawnAttemptKey.trim()
+      : "";
+    if (!key) return null;
+    return readSpawnAttemptByKey(key);
+  }
+
+  async function findSpawnAttemptThread(record: SpawnAttemptRecord): Promise<string | null> {
+    const rowsRaw = await bb.sdk.threads.list({
+      projectId: record.projectId,
+      parentThreadId: record.parentThreadId,
+      limit: 200,
+    }) as unknown;
+    const rows = Array.isArray(rowsRaw)
+      ? rowsRaw
+      : Array.isArray(asRecord(rowsRaw).threads)
+        ? asRecord(rowsRaw).threads as unknown[]
+        : [];
+    const candidates = rows
+      .map((row) => asRecord(row))
+      .filter((row) => {
+        const id = typeof row.id === "string" ? row.id : typeof row.threadId === "string" ? row.threadId : "";
+        if (!id) return false;
+        if (typeof row.projectId === "string" && row.projectId !== record.projectId) return false;
+        if (typeof row.parentThreadId === "string" && row.parentThreadId !== record.parentThreadId) return false;
+        if (typeof row.originPluginId === "string" && row.originPluginId && row.originPluginId !== bb.pluginId) return false;
+        if (typeof row.deletedAt === "number" && row.deletedAt > 0) return false;
+        if (record.threadId && id !== record.threadId) return false;
+        return true;
+      });
+    if (!candidates.length) return null;
+    const ids = candidates
+      .map((row) => typeof row.id === "string" ? row.id : String(row.threadId ?? ""))
+      .filter(Boolean);
+    if (!ids.length) return null;
+    const response = await bb.sdk.threads.experimental_listPluginMetadata({ threadIds: ids }) as unknown;
+    const list = Array.isArray(response)
+      ? response
+      : Array.isArray(asRecord(response).threads)
+        ? asRecord(response).threads as unknown[]
+        : [];
+    const matched: string[] = [];
+    for (const item of list) {
+      const entry = asRecord(item);
+      const id = typeof entry.threadId === "string" ? entry.threadId : "";
+      const meta = asRecord(entry.metadata);
+      if (id && meta.aksSpawnAttemptKey === record.key) matched.push(id);
+    }
+    if (matched.length > 1) {
+      throw new Error(
+        `AKS spawn attempt ${record.attemptId} matched multiple BB threads (${matched.join(", ")}); refusing to guess.`,
+      );
+    }
+    return matched[0] ?? null;
+  }
+
+  function spawnAttemptContextError(
+    record: SpawnAttemptRecord,
+    threadId: string,
+    projectId: string | null,
+    parentThreadId: string | null,
+  ): string | null {
+    if (!projectId || record.projectId !== projectId) {
+      return `AKS spawn attempt ${record.attemptId} belongs to project ${record.projectId}, not ${projectId ?? "unknown"}.`;
+    }
+    if (record.parentThreadId !== parentThreadId) {
+      return `AKS spawn attempt ${record.attemptId} belongs to parent thread ${record.parentThreadId}, not ${parentThreadId ?? "unknown"}.`;
+    }
+    if (record.threadId && record.threadId !== threadId) {
+      return `AKS spawn attempt ${record.attemptId} is already bound to thread ${record.threadId}, not ${threadId}.`;
+    }
+    return null;
+  }
+
+  async function recheckMessageDispatch(): Promise<void> {
+    await bb.experimental_hooks.recheck("message.dispatch");
+  }
+
+  async function assertWorkerSpawnAttemptReady(threadId: string): Promise<void> {
+    const meta = await readThreadMetadata(threadId);
+    const key = typeof meta.aksSpawnAttemptKey === "string" && meta.aksSpawnAttemptKey.trim()
+      ? meta.aksSpawnAttemptKey.trim()
+      : "";
+    if (!key) return;
+    const record = await readSpawnAttemptByKey(key);
+    if (!record) {
+      throw new Error(
+        `AKS worker ${threadId} has spawn attempt metadata but its attempt record is missing; refusing to use an unconfirmed worker.`,
+      );
+    }
+    if (record.status === "failed") {
+      throw new Error(
+        `AKS worker ${threadId} did not start: ${record.error ?? "worker spawn attempt failed before assignment."}`,
+      );
+    }
+    if (record.status !== "assigned") {
+      throw new Error(
+        `AKS worker ${threadId} has not confirmed its assignment yet (attempt ${record.attemptId}, status ${record.status}); retry aks_spawn_worker with the same attemptId.`,
+      );
+    }
   }
 
   async function threadProviderId(threadId: string): Promise<string | undefined> {
@@ -1804,9 +2026,9 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /**
-   * Enforce real code read-only mode before an orchestrator/verifier/researcher
-   * turn can run. Providers without a provider-enforced read-only plan mode
-   * fail closed instead of pretending tool-list hiding blocks editor/shell.
+   * Enforce real code read-only mode before a read-only role/mode turn can run.
+   * Providers without a provider-enforced read-only plan mode fail closed
+   * instead of pretending tool-list hiding blocks editor/shell.
    */
   async function enforceReadOnlyProvider(
     threadId: string,
@@ -1835,6 +2057,35 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
     return mode;
+  }
+
+  async function resetReadOnlyProvider(threadId: string): Promise<void> {
+    const threads = bb.sdk.threads as unknown as { update?: (args: Record<string, unknown>) => Promise<unknown> };
+    if (typeof threads.update !== "function") return;
+    try {
+      await threads.update({ threadId, sessionOptions: { mode: "build" } });
+    } catch (error) {
+      bb.log.warn(`AKS could not leave provider plan mode for thread ${threadId}: ${messageOf(error)}`);
+    }
+  }
+
+  async function syncProviderReadOnlyMode(
+    threadId: string,
+    providerId: string | undefined,
+    previousMeta: Record<string, unknown>,
+    nextState: Pick<ThreadModeState, "mode" | "role">,
+  ): Promise<"plan-command" | "opencode-session" | null> {
+    const nextPolicy = policyForState(nextState);
+    const label = nextState.mode === "worker" ? `worker role ${nextState.role}` : nextState.mode;
+    if (nextPolicy.readOnlyCode) {
+      return enforceReadOnlyProvider(threadId, providerId, label);
+    }
+    const previousPolicy = policyForState(parseThreadMetadata(previousMeta));
+    const previousReadOnlyMode = typeof previousMeta.aksReadOnlyMode === "string" ? previousMeta.aksReadOnlyMode : null;
+    if (previousPolicy.readOnlyCode && (previousReadOnlyMode === "opencode-session" || providerId === "acp-opencode")) {
+      await resetReadOnlyProvider(threadId);
+    }
+    return null;
   }
 
   async function currentThreadState(threadId: string): Promise<ThreadModeState> {
@@ -2109,6 +2360,7 @@ export default async function plugin(bb: BbPluginApi) {
     const toolInstructionsTokens = Math.ceil(toolInstructionsChars / 4);
     const modeStates: Array<{ key: string; state: ThreadModeState }> = [
       { key: "off", state: parseThreadMetadata({ aksMode: "off" }) },
+      { key: "strategist", state: parseThreadMetadata({ aksMode: "strategist" }) },
       { key: "orchestrator", state: parseThreadMetadata({ aksMode: "orchestrator" }) },
       ...WORKER_ROLES.map((role) => ({
         key: `worker:${role}`,
@@ -2373,11 +2625,13 @@ export default async function plugin(bb: BbPluginApi) {
     const workspacePath = await threadWorkspacePath(threadId);
     const state = threadId ? await currentThreadState(threadId) : null;
     const taskId = resolveCanonicalTaskId(state, context.taskId);
-    const role = state?.mode === "orchestrator"
-      ? "orchestrator"
-      : state?.mode === "worker" && state.role
-        ? state.role
-        : undefined;
+    const role = state?.mode === "strategist"
+      ? "strategist"
+      : state?.mode === "orchestrator"
+        ? "orchestrator"
+        : state?.mode === "worker" && state.role
+          ? state.role
+          : undefined;
     const response = await host.call(
       "knowledge",
       {
@@ -2777,31 +3031,25 @@ export default async function plugin(bb: BbPluginApi) {
     aks_thread_state: async (input, context) => buildThreadState(input.threadId, context?.experimental_signal),
     project_state: async (input, context) => buildProjectState(input.projectId, null, context?.experimental_signal),
     aks_thread_mode: async (input, context) => {
-      const set: Record<string, unknown> = { aksMode: input.mode };
+      const previousMeta = await readThreadMetadata(input.threadId);
+      const normalized = normalizeModeRole(input.mode, input.role);
+      const set: Record<string, unknown> = { aksMode: normalized.mode };
       const remove: string[] = [];
-      let readOnlyMode: string | null = null;
-      if (input.mode === "worker") {
-        const normalized = normalizeModeRole("worker", input.role);
-        set.aksRole = normalized.role ?? "researcher";
-        if (WORKER_POLICIES[normalized.role as WorkerRole]?.readOnlyCode) {
-          const providerId = await threadProviderId(input.threadId);
-          readOnlyMode = await enforceReadOnlyProvider(input.threadId, providerId, `worker role ${normalized.role}`);
-        }
+      if (normalized.mode === "worker") {
+        set.aksRole = normalized.role ?? DEFAULT_WORKER_ROLE;
       } else {
         remove.push("aksRole");
       }
-      if (input.mode === "orchestrator") {
-        const providerId = await threadProviderId(input.threadId);
-        readOnlyMode = await enforceReadOnlyProvider(input.threadId, providerId, "orchestrator");
-      }
-      if (input.mode === "off") remove.push("aksTaskId");
+      if (normalized.mode === "off") remove.push("aksTaskId");
+      const providerId = await threadProviderId(input.threadId);
+      const readOnlyMode = await syncProviderReadOnlyMode(input.threadId, providerId, previousMeta, normalized);
       if (readOnlyMode) set.aksReadOnlyMode = readOnlyMode;
       else remove.push("aksReadOnlyMode");
       await updateThreadMetadata(input.threadId, { set, remove });
       safeRealtimePublish("aks-thread-state", {
         threadId: input.threadId,
-        mode: input.mode,
-        role: input.mode === "worker" ? set.aksRole : null,
+        mode: normalized.mode,
+        role: normalized.mode === "worker" ? set.aksRole : null,
         readOnlyMode,
       });
       return {
@@ -4342,7 +4590,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   registerAgentTool({
     name: "aks_spawn_worker",
-    description: "Spawn an AKS worker in a child BB thread for a role: strategist, planner, test-writer, implementer, verifier or researcher. Uses BB threads.spawn with parent link, worktree/environment reuse, host-configured execution defaults (aks_worker_execution) and AKS worker metadata. taskId is optional for strategist/planner. Strategist, planner, verifier and researcher run with host-enforced read-only plan mode when the provider supports it. Orchestrator mode only.",
+    description: "Spawn an AKS worker in a child BB thread for a role: planner, test-writer, implementer, verifier or researcher. Uses BB threads.spawn with parent link, worktree/environment reuse, host-configured execution defaults (aks_worker_execution), durable spawn attempts and AKS worker metadata. The first input is held until task assignment is confirmed. Pass a stable attemptId to retry safely: the same key recovers an unknown spawn without creating a second thread, while a deliberate new launch uses a new attemptId. taskId is optional for planner. Planner, verifier and researcher run with host-enforced read-only plan mode when the provider supports it. Strategist/orchestrator modes only.",
     presentation: {
       label: { pending: "Spawning AKS worker", completed: "Spawned AKS worker" },
     },
@@ -4351,13 +4599,27 @@ export default async function plugin(bb: BbPluginApi) {
       role: z.enum(WORKER_ROLES),
       title: z.string().trim().min(1).max(200).optional(),
       prompt: z.string().trim().max(8000).optional(),
+      attemptId: z.string().trim().min(1).max(200).optional(),
+      operationId: z.string().trim().min(1).max(200).optional(),
     }),
     async execute(input, ctx) {
       await ensureToolAllowed("aks_spawn_worker", ctx);
-      const requiresTask = input.role !== "strategist" && input.role !== "planner";
+      const requiresTask = input.role !== "planner";
       if (requiresTask && !input.taskId) {
         throw new Error(`taskId is required for worker role ${input.role}`);
       }
+      const taskId = input.taskId?.trim() || null;
+      const attemptId = (input.attemptId?.trim() || input.operationId?.trim() || randomUUID()).slice(0, 200);
+      const attemptKey = buildSpawnAttemptKey({
+        projectId: ctx.projectId,
+        parentThreadId: ctx.threadId,
+        taskId,
+        role: input.role,
+        attemptId,
+      });
+      const assignmentRequired = Boolean(
+        taskId && (input.role === "test-writer" || input.role === "implementer" || input.role === "verifier"),
+      );
       const meta = await readThreadMetadata(ctx.threadId);
       const saved = parseExecution(meta.aksWorkerExecution) ?? {};
       const policy = WORKER_POLICIES[input.role];
@@ -4380,10 +4642,10 @@ export default async function plugin(bb: BbPluginApi) {
         : { type: "project-default" };
 
       const [taskResult, statusResult] = await Promise.all([
-        input.taskId ? knowledge({ operation: "task_get", input: { taskId: input.taskId } }, ctx) : Promise.resolve(null),
+        taskId ? knowledge({ operation: "task_get", input: { taskId } }, ctx) : Promise.resolve(null),
         knowledge({ operation: "project_status", input: {} }, ctx).catch(() => null),
       ]);
-      const task = input.taskId ? taskRecordOf(taskResult) : {};
+      const task = taskId ? taskRecordOf(taskResult) : {};
       const status = asRecord(statusResult);
       const project = asRecord(status.project);
       const health = asRecord(status.health);
@@ -4393,26 +4655,25 @@ export default async function plugin(bb: BbPluginApi) {
         : {};
       const tdd = asRecord(task.tdd);
       const duties: Record<WorkerRole, string> = {
-        strategist: "определи направление и ценность продукта: прочитай память, retro, стратегии и планы; сравни варианты, зафиксируй vision, value, differentiation, цели, метрики и guardrails через aks_strategy; принимай решения через aks_decision; веди стратегические циклы через aks_cycle и останавливайся по stop-rule. Не меняй код и не закрывай задачи.",
         planner: "преврати стратегию в исполнимый план и граф задач: создай план через aks_plan (scope, assumptions, risks, rollback), декомпозируй в небольшие задачи с DoR через aks_task_start/aks_task_set_dor/aks_task_assign, веди planning/implementation циклы через aks_cycle и проверяй stop-rule перед новым циклом. Не меняй стратегию и не закрывай задачи.",
         "test-writer": "напиши только падающий RED-тест в рабочей копии, не меняй production-код; запиши реальный RED-прогон через aks_task_run kind=test expect=fail reason=<ожидаемый текст падения> command=<команда теста>; отчитайся именем теста, командой и путём к выводу.",
         implementer: "реализуй минимальное изменение в рабочей копии под RED-тест; запиши реальный GREEN-прогон через aks_task_run kind=test expect=pass command=<команда теста>, метрики через aks_task_metrics, проверки через aks_task_run kind=check и отчёт через aks_task_report; заполни Reports/<ID>.md с RED/GREEN; не вызывай aks_task_verify и aks_task_done.",
         verifier: "независимо проверь задачу на той же ревизии: aks_task_get, aks_tdd_status, отчёт, diff и актуальность прогонов; при нехватке или устаревании доказательств вызови aks_task_verify с fail=true и note, иначе pass; не правь код и не вызывай aks_task_done; ты должен быть другим тредом, чем assignee и исполнители прогонов. Память и код для тебя read-only, единственная запись — aks_task_verify.",
         researcher: "исследуй проект в режиме только чтения через aks_project_status, память и навыки; не меняй код, задачи и навыки; верни проверенные факты, риски и рекомендации.",
       };
-      const title = input.title?.trim() || `${input.taskId ?? "AKS"} · ${input.role}`;
+      const title = input.title?.trim() || `${taskId ?? "AKS"} · ${input.role}`;
       const dorLine = Object.keys(dorRecord).length
         ? Object.entries(dorRecord).map(([key, value]) => `${key}=${String(value)}`).join("; ")
         : "не заполнен";
       const prompt = [
-        `Ты — AKS worker с ролью ${input.role}${input.taskId ? ` для задачи ${input.taskId}` : ""} в BB.`,
+        `Ты — AKS worker с ролью ${input.role}${taskId ? ` для задачи ${taskId}` : ""} в BB.`,
         `Проект: ${String(project.name ?? ctx.projectId)}${project.code ? ` (${project.code})` : ""}; path: ${String(project.path ?? "—")}.`,
         `Quality gates: TDD=${Boolean(gates.tdd)} DoR=${Boolean(gates.dor)} DoD=${Boolean(gates.dod)}; quality.yml: ${health.hasQualityFile ? String(health.qualityFile ?? "найден") : "отсутствует"}.`,
-        input.taskId
-          ? `Задача: ${String(task.id ?? input.taskId)} [${String(task.status ?? "?")}] ${String(task.description ?? "")}`
-          : "Задача: не привязана (роль работает со стратегией, планом и циклами проекта).",
-        input.taskId ? `DoR: ${dorLine}` : "",
-        input.taskId
+        taskId
+          ? `Задача: ${String(task.id ?? taskId)} [${String(task.status ?? "?")}] ${String(task.description ?? "")}`
+          : "Задача: не привязана (роль работает с планом, задачами и циклами проекта).",
+        taskId ? `DoR: ${dorLine}` : "",
+        taskId
           ? `TDD: failing_test_exists=${String(tdd.failing_test_exists ?? "false")} tests_pass=${String(tdd.tests_pass ?? "false")} artifact=${String(tdd.artifact_id ?? "—")} verifier=${String(asRecord(tdd.verifier).status ?? "none")}`
           : "",
         `Твоя роль и обязанности: ${duties[input.role]}`,
@@ -4422,7 +4683,7 @@ export default async function plugin(bb: BbPluginApi) {
         "Запрещено: запускать своих провайдерских субагентов, фоновые процессы, shell `bb thread spawn`; вызывать инструменты вне своей роли; менять глобальные навыки.",
         policy.readOnlyMemory ? "Память и код для этой роли read-only; запись вердикта выполняется только через aks_task_verify." : "",
         input.prompt ? `Дополнительное задание оркестратора: ${input.prompt}` : "",
-        `В конце дай краткий отчёт: что сделано, какие проверки запущены, результат${input.taskId ? " и путь к отчёту (если применимо)" : ""}.${input.taskId ? ` Task ID: ${input.taskId}.` : ""}`,
+        `В конце дай краткий отчёт: что сделано, какие проверки запущены, результат${taskId ? " и путь к отчёту (если применимо)" : ""}.${taskId ? ` Task ID: ${taskId}.` : ""}`,
       ].filter(Boolean).join("\n\n");
 
       const providerId = execution.providerId
@@ -4441,74 +4702,14 @@ export default async function plugin(bb: BbPluginApi) {
         readOnlyMode = await readOnlyModeForProvider(providerId);
         if (!readOnlyMode) {
           throw new Error(
-            `AKS role ${input.role} is read-only for code and memory, but provider ${providerId ?? "unknown"} exposes no read-only plan mode. Choose a plan-capable provider on the host (for example Claude Code or Codex) and retry.`,
+            `AKS role ${input.role} is read-only for code, but provider ${providerId ?? "unknown"} exposes no read-only plan mode. Choose a plan-capable provider on the host (for example Claude Code or Codex) and retry.`,
           );
         }
       }
 
-      const spawnArgs: Record<string, unknown> = {
-        projectId: ctx.projectId,
-        environment,
-        parentThreadId: ctx.threadId,
-        title,
-        pluginMetadata: {
-          aksMode: "worker",
-          aksRole: input.role,
-          ...(input.taskId ? { aksTaskId: input.taskId } : {}),
-          ...(readOnlyMode ? { aksReadOnlyMode: readOnlyMode } : {}),
-        },
-        parentNotifications: "auto",
-      };
-      for (const key of ["providerId", "model", "reasoningLevel", "serviceTier"] as const) {
-        if (execution[key]) spawnArgs[key] = execution[key];
-      }
-      if (spawnPermissionMode) spawnArgs.permissionMode = spawnPermissionMode;
-      if (readOnlyMode === "plan-command") {
-        spawnArgs.input = planCommandInput(prompt);
-      } else {
-        spawnArgs.prompt = prompt;
-        if (readOnlyMode === "opencode-session") spawnArgs.sessionOptions = { mode: "plan" };
-      }
-      const spawned = asRecord(await bb.sdk.threads.spawn(spawnArgs as never));
-      const threadId = typeof spawned.id === "string"
-        ? spawned.id
-        : typeof spawned.threadId === "string"
-          ? spawned.threadId
-          : "";
-      if (!threadId) throw new Error("BB threads.spawn did not return a thread id");
-      let assignmentError: string | null = null;
-      if (input.taskId && (input.role === "test-writer" || input.role === "implementer")) {
-        try {
-          await knowledge({
-            operation: "task_assign",
-            input: {
-              taskId: input.taskId,
-              role: input.role,
-              assignee: threadId,
-              operationId: `assign:${threadId}`,
-            },
-          }, ctx);
-        } catch (error) {
-          assignmentError = messageOf(error);
-        }
-      } else if (input.taskId && input.role === "verifier") {
-        try {
-          await knowledge({
-            operation: "task_assign",
-            input: {
-              taskId: input.taskId,
-              role: "verifier",
-              operationId: `role:${threadId}`,
-            },
-          }, ctx);
-        } catch (error) {
-          assignmentError = messageOf(error);
-        }
-      }
-      if (input.taskId) void mirrorWorkerAttach(input.taskId, threadId);
-      return bounded(JSON.stringify({
+      const buildResult = (threadId: string, resultTitle: string): Record<string, unknown> => ({
         threadId,
-        title,
+        title: resultTitle,
         providerId: execution.providerId ?? providerId ?? null,
         model: execution.model ?? null,
         reasoningLevel: execution.reasoningLevel ?? null,
@@ -4518,10 +4719,207 @@ export default async function plugin(bb: BbPluginApi) {
         readOnlyMemory: policy.readOnlyMemory,
         executionSource: execution.providerId || execution.model ? "host" : "bb-default",
         role: input.role,
-        taskId: input.taskId ?? null,
+        taskId,
         parentThreadId: ctx.threadId,
-        assignmentError,
-      }, null, 2));
+        assignmentError: null,
+        attemptId,
+        attemptKey,
+      });
+
+      const assignWorker = async (threadId: string): Promise<void> => {
+        if (!taskId) return;
+        if (input.role === "test-writer" || input.role === "implementer") {
+          await knowledge({
+            operation: "task_assign",
+            input: {
+              taskId,
+              role: input.role,
+              assignee: threadId,
+              operationId: `assign:${threadId}`,
+            },
+          }, ctx);
+        } else if (input.role === "verifier") {
+          await knowledge({
+            operation: "task_assign",
+            input: {
+              taskId,
+              role: "verifier",
+              operationId: `role:${threadId}`,
+            },
+          }, ctx);
+        }
+      };
+
+      const failAttempt = async (
+        record: SpawnAttemptRecord,
+        threadId: string | null,
+        errorMessage: string,
+      ): Promise<never> => {
+        await writeSpawnAttempt({
+          ...record,
+          threadId: threadId ?? record.threadId,
+          status: "failed",
+          error: errorMessage,
+        });
+        try {
+          await recheckMessageDispatch();
+        } catch (error) {
+          bb.log.warn(`AKS spawn failure recheck failed: ${messageOf(error)}`);
+        }
+        throw new Error(errorMessage);
+      };
+
+      return withSpawnAttemptLock(attemptKey, async () => {
+        const existing = await readSpawnAttemptByKey(attemptKey);
+        let record: SpawnAttemptRecord;
+        if (existing) {
+          if (existing.status === "failed") {
+            throw new Error(
+              `AKS worker spawn attempt ${attemptId} failed earlier: ${existing.error ?? "unknown error"}. Use a new attemptId only for a deliberate new launch.`,
+            );
+          }
+          if (existing.status === "assigned" && existing.threadId) {
+            await recheckMessageDispatch();
+            const result = {
+              ...(existing.result ?? buildResult(existing.threadId, existing.title)),
+              threadId: existing.threadId,
+              attemptId,
+              attemptKey,
+            };
+            return bounded(JSON.stringify(result, null, 2));
+          }
+          record = existing;
+          if (!record.threadId && record.status === "spawning") {
+            let recovered: string | null = null;
+            try {
+              recovered = await findSpawnAttemptThread(record);
+            } catch (error) {
+              throw new Error(
+                `AKS spawn attempt ${attemptId} could not verify BB threads after an unknown spawn outcome: ${messageOf(error)}. Retry with the same attemptId to recover; do not start a new attempt blindly.`,
+              );
+            }
+            if (!recovered) {
+              await failAttempt(
+                record,
+                null,
+                `AKS spawn attempt ${attemptId} has an unknown outcome and no matching BB thread was found by attempt metadata; refusing to spawn a second thread blindly. Use a new attemptId only for a deliberate new launch.`,
+              );
+            }
+            record = { ...record, threadId: recovered, status: "thread_created", error: null };
+            await writeSpawnAttempt(record);
+          } else if (record.status === "thread_created" && !record.threadId) {
+            await failAttempt(
+              record,
+              null,
+              `AKS spawn attempt ${attemptId} is marked thread_created but has no threadId; refusing to guess.`,
+            );
+          }
+        } else {
+          record = {
+            version: 1,
+            key: attemptKey,
+            attemptId,
+            projectId: ctx.projectId,
+            parentThreadId: ctx.threadId,
+            taskId,
+            role: input.role,
+            title,
+            threadId: null,
+            status: "spawning",
+            error: null,
+            assignmentRequired,
+            result: buildResult("", title),
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          };
+          await writeSpawnAttempt(record);
+        }
+
+        let threadId = record.threadId;
+        if (!existing) {
+          const spawnArgs: Record<string, unknown> = {
+            projectId: ctx.projectId,
+            environment,
+            parentThreadId: ctx.threadId,
+            title: record.title,
+            pluginMetadata: {
+              aksMode: "worker",
+              aksRole: input.role,
+              ...(taskId ? { aksTaskId: taskId } : {}),
+              ...(readOnlyMode ? { aksReadOnlyMode: readOnlyMode } : {}),
+              aksSpawnAttemptKey: attemptKey,
+            },
+            parentNotifications: "auto",
+          };
+          for (const key of ["providerId", "model", "reasoningLevel", "serviceTier"] as const) {
+            if (execution[key]) spawnArgs[key] = execution[key];
+          }
+          if (spawnPermissionMode) spawnArgs.permissionMode = spawnPermissionMode;
+          if (readOnlyMode === "plan-command") {
+            spawnArgs.input = planCommandInput(prompt);
+          } else {
+            spawnArgs.prompt = prompt;
+            if (readOnlyMode === "opencode-session") spawnArgs.sessionOptions = { mode: "plan" };
+          }
+          try {
+            const spawned = asRecord(await bb.sdk.threads.spawn(spawnArgs as never));
+            threadId = typeof spawned.id === "string"
+              ? spawned.id
+              : typeof spawned.threadId === "string"
+                ? spawned.threadId
+                : "";
+            if (!threadId) throw new Error("BB threads.spawn did not return a thread id");
+          } catch (error) {
+            const failure = messageOf(error);
+            await writeSpawnAttempt({ ...record, error: `BB threads.spawn failed or timed out: ${failure}` });
+            throw new Error(
+              `AKS worker spawn attempt ${attemptId} did not confirm a thread (${failure}). Retry with the same attemptId to recover an existing BB thread; a new attemptId will be treated as a deliberate new launch.`,
+            );
+          }
+          record = { ...record, threadId, status: "thread_created", error: null };
+          await writeSpawnAttempt(record);
+        } else if (threadId) {
+          const threadMeta = await readThreadMetadata(threadId);
+          if (threadMeta.aksSpawnAttemptKey !== attemptKey) {
+            await failAttempt(
+              record,
+              threadId,
+              `AKS spawn attempt ${attemptId} was recovered to thread ${threadId}, but its spawn metadata does not match; refusing to use it.`,
+            );
+          }
+        }
+        if (!threadId) {
+          await failAttempt(
+            record,
+            null,
+            `AKS spawn attempt ${attemptId} did not produce a thread id; refusing to continue.`,
+          );
+        }
+        threadId = threadId!;
+
+        try {
+          await assignWorker(threadId);
+        } catch (error) {
+          const failure = messageOf(error);
+          const failedError = `AKS worker spawn attempt ${attemptId} created thread ${threadId}, but task assignment failed: ${failure}. The first input remains blocked and the worker was not started.`;
+          await failAttempt(record, threadId, failedError);
+        }
+
+        const existingResult = record.result && typeof record.result === "object" ? record.result : null;
+        const result = {
+          ...(existingResult ?? buildResult(threadId, record.title)),
+          threadId,
+          title: record.title,
+          attemptId,
+          attemptKey,
+          assignmentError: null,
+        };
+        record = { ...record, threadId, status: "assigned", error: null, result };
+        await writeSpawnAttempt(record);
+        await recheckMessageDispatch();
+        if (taskId) void mirrorWorkerAttach(taskId, threadId);
+        return bounded(JSON.stringify(result, null, 2));
+      });
     },
   });
 
@@ -4537,6 +4935,7 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     async execute(input, ctx) {
       await ensureToolAllowed("aks_worker_wait", ctx);
+      await assertWorkerSpawnAttemptReady(input.threadId);
       const timeoutMs = input.timeoutMs ?? 120_000;
       try {
         const result = asRecord(await bb.sdk.threads.wait({ threadId: input.threadId, timeoutMs }) as unknown);
@@ -4573,6 +4972,7 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     async execute(input, ctx) {
       await ensureToolAllowed("aks_worker_output", ctx);
+      await assertWorkerSpawnAttemptReady(input.threadId);
       const raw = await bb.sdk.threads.output({ threadId: input.threadId }) as unknown;
       const response = asRecord(raw);
       const output = typeof raw === "string" ? raw : typeof response.output === "string" ? response.output : null;
@@ -4762,12 +5162,12 @@ export default async function plugin(bb: BbPluginApi) {
     bb.log.warn(`realtime subscriptions unavailable: ${messageOf(error)}`);
   }
 
-  // --- "/aks" or «используй AKS» switches the thread into orchestrator mode;
-  // a mode chosen in the new-thread composer is claimed atomically by one
-  // specific new thread of that project. Orchestrator turns require
-  // provider-enforced read-only plan mode (Claude Code /plan or OpenCode plan
-  // session); otherwise dispatch fails closed instead of running with write
-  // access. ---
+  // --- "/aks" or «используй AKS» switches the thread into orchestrator mode.
+  // A composer intent is applied only from this plugin's trusted
+  // experimental_submission with its exact intentId (bound to one thread), never
+  // by FIFO or creation time. Spawned worker threads hold their first input
+  // until the attempt's task assignment is confirmed. Read-only modes require
+  // provider-enforced plan mode; otherwise dispatch fails closed. ---
   bb.experimental_hooks.on("message.dispatch", async (context) => {
     try {
       if (context.initiator !== "user") return { action: "proceed" };
@@ -4777,11 +5177,54 @@ export default async function plugin(bb: BbPluginApi) {
       const text = typeof context.input?.text === "string" ? context.input.text : "";
       const explicitAks = detectExplicitAksRequest(text);
       const projectId = context.project?.id ?? context.thread?.projectId ?? null;
+      if (context.project?.id && context.thread?.projectId && context.project.id !== context.thread.projectId) {
+        return {
+          action: "reject",
+          message: `AKS project mismatch: context project ${context.project.id} does not match thread project ${context.thread.projectId}.`,
+        };
+      }
       let meta = await readThreadMetadata(threadId);
       let state = parseThreadMetadata(meta);
       const providerId = (typeof context.requestedExecution?.providerId === "string" && context.requestedExecution.providerId)
         || (typeof context.thread?.providerId === "string" && context.thread.providerId)
         || await threadProviderId(threadId);
+
+      const spawnAttemptKey = typeof meta.aksSpawnAttemptKey === "string" && meta.aksSpawnAttemptKey.trim()
+        ? meta.aksSpawnAttemptKey.trim()
+        : "";
+      if (spawnAttemptKey) {
+        const record = await readSpawnAttemptByKey(spawnAttemptKey);
+        if (!record || record.key !== spawnAttemptKey) {
+          return {
+            action: "reject",
+            message: `AKS worker spawn attempt record is missing for thread ${threadId}; refusing to run an unconfirmed worker.`,
+          };
+        }
+        const parentThreadId = context.parentThreadId ?? context.thread?.parentThreadId ?? null;
+        const contextError = spawnAttemptContextError(record, threadId, projectId, parentThreadId);
+        if (contextError) return { action: "reject", message: contextError };
+        const metaMode = typeof meta.aksMode === "string" ? meta.aksMode : null;
+        const metaRole = typeof meta.aksRole === "string" ? meta.aksRole : null;
+        const metaTask = typeof meta.aksTaskId === "string" && meta.aksTaskId.trim() ? meta.aksTaskId.trim() : null;
+        if (metaMode !== "worker" || metaRole !== record.role || metaTask !== record.taskId) {
+          return {
+            action: "reject",
+            message: `AKS worker metadata mismatch for thread ${threadId}: expected mode=worker role=${record.role}${record.taskId ? ` task=${record.taskId}` : ""}.`,
+          };
+        }
+        if (record.status === "failed") {
+          return {
+            action: "reject",
+            message: `AKS worker ${threadId} did not start because assignment failed: ${record.error ?? "assignment error"}.`,
+          };
+        }
+        if (record.status !== "assigned") {
+          return {
+            action: "wait",
+            reason: `AKS worker assignment pending${record.taskId ? ` for ${record.taskId}` : ""}`,
+          };
+        }
+      }
 
       if (explicitAks) {
         if (state.mode !== "orchestrator") {
@@ -4800,42 +5243,49 @@ export default async function plugin(bb: BbPluginApi) {
           });
         }
       } else {
-        // Apply one pending composer intent only to a thread that has no AKS
-        // mode yet, is not a child thread, and was created after the choice.
-        const hasMode = meta.aksMode !== undefined && meta.aksMode !== null;
-        const createdAt = typeof context.thread?.createdAt === "number" ? context.thread.createdAt : null;
-        const isChild = Boolean(context.thread?.parentThreadId);
-        if (!hasMode && !isChild && projectId && createdAt !== null) {
-          const claimed = await claimPendingThreadMode(projectId, createdAt);
-          if (claimed) {
-            const next = normalizeModeRole(claimed.mode, claimed.role);
-            let readOnlyMode: string | null = null;
-            if (next.mode === "orchestrator") {
-              readOnlyMode = await enforceReadOnlyProvider(threadId, providerId, "orchestrator");
-            } else if (next.mode === "worker" && next.role && WORKER_POLICIES[next.role].readOnlyCode) {
-              readOnlyMode = await enforceReadOnlyProvider(threadId, providerId, `worker role ${next.role}`);
+        const submission = context.experimental_submission;
+        const ownSubmission = Boolean(
+          submission
+          && typeof submission === "object"
+          && (submission as Record<string, unknown>).pluginId === bb.pluginId,
+        );
+        if (ownSubmission) {
+          if (!projectId) throw new Error("AKS composer submission requires a project context.");
+          const threadProjectId = typeof context.thread?.projectId === "string" ? context.thread.projectId : null;
+          if (threadProjectId && threadProjectId !== projectId) {
+            throw new Error(
+              `AKS composer submission project ${projectId} does not match thread project ${threadProjectId}.`,
+            );
+          }
+          const binding = await bindPendingThreadModeFromSubmission(projectId, threadId, submission);
+          if (binding) {
+            const hasMode = meta.aksMode !== undefined && meta.aksMode !== null;
+            if (!hasMode) {
+              const next = normalizeModeRole(binding.intent.mode, binding.intent.role);
+              const readOnlyMode = await syncProviderReadOnlyMode(threadId, providerId, meta, next);
+              const set: Record<string, unknown> = { aksMode: next.mode };
+              const remove: string[] = [];
+              if (next.mode === "worker") set.aksRole = next.role ?? DEFAULT_WORKER_ROLE;
+              else remove.push("aksRole");
+              if (readOnlyMode) set.aksReadOnlyMode = readOnlyMode;
+              else remove.push("aksReadOnlyMode");
+              await updateThreadMetadata(threadId, { set, ...(remove.length ? { remove } : {}) });
+              meta = await readThreadMetadata(threadId);
+              state = parseThreadMetadata(meta);
+              safeRealtimePublish("aks-thread-state", {
+                threadId,
+                mode: next.mode,
+                role: next.role,
+                readOnlyMode,
+              });
             }
-            const set: Record<string, unknown> = { aksMode: next.mode };
-            const remove: string[] = [];
-            if (next.mode === "worker") set.aksRole = next.role ?? "researcher";
-            else remove.push("aksRole");
-            if (readOnlyMode) set.aksReadOnlyMode = readOnlyMode;
-            await updateThreadMetadata(threadId, { set, ...(remove.length ? { remove } : {}) });
-            meta = await readThreadMetadata(threadId);
-            state = parseThreadMetadata(meta);
-            safeRealtimePublish("aks-thread-state", {
-              threadId,
-              mode: next.mode,
-              role: next.role,
-              readOnlyMode,
-            });
           }
         }
       }
 
       const activePolicy = policyForState(state);
-      if (state.mode === "orchestrator" || (state.mode === "worker" && activePolicy.readOnlyCode)) {
-        const roleLabel = state.mode === "orchestrator" ? "orchestrator" : `worker role ${state.role}`;
+      if (activePolicy.readOnlyCode) {
+        const roleLabel = state.mode === "worker" ? `worker role ${state.role}` : state.mode;
         const readOnlyMode = await enforceReadOnlyProvider(threadId, providerId, roleLabel);
         if (readOnlyMode === "plan-command" && !hasPlanCommandMention(blocks)) {
           return {
