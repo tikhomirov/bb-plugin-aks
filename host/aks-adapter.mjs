@@ -38,13 +38,21 @@ const ROLE_READ_OPERATIONS = [
   'project_skills_list', 'project_skill_get',
 ];
 const ROLE_OPERATION_POLICY = {
+  orchestrator: new Set([
+    ...ROLE_READ_OPERATIONS,
+    'remember', 'forget', 'skills_draft', 'skills_transition', 'skills_sync',
+    'project_skill_draft', 'project_skill_transition', 'project_skills_sync',
+    'project_adopt', 'project_bind', 'project_rebind', 'project_reconcile', 'project_resolve',
+    'task_start', 'task_set_dor', 'task_assign', 'task_report', 'task_repair',
+    'task_unblock', 'task_reopen', 'task_done',
+  ]),
   'test-writer': new Set([
     ...ROLE_READ_OPERATIONS,
-    'remember', 'forget', 'task_record_test', 'project_skill_draft',
+    'remember', 'forget', 'task_record_test', 'task_run', 'project_skill_draft',
   ]),
   implementer: new Set([
     ...ROLE_READ_OPERATIONS,
-    'remember', 'forget', 'task_record_test', 'task_coverage', 'task_mutation',
+    'remember', 'forget', 'task_record_test', 'task_run', 'task_coverage', 'task_mutation',
     'task_check', 'task_report', 'project_skill_draft',
   ]),
   verifier: new Set([...ROLE_READ_OPERATIONS, 'task_verify']),
@@ -2124,6 +2132,10 @@ function callTaskOperation(store, db, context, operation, input) {
         : fallbackTaskSetDor(db, context, input);
     case 'task_record_test':
       return store.taskRecordTest(context, input);
+    case 'task_run':
+      return typeof store.taskRun === 'function'
+        ? store.taskRun(context, input)
+        : (() => { throw new Error('AKS core does not support task_run; update the vendored core'); })();
     case 'task_repair':
       return store.taskRepair(context, input);
     case 'task_verify': {
@@ -2190,6 +2202,7 @@ try {
     source: 'bb-plugin',
     sourceRef: request.threadId ? `thread:${request.threadId}` : undefined,
     taskId: request.taskId || undefined,
+    role: request.role || undefined,
     agentId: request.agentId || request.threadId || undefined,
     workspacePath: typeof request.workspacePath === 'string' && request.workspacePath.trim()
       ? request.workspacePath.trim()
@@ -2339,6 +2352,7 @@ try {
       case 'task_start':
       case 'task_set_dor':
       case 'task_record_test':
+      case 'task_run':
       case 'task_repair':
       case 'task_verify':
       case 'task_coverage':

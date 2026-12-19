@@ -1135,32 +1135,36 @@ describe("AKS Memory page", () => {
     });
     await slot.findByText("Demo BB");
     expect(projectState).toHaveBeenCalledWith({ projectId: "proj_demo" });
-    expect(pendingState).toHaveBeenCalledWith({ projectId: "proj_demo" });
+    expect(pendingState).toHaveBeenCalledWith(expect.objectContaining({ projectId: "proj_demo" }));
     expect(slot.getByRole("button", { name: "off" })).toBeTruthy();
     expect(slot.getByRole("button", { name: "orchestrator" })).toBeTruthy();
     expect(slot.getByRole("button", { name: "worker" })).toBeTruthy();
 
     fireEvent.click(slot.getByRole("button", { name: "orchestrator" }));
-    await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith({
+    await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith(expect.objectContaining({
       projectId: "proj_demo",
       mode: "orchestrator",
-    }));
+    })));
+    await vi.waitFor(() => expect(slot.composer.draft.text).toMatch(/^\/plan /));
+    expect(slot.composer.draft.mentions.some((mention) => (
+      mention.kind === "command" && mention.name === "plan"
+    ))).toBe(true);
     await slot.findByText(/Режим нового треда: orchestrator/);
 
     fireEvent.click(slot.getByRole("button", { name: "worker" }));
-    await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith({
+    await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith(expect.objectContaining({
       projectId: "proj_demo",
       mode: "worker",
       role: "researcher",
-    }));
+    })));
     const roleTrigger = await slot.findByRole("button", { name: /^Роль worker/ });
     fireEvent.click(roleTrigger);
     fireEvent.click(slot.getByRole("menuitemradio", { name: "verifier" }));
-    await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith({
+    await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith(expect.objectContaining({
       projectId: "proj_demo",
       mode: "worker",
       role: "verifier",
-    }));
+    })));
     await slot.findByText(/Режим нового треда: worker: verifier/);
 
     fireEvent.click(slot.getByRole("button", { name: "Внедрить AKS в проект" }));

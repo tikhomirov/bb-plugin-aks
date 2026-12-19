@@ -2662,6 +2662,76 @@ function composerProjectId(scope: ComposerScope): string | null {
   return scope.projectId ?? null;
 }
 
+type PlanAwareComposer = {
+  key?: string;
+  draft?: { text: string; mentions?: ReadonlyArray<Record<string, any>> };
+  replace?: (next: any) => void;
+  onSubmitted?: (listener: () => void) => () => void;
+};
+
+function hasPlanMention(draft: { mentions?: ReadonlyArray<Record<string, unknown>> } | undefined): boolean {
+  return Boolean(draft?.mentions?.some((mention) => (
+    mention.kind === "command" && mention.name === "plan"
+  )));
+}
+
+// Orchestrator turns must run in provider-enforced plan mode. The provider
+// recognizes the builtin /plan command mention; add it at the start of the
+// draft when missing without touching any user text.
+function removePlanMention(composer: unknown): void {
+  const api = composer as unknown as PlanAwareComposer;
+  const draft = api?.draft;
+  if (!draft || typeof api.replace !== "function") return;
+  const mention = draft.mentions?.find((entry) => entry.kind === "command" && entry.name === "plan");
+  if (!mention) return;
+  const from = Number(mention.from ?? 0);
+  const to = Number(mention.to ?? from);
+  const end = draft.text[to] === " " ? to + 1 : to;
+  const removed = end - from;
+  const text = draft.text.slice(0, from) + draft.text.slice(end);
+  const mentions = (draft.mentions ?? [])
+    .filter((entry) => entry !== mention)
+    .map((entry) => {
+      const mf = Number(entry.from ?? 0);
+      const mt = Number(entry.to ?? 0);
+      return {
+        ...entry,
+        from: mf >= end ? mf - removed : mf,
+        to: mt >= end ? mt - removed : mt,
+      };
+    });
+  api.replace({ text, mentions });
+}
+
+function ensurePlanMention(composer: unknown): void {
+  const api = composer as unknown as PlanAwareComposer;
+  const draft = api?.draft;
+  if (!draft || typeof api.replace !== "function" || hasPlanMention(draft)) return;
+  const prefix = "/plan ";
+  const mentions = [
+    {
+      from: 0,
+      to: 5,
+      label: "plan",
+      kind: "command",
+      trigger: "/",
+      name: "plan",
+      source: "command",
+      origin: "builtin",
+      argumentHint: null,
+    },
+    ...(draft.mentions ?? []).map((mention) => ({
+      ...mention,
+      from: Number(mention.from ?? 0) + prefix.length,
+      to: Number(mention.to ?? 0) + prefix.length,
+    })),
+  ];
+  api.replace({
+    text: draft.text ? `${prefix}${draft.text}` : prefix,
+    mentions,
+  });
+}
+
 function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
@@ -2696,6 +2766,9 @@ function useAksComposerMode(): { mode: string; role: string | null } {
   const threadId = composerThreadId(scope);
   const projectId = composerProjectId(scope);
   const isNewThread = scope.kind === "new-thread";
+  const intentId = typeof (composer as unknown as PlanAwareComposer).key === "string"
+    ? (composer as unknown as PlanAwareComposer).key
+    : undefined;
   const [mode, setMode] = useState<string>("off");
   const [role, setRole] = useState<string | null>(null);
 
@@ -2708,7 +2781,7 @@ function useAksComposerMode(): { mode: string; role: string | null } {
       return;
     }
     if (isNewThread && projectId) {
-      rpc.call("aks_thread_pending_state", { projectId }).then((pending) => {
+      rpc.call("aks_thread_pending_state", { projectId, ...(intentId ? { intentId } : {}) }).then((pending) => {
         setMode(pending.mode);
         setRole(pending.role);
       }, () => {
@@ -2719,11 +2792,23 @@ function useAksComposerMode(): { mode: string; role: string | null } {
     }
     setMode("off");
     setRole(null);
-  }, [isNewThread, projectId, rpc, threadId]);
+  }, [intentId, isNewThread, projectId, rpc, threadId]);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  const needsPlan = mode === "orchestrator"
+    || (mode === "worker" && (role === "verifier" || role === "researcher"));
+  useEffect(() => {
+    if (!needsPlan) return;
+    ensurePlanMention(composer);
+    const api = composer as unknown as PlanAwareComposer;
+    if (typeof api.onSubmitted === "function") {
+      return api.onSubmitted(() => ensurePlanMention(composer));
+    }
+    return undefined;
+  }, [composer, needsPlan]);
 
   useRealtime("aks-thread-state", () => {
     load();
@@ -2857,9 +2942,12 @@ function AksPanel() {
     }
     if (projectId) {
       setLoading(true);
+      const intentId = typeof (composer as unknown as PlanAwareComposer).key === "string"
+        ? (composer as unknown as PlanAwareComposer).key
+        : undefined;
       void Promise.allSettled([
         rpc.call("project_state", { projectId }),
-        rpc.call("aks_thread_pending_state", { projectId }),
+        rpc.call("aks_thread_pending_state", { projectId, ...(intentId ? { intentId } : {}) }),
       ]).then(([projectResult, pendingResult]) => {
         if (projectResult.status === "fulfilled") {
           setProjectState(projectResult.value);
@@ -2885,7 +2973,10 @@ function AksPanel() {
       return;
     }
     if (projectId) {
-      rpc.call("aks_thread_pending_state", { projectId }).then((next) => {
+      const intentId = typeof (composer as unknown as PlanAwareComposer).key === "string"
+        ? (composer as unknown as PlanAwareComposer).key
+        : undefined;
+      rpc.call("aks_thread_pending_state", { projectId, ...(intentId ? { intentId } : {}) }).then((next) => {
         setPending(next);
       }, () => { /* pending mode is best effort */ });
     }
@@ -2916,15 +3007,24 @@ function AksPanel() {
           });
           setState(result.state);
         } else if (projectId) {
+          const intentId = typeof (composer as unknown as PlanAwareComposer).key === "string"
+            ? (composer as unknown as PlanAwareComposer).key
+            : undefined;
           const result = await rpc.call("aks_thread_pending_mode", {
             projectId,
             mode,
             ...(workerRole ? { role: workerRole } : {}),
+            ...(intentId ? { intentId } : {}),
           });
           setPending(result.state);
         } else {
           throw new Error("Не выбран проект для нового треда");
         }
+        const effectiveRole = mode === "worker" ? (workerRole ?? currentRole) : null;
+        const needsPlan = mode === "orchestrator"
+          || (mode === "worker" && (effectiveRole === "verifier" || effectiveRole === "researcher"));
+        if (needsPlan) ensurePlanMention(composer);
+        else removePlanMention(composer);
         setNotice(modeNotice(mode, workerRole ? workerRole : currentRole, isNewThread));
       } catch (cause) {
         setError(errorMessage(cause));

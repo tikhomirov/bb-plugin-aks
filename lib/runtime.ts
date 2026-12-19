@@ -30,6 +30,7 @@ export interface KnowledgeRequest {
     | "tdd_status"
     | "task_done"
     | "task_record_test"
+    | "task_run"
     | "task_repair"
     | "task_verify"
     | "task_coverage"

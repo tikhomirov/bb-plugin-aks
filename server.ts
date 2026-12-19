@@ -14,6 +14,30 @@ import {
 import { z } from "zod";
 import { hostContract } from "./contract";
 import { activate, findConflicts } from "./lib/activation";
+import {
+  ALL_MEMORY_TOOLS,
+  MEMORY_READ_TOOLS,
+  OFF_TOOLS,
+  ORCHESTRATION_TOOLS,
+  ORCHESTRATOR_TOOLS,
+  WORKER_POLICIES,
+  WORKER_ROLES,
+  WORKER_TOOL_SETS,
+  instructionsForState,
+  isWorkerRole,
+  normalizeModeRole,
+  parseThreadMetadata,
+  policyForState,
+  resolveCanonicalTaskId,
+  toolsForState,
+  type AksMode,
+  type ThreadModeState,
+  type WorkerRole,
+} from "./lib/role-policy";
+
+export { WORKER_ROLES, parseThreadMetadata, resolveCanonicalTaskId };
+export type { AksMode, WorkerRole };
+
 
 const MEMORY_SCOPES = ["project", "global", "domain", "task", "agent"] as const;
 const MEMORY_TYPES = [
@@ -34,9 +58,9 @@ const TOOL_INSTRUCTIONS = {
   remember: "Store only durable knowledge the user confirmed or a verified project decision. Keep one fact per memory with a stable key. Replace an existing memory only with its current expectedRevision; read it with aks_get first.",
   history: "Use aks_history for past discussions outside current context. BB results are filtered to the current project, and the response notes when BB search returned a partial page.",
   skills: "Use aks_skills to inspect active AKS skills shared by agents before inventing a new procedure. After a repeatable multi-step procedure not covered by an active skill, create a draft with action=\"draft\"; drafts are inactive until a person promotes them. Online search results are suggestions only — ask the user before installing external skills or sources.",
-  tdd: "Use aks_tdd_status to inspect failing_test_exists, tests_pass, mutation_score, coverage, test_types, checks_passed, repair_attempts and verifier state for an AKS task before claiming it is ready. Record test types (unit|integration|e2e|contract) with aks_task_record_test and static analysis checks (lint, typecheck, build and security checks) with aks_task_check. Use aks_task_done only after TDD, DoD, report, verifier and any required human review gates pass; it rejects incomplete work and is idempotent with operationId and expectedRevision.",
-  lifecycle: "Full AKS task cycle in BB: aks_project_status first to confirm path, code, quality gates and warnings. Then aks_task_start with a short description; a task stays blocked until DoR fields are filled with aks_task_set_dor and a failing test is recorded with aks_task_record_test (status=failing, optional type unit|integration|e2e|contract). Call aks_task_start again with the taskId to enter in_progress. After implementation write the production code, call aks_task_record_test (status=passing), report metrics with aks_task_metrics (coveragePercent and mutationScore), record static analysis with aks_task_check (name, status passed|failed, command, output), create the report with aks_task_report, fill Reports/<ID>.md with RED/GREEN evidence, ask a separate verifier to call aks_task_verify, then close with aks_task_done. Use aks_task_repair on failed attempts, aks_task_unblock or aks_task_reopen only with an explicit reason, aks_task_get/aks_task_list to inspect, and aks_retro for project quality trends. Prefer these tools over raw shell aks commands.",
-  verify: "Use aks_task_verify with role verifier only for independent verification; never claim human approval from an agent. The verifier must be a different thread/agent from the assignee. Set fail=true with a note when evidence is missing, otherwise pass after tests, coverage, mutation, test types, static checks and report are ready. Do not verify your own unfinished work as a substitute for a separate verifier thread when one is required.",
+  tdd: "Use aks_tdd_status to inspect failing_test_exists, tests_pass, mutation_score, coverage, test_types, checks_passed, repair_attempts, artifact_id and verifier state for an AKS task before claiming it is ready. Evidence must come from real command runs recorded with aks_task_run (RED expect=fail with reason, GREEN expect=pass on the current artifact); claims without runs do not satisfy gates. Use aks_task_done only after TDD, DoD, report, verifier and any required human review gates pass; it rejects incomplete work and is idempotent with operationId and expectedRevision.",
+  lifecycle: "Full AKS task cycle in BB: aks_project_status first to confirm path, code, quality gates and warnings. The orchestrator starts the task with aks_task_start and fills DoR with aks_task_set_dor; code changes happen only in worker threads in a working copy. Workers record real RED/GREEN command runs with aks_task_run (kind test|check, expect pass|fail), report metrics with aks_task_metrics, create and fill Reports/<ID>.md via aks_task_report, and an independent verifier calls aks_task_verify on the same artifact. The orchestrator accepts the result and closes with aks_task_done only when all gates pass. Use aks_task_repair on failed attempts, aks_task_unblock or aks_task_reopen only with an explicit reason, aks_task_get/aks_task_list to inspect, and aks_retro for project quality trends. Prefer these tools over raw shell aks commands.",
+  verify: "Use aks_task_verify with role verifier only for independent verification on the current artifact; never claim human approval from an agent. The verifier must be a different thread/agent from the assignee and from every executor of this attempt. Set fail=true with a note when evidence is missing, stale or from another revision, otherwise pass after tests, coverage, mutation, test types, static checks and report are ready. Do not verify your own unfinished work as a substitute for a separate verifier thread when one is required.",
   project: "Use aks_project_status to inspect the current project binding: path, code, quality.yml presence, enabled gates and duplicate warnings. A pathless project must be bound to its BB source path (or initialized with aks project init --code ABC) before gated task operations and reports can succeed. Use project binding RPC/CLI to rebind duplicate bb_* projects to the canonical AKS project instead of creating new duplicates.",
 } as const;
 
@@ -344,6 +368,9 @@ export const threadStateSchema = z.object({
   mode: z.enum(["off", "orchestrator", "worker"]),
   role: z.string().nullable(),
   taskId: z.string().nullable(),
+  readOnlyCode: z.boolean().optional(),
+  readOnlyMemory: z.boolean().optional(),
+  readOnlyMode: z.string().nullable().optional(),
   project: projectStateSchema.nullable(),
   activeTasks: z.array(z.object({
     id: z.string(),
@@ -366,9 +393,6 @@ export const threadStateSchema = z.object({
 
 export type ThreadState = z.infer<typeof threadStateSchema>;
 
-export const WORKER_ROLES = ["test-writer", "implementer", "verifier", "researcher"] as const;
-export type WorkerRole = (typeof WORKER_ROLES)[number];
-export type AksMode = "off" | "orchestrator" | "worker";
 const aksModeSchema = z.enum(["off", "orchestrator", "worker"]);
 const workerRoleSchema = z.enum(WORKER_ROLES);
 
@@ -512,6 +536,7 @@ export const rpcContract = defineRpcContract({
   aks_thread_pending_state: {
     input: z.object({
       projectId: z.string().trim().min(1).max(512),
+      intentId: z.string().trim().min(1).max(512).optional(),
     }).strict(),
     output: pendingThreadModeSchema,
   },
@@ -520,6 +545,7 @@ export const rpcContract = defineRpcContract({
       projectId: z.string().trim().min(1).max(512),
       mode: aksModeSchema,
       role: workerRoleSchema.optional(),
+      intentId: z.string().trim().min(1).max(512).optional(),
     }).strict(),
     output: z.object({ ok: z.boolean(), state: pendingThreadModeSchema }),
   },
@@ -1386,83 +1412,12 @@ export default async function plugin(bb: BbPluginApi) {
       .filter((item) => item.id);
   }
 
-  // --- AKS thread modes, roles and per-mode tool sets. ---
-  const MEMORY_READ_TOOLS = ["aks_recall", "aks_get", "aks_history"] as const;
-  const MEMORY_CORE_TOOLS = [...MEMORY_READ_TOOLS, "aks_remember"] as const;
-  const ALL_MEMORY_TOOLS = [...MEMORY_CORE_TOOLS, "aks_skills"] as const;
   type WorkerExecution = {
     providerId?: string;
     model?: string;
     reasoningLevel?: string;
     serviceTier?: string;
   };
-  interface ThreadModeState {
-    mode: AksMode;
-    role: string | null;
-    taskId: string | null;
-    meta: Record<string, unknown>;
-  }
-  const ORCHESTRATION_TOOLS = [
-    "aks_spawn_worker", "aks_worker_wait", "aks_worker_output", "aks_worker_send", "aks_worker_list",
-  ] as const;
-  const ORCHESTRATOR_TOOLS = [
-    ...ALL_MEMORY_TOOLS,
-    "aks_project_status", "aks_project_adopt", "aks_project_skills_sync", "aks_project_reconcile",
-    "aks_task_start", "aks_task_set_dor", "aks_task_record_test", "aks_task_metrics", "aks_task_check",
-    "aks_task_report", "aks_task_repair", "aks_task_unblock",
-    "aks_task_reopen", "aks_task_done", "aks_task_get", "aks_task_list", "aks_task_assign",
-    "aks_tdd_status", "aks_retro",
-    ...ORCHESTRATION_TOOLS,
-  ] as const;
-  const OFF_TOOLS = [...ALL_MEMORY_TOOLS, "aks_mode_enter"] as const;
-  const WORKER_TOOL_SETS: Record<WorkerRole, string[]> = {
-    "test-writer": [
-      ...ALL_MEMORY_TOOLS, "aks_project_status", "aks_task_get", "aks_task_list", "aks_task_record_test",
-    ],
-    implementer: [
-      ...ALL_MEMORY_TOOLS, "aks_project_status", "aks_task_get", "aks_tdd_status", "aks_task_record_test",
-      "aks_task_metrics", "aks_task_check", "aks_task_report",
-    ],
-    verifier: [
-      ...MEMORY_READ_TOOLS, "aks_skills", "aks_project_status", "aks_task_get", "aks_task_list",
-      "aks_tdd_status", "aks_task_verify",
-    ],
-    researcher: [
-      ...MEMORY_READ_TOOLS, "aks_skills", "aks_project_status",
-    ],
-  };
-
-  // Host-side worker policy: roles and their limits are decided here, not by
-  // prompt text or by arguments the orchestrator model supplies.
-  const WORKER_POLICIES: Record<WorkerRole, {
-    readOnlyCode: boolean;
-    readOnlyMemory: boolean;
-    permissionMode: "accept-edits";
-  }> = {
-    "test-writer": { readOnlyCode: false, readOnlyMemory: false, permissionMode: "accept-edits" },
-    implementer: { readOnlyCode: false, readOnlyMemory: false, permissionMode: "accept-edits" },
-    verifier: { readOnlyCode: true, readOnlyMemory: true, permissionMode: "accept-edits" },
-    researcher: { readOnlyCode: true, readOnlyMemory: true, permissionMode: "accept-edits" },
-  };
-
-  function toolCallId(ctx: PluginAgentToolContext): string {
-    // SDK 0.6.255 and earlier do not expose callId on the tool context.
-    const callId = (ctx as { callId?: unknown }).callId;
-    return typeof callId === "string" && callId.trim() ? callId.trim() : randomUUID();
-  }
-
-  function parseThreadMetadata(meta: Record<string, unknown>): ThreadModeState {
-    const rawMode = meta.aksMode;
-    const mode: AksMode = rawMode === "orchestrator" || rawMode === "worker" ? rawMode : "off";
-    let role = typeof meta.aksRole === "string" && meta.aksRole.trim() ? meta.aksRole.trim() : null;
-    if (mode === "worker") {
-      if (!role || !(WORKER_ROLES as readonly string[]).includes(role)) role = "researcher";
-    } else {
-      role = null;
-    }
-    const taskId = typeof meta.aksTaskId === "string" && meta.aksTaskId.trim() ? meta.aksTaskId.trim() : null;
-    return { mode, role, taskId, meta };
-  }
 
   function parseExecution(value: unknown): WorkerExecution | null {
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -1474,63 +1429,10 @@ export default async function plugin(bb: BbPluginApi) {
     return Object.keys(result).length ? result : null;
   }
 
-  function toolsForState(state: ThreadModeState): string[] {
-    if (state.mode === "orchestrator") return [...ORCHESTRATOR_TOOLS];
-    if (state.mode === "worker") {
-      const role = (state.role && WORKER_ROLES.includes(state.role as WorkerRole) ? state.role : "researcher") as WorkerRole;
-      return [...WORKER_TOOL_SETS[role]];
-    }
-    return [...OFF_TOOLS];
-  }
-
-  function instructionsForState(state: ThreadModeState): string {
-    if (state.mode === "off") {
-      return [
-        "AKS mode: off. This is an ordinary BB thread and you are NOT the AKS orchestrator.",
-        "Do not create AKS tasks, roles, quality gates or workers. Do not follow the AKS orchestrator task cycle or spawn workers.",
-        "Only AKS memory tools are available (aks_recall, aks_remember, aks_get, aks_history, aks_skills read-only). Global skills are managed by the human.",
-        "If the user explicitly asks to use AKS («используй AKS» or /aks), call aks_mode_enter.",
-      ].join("\n");
-    }
-    const taskLine = state.taskId ? ` Current AKS task: ${JSON.stringify(state.taskId)}.` : "";
-    if (state.mode === "orchestrator") {
-      return [
-        "AKS mode: orchestrator. You are the AKS orchestrator for this thread and own the AKS task workflow; AKS is the single durable memory and task system for this project.",
-        "1. Clarify first with the `grill-me` skill when available. Simple task: at most 3–5 questions; medium: 5–8; split a complex task into parts. Do not interrogate the user: offer a recommended default for each question, look up facts in the project yourself, and ask one round at a time. Stop once the goal plus DoR (acceptance_criteria, test_plan, dependencies, constraints) and kind/role are clear.",
-        "2. Run aks_project_status to verify path, code and gates; fix a pathless or duplicate binding first (use project binding UI/CLI if needed).",
-        "3. Start the task with aks_task_start, fill DoR with aks_task_set_dor, and keep RED/GREEN evidence in AKS.",
-        "4. Work through BB worker threads with roles: test-writer (RED), implementer (GREEN + metrics + checks + report), verifier (independent aks_task_verify). Launch them ONLY with aks_spawn_worker; manage them with aks_worker_wait, aks_worker_output, aks_worker_send and aks_worker_list. Never start your own provider subagents, background processes, or shell `bb thread spawn`.",
-        "5. Use project and global skills through aks_skills. Create drafts only for repeatable procedures not already covered; aks_skills draft/promote/archive only touches project skills, global skills are managed by the human.",
-        "6. Finish with aks_task_report and Reports/<ID>.md containing RED/GREEN evidence, an independent verifier approval, aks_task_done only after all gates pass, then aks_retro and a brief human report.",
-      ].join("\n");
-    }
-    const role = (state.role && WORKER_ROLES.includes(state.role as WorkerRole) ? state.role : "researcher") as WorkerRole;
-    const common = [
-      `AKS mode: worker, role: ${role}. You are a worker child thread, NOT the AKS orchestrator.${taskLine}`,
-      "Do not take over the orchestrator task cycle: do not spawn subagents, background processes or workers (no aks_spawn_worker, no provider subagents).",
-      "Use project skills through aks_skills (global skills are read-only and managed by the human). Report concisely back to the orchestrator in your final answer.",
-    ];
-    const duties: Record<WorkerRole, string[]> = {
-      "test-writer": [
-        "Write only the failing RED test for the task; never write production code.",
-        "Record it with aks_task_record_test status=\"failing\" and report the test name, command and failure output.",
-      ],
-      implementer: [
-        "Implement the minimal production change that turns the RED test GREEN.",
-        "Record passing tests with aks_task_record_test status=\"passing\" (with type unit|integration|e2e|contract), metrics with aks_task_metrics, static analysis checks with aks_task_check (lint, typecheck, build, security checks), and the task report with aks_task_report. Fill Reports/<ID>.md with RED/GREEN evidence.",
-        "Do not call aks_task_verify or aks_task_done; an independent verifier and the orchestrator close the task.",
-      ],
-      verifier: [
-        "Independently verify the task: read task_get/aks_tdd_status, run checks/tests, inspect the report and diff.",
-        "Call aks_task_verify: set fail=true with a note when evidence is missing or wrong; otherwise pass. Never edit code and never call aks_task_done.",
-        "You must be a different thread/agent from the task assignee; self-verification is rejected.",
-      ],
-      researcher: [
-        "Research the project read-only: inspect aks_project_status, project memory and skills. Do not edit code, tasks or skills.",
-        "Return verified facts, risks and recommendations to the orchestrator.",
-      ],
-    };
-    return [...common, ...duties[role]].join("\n");
+  function toolCallId(ctx: PluginAgentToolContext): string {
+    // SDK 0.6.255 and earlier do not expose callId on the tool context.
+    const callId = (ctx as { callId?: unknown }).callId;
+    return typeof callId === "string" && callId.trim() ? callId.trim() : randomUUID();
   }
 
   async function readThreadMetadata(threadId: string): Promise<Record<string, unknown>> {
@@ -1553,81 +1455,252 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
-  // Mode chosen in the new-thread composer before the thread exists. The
-  // message.dispatch hook applies it to the first matching thread of the
-  // project and clears the pending record.
-  const PENDING_THREAD_MODE_PREFIX = "pending-thread-mode:";
+  // Mode chosen in the new-thread composer before the thread exists. Each
+  // composer selection is a pending intent bound to a project; the
+  // message.dispatch hook atomically claims one intent for the specific
+  // thread that receives its first message. Intents are never shared between
+  // threads, so two new threads of one project cannot steal each other's mode.
+  const PENDING_THREAD_MODES_PREFIX = "pending-thread-modes:";
+  const PENDING_THREAD_MODE_LEGACY_PREFIX = "pending-thread-mode:";
   const PENDING_THREAD_MODE_TTL_MS = 12 * 60 * 60 * 1000;
-  type StoredPendingThreadMode = {
+  const MAX_PENDING_INTENTS = 32;
+  type PendingModeIntent = {
+    id: string;
     mode: Exclude<AksMode, "off">;
     role: string | null;
     createdAt: number;
   };
+  type StoredPendingThreadModes = {
+    version: 2;
+    intents: PendingModeIntent[];
+  };
+  type StoredLegacyPendingThreadMode = {
+    mode: Exclude<AksMode, "off">;
+    role: string | null;
+    createdAt: number;
+  };
+  const pendingModeLocks = new Map<string, Promise<unknown>>();
 
-  function pendingModeKey(projectId: string): string {
-    return `${PENDING_THREAD_MODE_PREFIX}${projectId}`;
+  function pendingModesKey(projectId: string): string {
+    return `${PENDING_THREAD_MODES_PREFIX}${projectId}`;
   }
 
-  function normalizeModeRole(mode: AksMode, role?: string | null): { mode: AksMode; role: string | null } {
-    if (mode === "worker") {
-      return {
-        mode,
-        role: role && (WORKER_ROLES as readonly string[]).includes(role) ? role : "researcher",
-      };
+  function legacyPendingModeKey(projectId: string): string {
+    return `${PENDING_THREAD_MODE_LEGACY_PREFIX}${projectId}`;
+  }
+
+  function withPendingModeLock<T>(projectId: string, run: () => Promise<T>): Promise<T> {
+    const previous = pendingModeLocks.get(projectId) ?? Promise.resolve();
+    const next = previous.catch(() => {}).then(run);
+    pendingModeLocks.set(projectId, next);
+    void next.finally(() => {
+      if (pendingModeLocks.get(projectId) === next) pendingModeLocks.delete(projectId);
+    }).catch(() => {});
+    return next;
+  }
+
+  async function writePendingIntents(projectId: string, intents: PendingModeIntent[]): Promise<void> {
+    if (!intents.length) {
+      await bb.storage.kv.delete(pendingModesKey(projectId)).catch(() => {});
+      await bb.storage.kv.delete(legacyPendingModeKey(projectId)).catch(() => {});
+      return;
     }
-    return { mode, role: null };
+    await bb.storage.kv.set(pendingModesKey(projectId), {
+      version: 2,
+      intents,
+    } satisfies StoredPendingThreadModes);
   }
 
-  async function clearPendingThreadMode(projectId: string): Promise<void> {
+  async function readPendingIntentsUnlocked(projectId: string): Promise<PendingModeIntent[]> {
+    const now = Date.now();
+    let intents: PendingModeIntent[] = [];
     try {
-      await bb.storage.kv.delete(pendingModeKey(projectId));
-    } catch { /* pending mode is best effort */ }
+      const stored = await bb.storage.kv.get<StoredPendingThreadModes>(pendingModesKey(projectId));
+      if (stored && Array.isArray(stored.intents)) {
+        intents = stored.intents.filter((entry): entry is PendingModeIntent => Boolean(
+          entry
+          && typeof entry === "object"
+          && typeof entry.id === "string"
+          && (entry.mode === "orchestrator" || entry.mode === "worker")
+          && typeof entry.createdAt === "number"
+          && entry.createdAt > 0
+          && now - entry.createdAt <= PENDING_THREAD_MODE_TTL_MS,
+        )).map((entry) => {
+          const normalized = normalizeModeRole(entry.mode, entry.role);
+          return {
+            id: entry.id,
+            mode: normalized.mode as Exclude<AksMode, "off">,
+            role: normalized.role,
+            createdAt: entry.createdAt,
+          };
+        });
+      }
+      if (intents.length === 0) {
+        const legacy = await bb.storage.kv.get<StoredLegacyPendingThreadMode>(legacyPendingModeKey(projectId));
+        if (legacy && typeof legacy === "object"
+          && (legacy.mode === "orchestrator" || legacy.mode === "worker")
+          && typeof legacy.createdAt === "number"
+          && legacy.createdAt > 0
+          && now - legacy.createdAt <= PENDING_THREAD_MODE_TTL_MS) {
+          const normalized = normalizeModeRole(legacy.mode, legacy.role);
+          intents = [{
+            id: `legacy-${legacy.createdAt}`,
+            mode: normalized.mode as Exclude<AksMode, "off">,
+            role: normalized.role,
+            createdAt: legacy.createdAt,
+          }];
+        }
+      }
+    } catch {
+      return [];
+    }
+    return intents;
+  }
+
+  function pendingIntentState(
+    projectId: string,
+    intent: PendingModeIntent | null,
+  ): PendingThreadModeState {
+    if (!intent) return { projectId, mode: "off", role: null, updatedAt: null };
+    return {
+      projectId,
+      mode: intent.mode,
+      role: intent.role,
+      updatedAt: intent.createdAt,
+    };
   }
 
   async function readPendingThreadMode(
     projectId: string,
-  ): Promise<{ state: PendingThreadModeState; createdAt: number } | null> {
-    try {
-      const stored = await bb.storage.kv.get<StoredPendingThreadMode>(pendingModeKey(projectId));
-      if (!stored || typeof stored !== "object") return null;
-      const createdAt = typeof stored.createdAt === "number" ? stored.createdAt : 0;
-      if (!createdAt || Date.now() - createdAt > PENDING_THREAD_MODE_TTL_MS) {
-        await clearPendingThreadMode(projectId);
-        return null;
-      }
-      if (stored.mode !== "orchestrator" && stored.mode !== "worker") return null;
-      const normalized = normalizeModeRole(stored.mode, stored.role);
-      return {
-        createdAt,
-        state: {
-          projectId,
-          mode: normalized.mode,
-          role: normalized.role,
-          updatedAt: createdAt,
-        },
-      };
-    } catch {
-      return null;
-    }
+    intentId?: string | null,
+  ): Promise<{ state: PendingThreadModeState; createdAt: number; intentId: string } | null> {
+    const intents = await withPendingModeLock(projectId, () => readPendingIntentsUnlocked(projectId));
+    const intent = intentId
+      ? intents.find((entry) => entry.id === intentId) ?? null
+      : intents[intents.length - 1] ?? null;
+    if (!intent) return null;
+    return {
+      createdAt: intent.createdAt,
+      intentId: intent.id,
+      state: pendingIntentState(projectId, intent),
+    };
   }
 
   async function setPendingThreadMode(
     projectId: string,
     mode: AksMode,
     role?: string | null,
+    intentId?: string | null,
   ): Promise<PendingThreadModeState> {
-    if (mode === "off") {
-      await clearPendingThreadMode(projectId);
-      return { projectId, mode: "off", role: null, updatedAt: null };
+    return withPendingModeLock(projectId, async () => {
+      const intents = await readPendingIntentsUnlocked(projectId);
+      if (mode === "off") {
+        const next = intentId ? intents.filter((entry) => entry.id !== intentId) : [];
+        await writePendingIntents(projectId, next);
+        return pendingIntentState(projectId, null);
+      }
+      const normalized = normalizeModeRole(mode, role);
+      const createdAt = Date.now();
+      const cleanIntentId = typeof intentId === "string" && intentId.trim() ? intentId.trim() : null;
+      const existingIndex = cleanIntentId
+        ? intents.findIndex((entry) => entry.id === cleanIntentId)
+        : -1;
+      const intent: PendingModeIntent = {
+        id: cleanIntentId ?? randomUUID(),
+        mode: normalized.mode as Exclude<AksMode, "off">,
+        role: normalized.role,
+        createdAt,
+      };
+      const next = existingIndex >= 0
+        ? intents.map((entry, index) => index === existingIndex ? intent : entry)
+        : [...intents, intent];
+      await writePendingIntents(projectId, next.slice(-MAX_PENDING_INTENTS));
+      return pendingIntentState(projectId, intent);
+    });
+  }
+
+  async function claimPendingThreadMode(
+    projectId: string,
+    threadCreatedAt: number,
+  ): Promise<PendingModeIntent | null> {
+    return withPendingModeLock(projectId, async () => {
+      const intents = await readPendingIntentsUnlocked(projectId);
+      if (!intents.length) return null;
+      const eligible = intents
+        .filter((entry) => entry.createdAt <= threadCreatedAt)
+        .sort((left, right) => left.createdAt - right.createdAt);
+      const claimed = eligible[0] ?? null;
+      if (!claimed) return null;
+      const next = intents.filter((entry) => entry.id !== claimed.id);
+      await writePendingIntents(projectId, next);
+      return claimed;
+    });
+  }
+
+  async function threadProviderId(threadId: string): Promise<string | undefined> {
+    try {
+      const thread = asRecord(await bb.sdk.threads.get({ threadId }) as unknown);
+      if (typeof thread.providerId === "string" && thread.providerId.trim()) return thread.providerId.trim();
+    } catch { /* fall through */ }
+    return (await currentExecutionFor(threadId))?.providerId;
+  }
+
+  function hasPlanCommandMention(blocks: unknown): boolean {
+    if (!Array.isArray(blocks)) return false;
+    return blocks.some((block) => {
+      const entry = asRecord(block);
+      if (entry.type !== "text" || !Array.isArray(entry.mentions)) return false;
+      return entry.mentions.some((mention) => {
+        const resource = asRecord(asRecord(mention).resource);
+        return resource.kind === "command" && resource.name === "plan";
+      });
+    });
+  }
+
+  function detectExplicitAksRequest(text: string): boolean {
+    const cleaned = String(text ?? "")
+      .replace(/```[\s\S]*?```/g, " ")
+      .replace(/`[^`]*`/g, " ")
+      .replace(/"[^"\n]*"/g, " ")
+      .replace(/«[^»\n]*»/g, " ")
+      .replace(/“[^”\n]*”/g, " ")
+      .replace(/„[^“”\n]*[“”]/g, " ")
+      .replace(/'[^'\n]*'/g, " ");
+    return /(?:^|\s)\/aks(?:\s|$)|используй\s+aks\b/iu.test(cleaned);
+  }
+
+  /**
+   * Enforce real code read-only mode before an orchestrator/verifier/researcher
+   * turn can run. Providers without a provider-enforced read-only plan mode
+   * fail closed instead of pretending tool-list hiding blocks editor/shell.
+   */
+  async function enforceReadOnlyProvider(
+    threadId: string,
+    providerId: string | undefined,
+    roleLabel: string,
+  ): Promise<"plan-command" | "opencode-session"> {
+    const mode = await readOnlyModeForProvider(providerId);
+    if (!mode) {
+      throw new Error(
+        `AKS ${roleLabel} is read-only for code, but provider ${providerId ?? "unknown"} exposes no read-only plan mode. Choose a plan-capable provider on the host (for example Claude Code) and retry.`,
+      );
     }
-    const normalized = normalizeModeRole(mode, role);
-    const createdAt = Date.now();
-    await bb.storage.kv.set(pendingModeKey(projectId), {
-      mode: normalized.mode as StoredPendingThreadMode["mode"],
-      role: normalized.role,
-      createdAt,
-    } satisfies StoredPendingThreadMode);
-    return { projectId, mode: normalized.mode, role: normalized.role, updatedAt: createdAt };
+    if (mode === "opencode-session") {
+      const threads = bb.sdk.threads as unknown as { update?: (args: Record<string, unknown>) => Promise<unknown> };
+      if (typeof threads.update !== "function") {
+        throw new Error(
+          `AKS ${roleLabel} read-only mode requires provider session options, but this BB SDK does not expose threads.update; refusing to run without provider-enforced read-only mode.`,
+        );
+      }
+      try {
+        await threads.update({ threadId, sessionOptions: { mode: "plan" } });
+      } catch (error) {
+        throw new Error(
+          `AKS ${roleLabel} could not enter provider read-only plan mode for thread ${threadId}: ${messageOf(error)}`,
+        );
+      }
+    }
+    return mode;
   }
 
   async function currentThreadState(threadId: string): Promise<ThreadModeState> {
@@ -2165,8 +2238,12 @@ export default async function plugin(bb: BbPluginApi) {
     const threadId = context.threadId ?? undefined;
     const workspacePath = await threadWorkspacePath(threadId);
     const state = threadId ? await currentThreadState(threadId) : null;
-    const taskId = context.taskId ?? state?.taskId ?? undefined;
-    const role = state?.mode === "worker" && state.role ? state.role : undefined;
+    const taskId = resolveCanonicalTaskId(state, context.taskId);
+    const role = state?.mode === "orchestrator"
+      ? "orchestrator"
+      : state?.mode === "worker" && state.role
+        ? state.role
+        : undefined;
     const response = await host.call(
       "knowledge",
       {
@@ -2360,11 +2437,15 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const workerThreads = await listWorkerThreads(threadId, projectId, signal);
     const currentExecution = await currentExecutionFor(threadId);
+    const policy = policyForState(state);
     return {
       threadId,
       mode: state.mode,
       role: state.role,
       taskId: state.taskId,
+      readOnlyCode: policy.readOnlyCode,
+      readOnlyMemory: policy.readOnlyMemory,
+      readOnlyMode: typeof meta.aksReadOnlyMode === "string" ? meta.aksReadOnlyMode : null,
       project,
       activeTasks,
       workerThreads,
@@ -2523,17 +2604,30 @@ export default async function plugin(bb: BbPluginApi) {
     aks_thread_mode: async (input, context) => {
       const set: Record<string, unknown> = { aksMode: input.mode };
       const remove: string[] = [];
+      let readOnlyMode: string | null = null;
       if (input.mode === "worker") {
-        set.aksRole = input.role ?? "researcher";
+        const normalized = normalizeModeRole("worker", input.role);
+        set.aksRole = normalized.role ?? "researcher";
+        if (WORKER_POLICIES[normalized.role as WorkerRole]?.readOnlyCode) {
+          const providerId = await threadProviderId(input.threadId);
+          readOnlyMode = await enforceReadOnlyProvider(input.threadId, providerId, `worker role ${normalized.role}`);
+        }
       } else {
         remove.push("aksRole");
       }
+      if (input.mode === "orchestrator") {
+        const providerId = await threadProviderId(input.threadId);
+        readOnlyMode = await enforceReadOnlyProvider(input.threadId, providerId, "orchestrator");
+      }
       if (input.mode === "off") remove.push("aksTaskId");
+      if (readOnlyMode) set.aksReadOnlyMode = readOnlyMode;
+      else remove.push("aksReadOnlyMode");
       await updateThreadMetadata(input.threadId, { set, remove });
       safeRealtimePublish("aks-thread-state", {
         threadId: input.threadId,
         mode: input.mode,
         role: input.mode === "worker" ? set.aksRole : null,
+        readOnlyMode,
       });
       return {
         ok: true,
@@ -2541,7 +2635,7 @@ export default async function plugin(bb: BbPluginApi) {
       };
     },
     aks_thread_pending_state: async (input) => {
-      const pending = await readPendingThreadMode(input.projectId);
+      const pending = await readPendingThreadMode(input.projectId, input.intentId);
       if (pending) return pending.state;
       return {
         projectId: input.projectId,
@@ -2551,7 +2645,7 @@ export default async function plugin(bb: BbPluginApi) {
       };
     },
     aks_thread_pending_mode: async (input) => {
-      const state = await setPendingThreadMode(input.projectId, input.mode, input.role);
+      const state = await setPendingThreadMode(input.projectId, input.mode, input.role, input.intentId);
       safeRealtimePublish("aks-thread-state", {
         projectId: input.projectId,
         mode: state.mode,
@@ -3326,7 +3420,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   registerAgentTool({
     name: "aks_task_record_test",
-    description: "Record a failing (RED) or passing (GREEN) test for an AKS task. At least one failing test must be recorded before a gated task can start.",
+    description: "Legacy test-status claim for an AKS task. Claims do not satisfy TDD gates in the hardened core; use aks_task_run to execute the real RED/GREEN command and record evidence.",
     instructions: TOOL_INSTRUCTIONS.lifecycle,
     presentation: {
       label: { pending: "Recording AKS test", completed: "Recorded AKS test" },
@@ -3357,8 +3451,50 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   registerAgentTool({
+    name: "aks_task_run",
+    description: "Run a real test or check command for an AKS task and record the execution as evidence (exit code, artifact snapshot, output file). RED runs use expect=\"fail\" with a reason that must appear in the failure output; GREEN/check runs use expect=\"pass\". Only valid runs on the current artifact satisfy gates; claims recorded without a run do not.",
+    instructions: TOOL_INSTRUCTIONS.tdd,
+    presentation: {
+      label: { pending: "Running AKS evidence command", completed: "Recorded AKS evidence run" },
+    },
+    parameters: z.object({
+      taskId: z.string().trim().min(1).max(100),
+      name: z.string().trim().min(1).max(300),
+      kind: z.enum(["test", "check"]).optional(),
+      type: z.enum(["unit", "integration", "e2e", "contract"]).optional(),
+      command: z.string().trim().min(1).max(4000),
+      expect: z.enum(["pass", "fail"]).optional(),
+      reason: z.string().trim().min(1).max(1000).optional(),
+      timeoutMs: z.number().int().min(1).max(3_600_000).optional(),
+      operationId: z.string().trim().min(1).max(200).optional(),
+      expectedRevision: z.number().int().min(1).optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_task_run", ctx);
+      const { operationId, ...rest } = input;
+      const result = await knowledge({
+        operation: "task_run",
+        input: omitUndefined({
+          ...rest,
+          operationId: operationId ?? toolCallId(ctx),
+          expectedRevision: input.expectedRevision,
+        }),
+      }, ctx) as unknown;
+      const record = asRecord(result);
+      const run = asRecord(record.run);
+      const outcome = run.valid === true
+        ? (run.expected === "fail" ? "RED" : "GREEN")
+        : "INVALID";
+      const prefix = `Run ${String(run.run_id ?? "?")}: ${outcome} (${String(run.kind ?? input.kind ?? "test")} ${String(run.name ?? input.name)}, exit ${run.exit_code ?? "—"})`
+        + `${run.output_path ? `, output ${String(run.output_path)}` : ""}`;
+      const detail = formatTaskDetail({ task: record.task, tdd: record.tdd });
+      return bounded(`${prefix}\n${detail}`);
+    },
+  });
+
+  registerAgentTool({
     name: "aks_task_check",
-    description: "Record a static analysis or security check result (lint, typecheck, build, dependency_audit, secret_scan) for an AKS task. Required checks must pass before a gated task can close.",
+    description: "Legacy static analysis check claim for an AKS task. Claims do not satisfy gates in the hardened core; use aks_task_run kind=\"check\" with the real command.",
     instructions: TOOL_INSTRUCTIONS.lifecycle,
     presentation: {
       label: { pending: "Recording AKS check", completed: "Recorded AKS check" },
@@ -3788,10 +3924,11 @@ export default async function plugin(bb: BbPluginApi) {
     const provider = await providerInfoFor(providerId);
     if (!provider) return null;
     const actions = Array.isArray(provider.composerActions) ? provider.composerActions : [];
-    const supportsPlan = actions.some((entry) => {
-      const action = asRecord(entry);
-      return action.kind === "plan";
-    });
+    const supportsPlan = actions.some((entry) => (
+      typeof entry === "string"
+        ? entry === "plan"
+        : asRecord(entry).kind === "plan" || asRecord(entry).name === "plan"
+    ));
     return supportsPlan ? "plan-command" : null;
   }
 
@@ -3864,9 +4001,9 @@ export default async function plugin(bb: BbPluginApi) {
         : {};
       const tdd = asRecord(task.tdd);
       const duties: Record<WorkerRole, string> = {
-        "test-writer": "напиши только падающий RED-тест, не меняй production-код; зафиксируй тест через aks_task_record_test status=failing; отчитайся именем теста, командой и выводом падения.",
-        implementer: "реализуй минимальное изменение под RED-тест; зафиксируй passing через aks_task_record_test, метрики через aks_task_metrics и отчёт через aks_task_report; заполни Reports/<ID>.md с RED/GREEN; не вызывай aks_task_verify и aks_task_done.",
-        verifier: "независимо проверь задачу: aks_task_get, aks_tdd_status, тесты, отчёт и diff; при нехватке доказательств вызови aks_task_verify с fail=true и note, иначе pass; не правь код и не вызывай aks_task_done; ты должен быть другим тредом, чем assignee. Память и код для тебя read-only, единственная запись — aks_task_verify.",
+        "test-writer": "напиши только падающий RED-тест в рабочей копии, не меняй production-код; запиши реальный RED-прогон через aks_task_run kind=test expect=fail reason=<ожидаемый текст падения> command=<команда теста>; отчитайся именем теста, командой и путём к выводу.",
+        implementer: "реализуй минимальное изменение в рабочей копии под RED-тест; запиши реальный GREEN-прогон через aks_task_run kind=test expect=pass command=<команда теста>, метрики через aks_task_metrics, проверки через aks_task_run kind=check и отчёт через aks_task_report; заполни Reports/<ID>.md с RED/GREEN; не вызывай aks_task_verify и aks_task_done.",
+        verifier: "независимо проверь задачу на той же ревизии: aks_task_get, aks_tdd_status, отчёт, diff и актуальность прогонов; при нехватке или устаревании доказательств вызови aks_task_verify с fail=true и note, иначе pass; не правь код и не вызывай aks_task_done; ты должен быть другим тредом, чем assignee и исполнители прогонов. Память и код для тебя read-only, единственная запись — aks_task_verify.",
         researcher: "исследуй проект в режиме только чтения через aks_project_status, память и навыки; не меняй код, задачи и навыки; верни проверенные факты, риски и рекомендации.",
       };
       const title = input.title?.trim() || `${input.taskId} · ${input.role}`;
@@ -3879,8 +4016,9 @@ export default async function plugin(bb: BbPluginApi) {
         `Quality gates: TDD=${Boolean(gates.tdd)} DoR=${Boolean(gates.dor)} DoD=${Boolean(gates.dod)}; quality.yml: ${health.hasQualityFile ? String(health.qualityFile ?? "найден") : "отсутствует"}.`,
         `Задача: ${String(task.id ?? input.taskId)} [${String(task.status ?? "?")}] ${String(task.description ?? "")}`,
         `DoR: ${dorLine}`,
-        `TDD: failing_test_exists=${String(tdd.failing_test_exists ?? "false")} tests_pass=${String(tdd.tests_pass ?? "false")} verifier=${String(asRecord(tdd.verifier).status ?? "none")}`,
+        `TDD: failing_test_exists=${String(tdd.failing_test_exists ?? "false")} tests_pass=${String(tdd.tests_pass ?? "false")} artifact=${String(tdd.artifact_id ?? "—")} verifier=${String(asRecord(tdd.verifier).status ?? "none")}`,
         `Твоя роль и обязанности: ${duties[input.role]}`,
+        "Доказательства принимаются только из реальных запусков aks_task_run на текущей ревизии; aks_task_record_test/aks_task_check — legacy-заявки и ворота не закрывают.",
         `Доступные инструменты AKS: ${WORKER_TOOL_SETS[input.role].join(", ")}. Вызывай их как native tools BB, не через shell.`,
         "Проектные навыки: проверь их через aks_skills action=list/search/get (проектные навыки приоритетны; глобальные навыки read-only и управляются человеком).",
         "Запрещено: запускать своих провайдерских субагентов, фоновые процессы, shell `bb thread spawn`; вызывать инструменты вне своей роли; менять глобальные навыки.",
@@ -3919,6 +4057,7 @@ export default async function plugin(bb: BbPluginApi) {
           aksMode: "worker",
           aksRole: input.role,
           aksTaskId: input.taskId,
+          ...(readOnlyMode ? { aksReadOnlyMode: readOnlyMode } : {}),
         },
         parentNotifications: "auto",
       };
@@ -4226,59 +4365,95 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   // --- "/aks" or «используй AKS» switches the thread into orchestrator mode;
-  // a mode chosen in the new-thread composer is applied to the first thread
-  // of that project created after the choice. ---
+  // a mode chosen in the new-thread composer is claimed atomically by one
+  // specific new thread of that project. Orchestrator turns require
+  // provider-enforced read-only plan mode (Claude Code /plan or OpenCode plan
+  // session); otherwise dispatch fails closed instead of running with write
+  // access. ---
   bb.experimental_hooks.on("message.dispatch", async (context) => {
     try {
       if (context.initiator !== "user") return { action: "proceed" };
       const threadId = context.thread?.id;
       if (!threadId) return { action: "proceed" };
+      const blocks = context.input?.blocks;
       const text = typeof context.input?.text === "string" ? context.input.text : "";
-      const explicitAks = /(?:^|\s)\/aks(?:\s|$)|используй\s+aks\b/iu.test(text);
+      const explicitAks = detectExplicitAksRequest(text);
       const projectId = context.project?.id ?? context.thread?.projectId ?? null;
-      const meta = await readThreadMetadata(threadId);
-      const state = parseThreadMetadata(meta);
+      let meta = await readThreadMetadata(threadId);
+      let state = parseThreadMetadata(meta);
+      const providerId = (typeof context.requestedExecution?.providerId === "string" && context.requestedExecution.providerId)
+        || (typeof context.thread?.providerId === "string" && context.thread.providerId)
+        || await threadProviderId(threadId);
 
       if (explicitAks) {
         if (state.mode !== "orchestrator") {
+          const readOnlyMode = await enforceReadOnlyProvider(threadId, providerId, "orchestrator");
           await updateThreadMetadata(threadId, {
-            set: { aksMode: "orchestrator" },
+            set: { aksMode: "orchestrator", aksReadOnlyMode: readOnlyMode },
             ...(meta.aksRole !== undefined ? { remove: ["aksRole"] } : {}),
           });
-          safeRealtimePublish("aks-thread-state", { threadId, mode: "orchestrator", role: null });
-        }
-        if (projectId) await clearPendingThreadMode(projectId);
-        return { action: "proceed" };
-      }
-
-      // Apply a pending mode from the new-thread composer only to a thread
-      // that has no AKS mode yet, is not a child thread, and was created after
-      // the mode was chosen. Threads that existed before the choice are never
-      // affected even if the same project is open.
-      const hasMode = meta.aksMode !== undefined && meta.aksMode !== null;
-      const createdAt = typeof context.thread?.createdAt === "number" ? context.thread.createdAt : null;
-      const isChild = Boolean(context.thread?.parentThreadId);
-      if (!hasMode && !isChild && projectId && createdAt !== null) {
-        const pending = await readPendingThreadMode(projectId);
-        if (pending && createdAt >= pending.createdAt) {
-          const next = normalizeModeRole(pending.state.mode, pending.state.role);
-          const set: Record<string, unknown> = { aksMode: next.mode };
-          const remove: string[] = [];
-          if (next.mode === "worker") set.aksRole = next.role ?? "researcher";
-          else remove.push("aksRole");
-          await updateThreadMetadata(threadId, { set, ...(remove.length ? { remove } : {}) });
-          await clearPendingThreadMode(projectId);
+          meta = await readThreadMetadata(threadId);
+          state = parseThreadMetadata(meta);
           safeRealtimePublish("aks-thread-state", {
             threadId,
-            mode: next.mode,
-            role: next.role,
+            mode: "orchestrator",
+            role: null,
+            readOnlyMode,
           });
+        }
+      } else {
+        // Apply one pending composer intent only to a thread that has no AKS
+        // mode yet, is not a child thread, and was created after the choice.
+        const hasMode = meta.aksMode !== undefined && meta.aksMode !== null;
+        const createdAt = typeof context.thread?.createdAt === "number" ? context.thread.createdAt : null;
+        const isChild = Boolean(context.thread?.parentThreadId);
+        if (!hasMode && !isChild && projectId && createdAt !== null) {
+          const claimed = await claimPendingThreadMode(projectId, createdAt);
+          if (claimed) {
+            const next = normalizeModeRole(claimed.mode, claimed.role);
+            let readOnlyMode: string | null = null;
+            if (next.mode === "orchestrator") {
+              readOnlyMode = await enforceReadOnlyProvider(threadId, providerId, "orchestrator");
+            } else if (next.mode === "worker" && next.role && WORKER_POLICIES[next.role].readOnlyCode) {
+              readOnlyMode = await enforceReadOnlyProvider(threadId, providerId, `worker role ${next.role}`);
+            }
+            const set: Record<string, unknown> = { aksMode: next.mode };
+            const remove: string[] = [];
+            if (next.mode === "worker") set.aksRole = next.role ?? "researcher";
+            else remove.push("aksRole");
+            if (readOnlyMode) set.aksReadOnlyMode = readOnlyMode;
+            await updateThreadMetadata(threadId, { set, ...(remove.length ? { remove } : {}) });
+            meta = await readThreadMetadata(threadId);
+            state = parseThreadMetadata(meta);
+            safeRealtimePublish("aks-thread-state", {
+              threadId,
+              mode: next.mode,
+              role: next.role,
+              readOnlyMode,
+            });
+          }
+        }
+      }
+
+      const activePolicy = policyForState(state);
+      if (state.mode === "orchestrator" || (state.mode === "worker" && activePolicy.readOnlyCode)) {
+        const roleLabel = state.mode === "orchestrator" ? "orchestrator" : `worker role ${state.role}`;
+        const readOnlyMode = await enforceReadOnlyProvider(threadId, providerId, roleLabel);
+        if (readOnlyMode === "plan-command" && !hasPlanCommandMention(blocks) && !/^\/plan(?:\s|$)/u.test(text.trim())) {
+          return {
+            action: "reject",
+            message: `AKS ${roleLabel} is read-only: editor and shell writes are blocked by provider plan mode. Send the request in plan mode — use the composer's /plan command (the AKS panel inserts it automatically) or start the message with /plan.`,
+          };
         }
       }
       return { action: "proceed" };
     } catch (error) {
-      bb.log.warn(`AKS mode hook failed: ${messageOf(error)}`);
-      return { action: "proceed" };
+      const message = messageOf(error);
+      bb.log.warn(`AKS mode hook failed: ${message}`);
+      return {
+        action: "reject",
+        message: `AKS mode or read-only enforcement failed: ${message}`,
+      };
     }
   });
 
@@ -4303,6 +4478,7 @@ export default async function plugin(bb: BbPluginApi) {
     "  bb aks task list [--status S] [--project ID] [--json]",
     "  bb aks task show <ID> [--project ID] [--json]",
     "  bb aks task done <ID> [--score N] [--report] [--expected-revision N] [--operation-id ID] [--project ID] [--json]",
+    "  bb aks task run <ID> --name N --command CMD [--kind test|check] [--expect pass|fail] [--reason TEXT] [--type unit|integration|e2e|contract] [--timeout MS] [--operation-id ID] [--project ID] [--json]",
     "  bb aks test record <ID> --name N --status failing|passing [--type unit|integration|e2e|contract] [--expected-revision N] [--operation-id ID] [--json]",
     "  bb aks test repair <ID> [--error TEXT] [--limit N] [--operation-id ID] [--json]",
     "  bb aks test coverage <ID> --percent N [--operation-id ID] [--json]",
@@ -4332,6 +4508,7 @@ export default async function plugin(bb: BbPluginApi) {
     "description", "body", "name", "score", "task",
     "value", "status", "percent", "error", "note", "to", "external", "server",
     "kind", "field", "tags", "tag", "role", "assignee", "command", "output",
+    "expect", "reason", "timeout",
   ]);
   const booleanOptions = new Set([
     "json", "brief", "replace", "include-proposed", "help",
@@ -4658,6 +4835,40 @@ export default async function plugin(bb: BbPluginApi) {
                 stdout: jsonOutput
                   ? json(operationJson(result, operationId))
                   : `Report ${String(result.relative ?? result.file ?? taskId)}: ${String(result.action ?? "kept")}${result.dryRun ? " (dry run)" : ""}\noperationId: ${operationId}`,
+              };
+            }
+            if (action === "run") {
+              if (!taskId) throw new Error("task run requires a task id");
+              const name = values.name ?? rest[1];
+              const command = values.command;
+              if (!name) throw new Error("task run requires --name");
+              if (!command) throw new Error("task run requires --command");
+              const expect = values.expect ?? "pass";
+              if (expect !== "pass" && expect !== "fail") throw new Error("--expect must be pass or fail");
+              const kind = values.kind ?? "test";
+              if (kind !== "test" && kind !== "check") throw new Error("--kind must be test or check");
+              if (expect === "fail" && !values.reason) throw new Error("--reason is required for expect=fail (RED)");
+              const result = await knowledge({
+                operation: "task_run",
+                input: omitUndefined({
+                  taskId,
+                  name,
+                  kind,
+                  type: values.type,
+                  command,
+                  expect,
+                  reason: values.reason,
+                  timeoutMs: parseIntOption(values, "timeout", 1, 3_600_000),
+                  operationId,
+                  expectedRevision,
+                }),
+              }, context) as Record<string, unknown>;
+              const run = asRecord(result.run);
+              return {
+                exitCode: 0,
+                stdout: jsonOutput
+                  ? json(operationJson(result, operationId))
+                  : `Run ${String(run.run_id ?? "?")}: ${run.valid ? (run.expected === "fail" ? "RED" : run.kind === "check" ? "passed" : "GREEN") : "INVALID"} (${String(run.kind ?? kind)} ${String(run.name ?? name)}, exit ${run.exit_code ?? "—"})\n${formatTaskDetail(result)}\noperationId: ${operationId}`,
               };
             }
             if (action === "list") {

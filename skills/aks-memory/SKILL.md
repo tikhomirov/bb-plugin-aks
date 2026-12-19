@@ -27,7 +27,12 @@ AKS is opt-in per BB thread:
   `off` / `orchestrator` / `worker`, plus a worker role selector), enabled by
   `/aks` or «используй AKS», or via `aks_mode_enter`. Only this mode follows
   the full cycle below. Has memory, project/task/skills/retro and worker
-  orchestration tools.
+  orchestration tools. The orchestrator is read-only for code: its turns must
+  run in provider-enforced plan mode (`/plan` command mention added by the
+  AKS composer, or OpenCode plan session), and providers without read-only
+  plan mode fail closed. It never edits files, runs write shell commands or
+  records test evidence; code changes and real RED/GREEN evidence runs
+  (`aks_task_run`) happen only in workers.
 - **worker**: a child BB thread created by the orchestrator via
   `aks_spawn_worker`, or a new thread explicitly started in worker mode from
   the AKS panel, with roles `test-writer`, `implementer`, `verifier`,
@@ -38,8 +43,11 @@ AKS is opt-in per BB thread:
   `aks_task_verify`. Do not spawn workers or subagents from a worker thread.
 
 For a new thread the AKS panel lets you choose the mode/role before the first
-message; the choice is applied once to the first new thread in the project and
-stored in its metadata. The composer chip always shows the active mode/role.
+message; each composer choice is a separate pending intent claimed atomically
+by exactly one new thread (two new threads of one project never steal each
+other's mode) and stored in its metadata. The composer chip always shows the
+active mode/role. Workers are bound to `aksTaskId`; task-scope memory and
+operations always use that canonical task ID.
 
 **Never start provider-native subagents, background processes or shell
 `bb thread spawn`.** In AKS mode, workers are BB threads created only with
@@ -73,7 +81,12 @@ mode/role):
 - `aks_task_assign` — set the task role and/or assignee thread (`test-writer`,
   `implementer`, `verifier`, `orchestrator`, `human`).
 - `aks_task_set_dor` — fill DoR fields (`acceptance_criteria`, `test_plan`, …).
-- `aks_task_record_test` — record `failing` (RED) or `passing` (GREEN) tests.
+- `aks_task_run` — execute a real test/check command in the working copy and
+  record evidence (exit code, artifact snapshot, output file). Use
+  `kind: "test"`, `expect: "fail"` with a matching `reason` for RED;
+  `expect: "pass"` for GREEN and checks. Only valid runs on the current
+  artifact satisfy gates. `aks_task_record_test` / `aks_task_check` are legacy
+  claims and do not satisfy gates.
 - `aks_task_metrics` — record `coveragePercent` and/or `mutationScore`.
 - `aks_task_report` — create/check `Reports/<ID>.md`; fill it with RED/GREEN
   evidence and results before closing.
@@ -114,12 +127,13 @@ mode/role):
    Record `kind`, `role`, `assignee` when known.
 4. `aks_task_set_dor` for each missing DoR field.
 5. Spawn a **test-writer** worker with `aks_spawn_worker`; it writes the failing
-   test (never production code) and calls `aks_task_record_test` with
-   `status: "failing"` (RED). Wait with `aks_worker_wait` and read its report
-   with `aks_worker_output`.
+   test (never production code) and records the real RED command with
+   `aks_task_run` (`kind: "test"`, `expect: "fail"`, matching `reason`). Wait
+   with `aks_worker_wait` and read its report with `aks_worker_output`.
 6. `aks_task_start` again with `taskId` to enter `in_progress`.
 7. Spawn an **implementer** worker; it implements the minimal change, records
-   passing tests (`status: "passing"`, GREEN), calls `aks_task_metrics` with
+   the real GREEN command with `aks_task_run` (`expect: "pass"`), static checks
+   with `aks_task_run` (`kind: "check"`), calls `aks_task_metrics` with
    coverage and mutation score, creates the report with `aks_task_report` and
    fills `Reports/<ID>.md` with RED/GREEN evidence. It must not call verify or
    done.
@@ -193,6 +207,7 @@ bb aks tdd-status <ID> [--json]
 bb aks task start "<description>" [--tags code] [--kind code] [--role R] [--assignee ID] [--json]
 bb aks task assign <ID> --role R [--assignee ID] [--json]
 bb aks task done <ID> [--score N] [--report] [--expected-revision N] [--operation-id ID] [--json]
+bb aks task run <ID> --name N --command CMD [--kind test|check] [--expect pass|fail] [--reason TEXT] [--json]
 bb aks skills list [--all] [--json]
 bb aks skills search <query> [--online] [--json]
 bb aks skills get <name> [--json]
