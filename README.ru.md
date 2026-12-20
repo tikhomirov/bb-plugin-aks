@@ -4,6 +4,9 @@
 
 <p align="center">Память, задачи, worker-треды и навыки для BB.</p>
 
+> [!NOTE]
+> **Бета-версия · Активная разработка.** Функции и интерфейсы могут меняться.
+
 <p align="center">
   <a href="README.md">English</a> | <a href="README.ru.md">Русский</a>
 </p>

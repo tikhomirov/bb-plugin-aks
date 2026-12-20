@@ -4,6 +4,9 @@
 
 <p align="center">Memory, tasks, workers and skills for BB.</p>
 
+> [!NOTE]
+> **Beta · Active development.** Features and interfaces may change.
+
 <p align="center">
   <a href="README.md">English</a> | <a href="README.ru.md">Русский</a>
 </p>
