@@ -139,6 +139,68 @@ function seedTrackerState(config: Config, {
   }
 }
 
+async function startJiraMock(options: {
+  putStatus?: number;
+  searchIssues?: unknown[];
+  token?: string;
+} = {}) {
+  const calls: Array<{ method: string; url: string }> = [];
+  const server = createServer((request, response) => {
+    const url = request.url ?? "";
+    calls.push({ method: request.method ?? "", url });
+    request.resume();
+    if (request.method === "PUT" && url.startsWith("/rest/api/2/issue/")) {
+      if (options.putStatus && options.putStatus >= 400) {
+        response.writeHead(options.putStatus, { "content-type": "application/json" });
+        response.end(JSON.stringify({ errorMessages: [`denied ${options.token ?? ""}`] }));
+        return;
+      }
+      response.writeHead(204);
+      response.end();
+      return;
+    }
+    if (request.method === "GET" && url.startsWith("/rest/api/2/search")) {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ issues: options.searchIssues ?? [], total: (options.searchIssues ?? []).length, startAt: 0, maxResults: 50 }));
+      return;
+    }
+    if (request.method === "GET" && url.startsWith("/rest/api/2/myself")) {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ name: "bot", displayName: "Tracker Bot" }));
+      return;
+    }
+    response.writeHead(404, { "content-type": "application/json" });
+    response.end("{}");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    calls,
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+function cleanSeedState(config: Config) {
+  const db = openDb(config);
+  try {
+    db.prepare("DELETE FROM tracker_conflicts").run();
+    db.prepare("DELETE FROM tracker_outbox WHERE operation != 'update_fields'").run();
+  } finally {
+    db.close();
+  }
+}
+
+function jobRow(config: Config, jobId: number) {
+  const db = openDb(config);
+  try {
+    const row = db.prepare("SELECT id, kind, status, error, stats, started_at, finished_at FROM jobs WHERE id = ?").get(jobId) as Record<string, any>;
+    return { ...row, statsParsed: row?.stats ? JSON.parse(row.stats) : null };
+  } finally {
+    db.close();
+  }
+}
+
 describe("vendored AKS tracker runtime", () => {
   it("ships a digest-valid core bundle with tracker modules and materializes it", async () => {
     const bundle = coreBundle as { digest: string; files: Record<string, string> };
@@ -503,6 +565,173 @@ describe("vendored AKS tracker runtime", () => {
       role: "orchestrator",
       input: { project: "BAK", start: 6000, confirm: true },
     })).rejects.toThrow(/not allowed/i);
+  });
+
+  it("e2e: queued push job is executed by tracker_sync_worker to ok and outbox done", async () => {
+    const mock = await startJiraMock();
+    try {
+      const config = await fixture();
+      await seedProject(config);
+      await addAccount(config, { baseUrl: mock.baseUrl, token: "pat-e2e-secret-111" });
+      await bindProject(config);
+      seedTrackerState(config);
+      cleanSeedState(config);
+
+      const queued = await runKnowledge(config, {
+        operation: "tracker_sync",
+        input: { project: "BAK", direction: "push" },
+      }) as Record<string, any>;
+      expect(queued).toMatchObject({ ok: true, queued: true, status: "queued", mechanism: "background-worker" });
+      expect(jobRow(config, queued.jobId).status).toBe("queued");
+
+      const worked = await runKnowledge(config, {
+        operation: "tracker_sync_worker" as never,
+        input: { jobId: queued.jobId },
+      }, ) as Record<string, any>;
+      expect(JSON.stringify(worked)).not.toContain("pat-e2e-secret");
+      const job = jobRow(config, queued.jobId);
+      expect(job.status).toBe("ok");
+      expect(job.statsParsed.result.done).toBeGreaterThanOrEqual(1);
+      expect(mock.calls.some((c) => c.method === "PUT" && c.url.includes("/rest/api/2/issue/PROJ-123"))).toBe(true);
+
+      const db = openDb(config);
+      try {
+        const rows = db.prepare("SELECT status FROM tracker_outbox WHERE operation = 'update_fields'").all() as Array<{ status: string }>;
+        expect(rows[0].status).toBe("done");
+      } finally { db.close(); }
+
+      const status = await runKnowledge(config, { operation: "tracker_status", input: { project: "BAK" } }) as Record<string, any>;
+      expect(Array.isArray(status.jobs)).toBe(true);
+      expect(status.jobs[0]).toMatchObject({ id: queued.jobId, status: "ok" });
+      expect(status.jobs[0].stats.result.done).toBeGreaterThanOrEqual(1);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("e2e: pull job imports a searched issue", async () => {
+    const mock = await startJiraMock({
+      searchIssues: [{
+        id: "10099",
+        key: "PROJ-999",
+        fields: {
+          summary: "Imported from Jira",
+          description: "Remote description",
+          status: { id: "1", name: "Open", statusCategory: { name: "To Do", key: "new" } },
+          labels: [],
+          updated: "2026-01-01T00:00:00.000+0000",
+          issuetype: { name: "Task" },
+        },
+      }],
+    });
+    try {
+      const config = await fixture();
+      await seedProject(config);
+      await addAccount(config, { baseUrl: mock.baseUrl, token: "pat-pull-secret-222" });
+      await bindProject(config, { direction: "pull", importPolicy: "backlog" });
+
+      const queued = await runKnowledge(config, {
+        operation: "tracker_sync",
+        input: { project: "BAK", direction: "pull" },
+      }) as Record<string, any>;
+      const worked = await runKnowledge(config, {
+        operation: "tracker_sync_worker" as never,
+        input: { jobId: queued.jobId },
+      }) as Record<string, any>;
+      const job = jobRow(config, queued.jobId);
+      expect(job.status).toBe("ok");
+      expect(job.statsParsed.result.imported).toBeGreaterThanOrEqual(1);
+      expect(mock.calls.some((c) => c.url.startsWith("/rest/api/2/search"))).toBe(true);
+      const db = openDb(config);
+      try {
+        const link = db.prepare("SELECT external_key FROM task_tracker_links WHERE external_key = 'PROJ-999'").get() as { external_key: string } | undefined;
+        expect(link?.external_key).toBe("PROJ-999");
+      } finally { db.close(); }
+      expect(JSON.stringify(worked)).not.toContain("pat-pull-secret");
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("e2e: dry-run job completes without HTTP and leaves outbox pending", async () => {
+    const mock = await startJiraMock();
+    try {
+      const config = await fixture();
+      await seedProject(config);
+      await addAccount(config, { baseUrl: mock.baseUrl, token: "pat-dry-secret-333" });
+      await bindProject(config);
+      seedTrackerState(config);
+      cleanSeedState(config);
+
+      const queued = await runKnowledge(config, {
+        operation: "tracker_sync",
+        input: { project: "BAK", direction: "push", dryRun: true },
+      }) as Record<string, any>;
+      await runKnowledge(config, { operation: "tracker_sync_worker" as never, input: { jobId: queued.jobId } });
+      const job = jobRow(config, queued.jobId);
+      expect(job.status).toBe("ok");
+      expect(mock.calls).toHaveLength(0);
+      const db = openDb(config);
+      try {
+        const rows = db.prepare("SELECT status FROM tracker_outbox WHERE operation = 'update_fields'").all() as Array<{ status: string }>;
+        expect(rows[0].status).toBe("pending");
+      } finally { db.close(); }
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("e2e: failing push records job error without token in tracker_status", async () => {
+    const token = "pat-fail-secret-444";
+    const mock = await startJiraMock({ putStatus: 401, token });
+    try {
+      const config = await fixture();
+      await seedProject(config);
+      await addAccount(config, { baseUrl: mock.baseUrl, token });
+      await bindProject(config);
+      seedTrackerState(config);
+      cleanSeedState(config);
+
+      const queued = await runKnowledge(config, {
+        operation: "tracker_sync",
+        input: { project: "BAK", direction: "push" },
+      }) as Record<string, any>;
+      await runKnowledge(config, { operation: "tracker_sync_worker" as never, input: { jobId: queued.jobId } });
+      const job = jobRow(config, queued.jobId);
+      // A 401 push may surface as job ok with failed counters or job error;
+      // either way it must not claim clean success and must not leak token.
+      expect(job.status === "error" || (job.statsParsed?.result?.failed ?? 0) >= 1 || (job.statsParsed?.result?.done ?? 0) === 0).toBe(true);
+      expect(String(job.error ?? "")).not.toContain(token);
+      expect(JSON.stringify(job.statsParsed)).not.toContain(token);
+      const status = await runKnowledge(config, { operation: "tracker_status", input: { project: "BAK" } }) as Record<string, any>;
+      expect(JSON.stringify(status)).not.toContain(token);
+      expect(status.jobs[0].id).toBe(queued.jobId);
+    } finally {
+      await mock.close();
+    }
+  });
+
+  it("e2e: queued job survives restart and drains on next worker call without jobId", async () => {
+    const mock = await startJiraMock();
+    try {
+      const config = await fixture();
+      await seedProject(config);
+      await addAccount(config, { baseUrl: mock.baseUrl, token: "pat-restart-secret-555" });
+      await bindProject(config);
+      seedTrackerState(config);
+      cleanSeedState(config);
+
+      const queued = await runKnowledge(config, {
+        operation: "tracker_sync",
+        input: { project: "BAK", direction: "push" },
+      }) as Record<string, any>;
+      expect(jobRow(config, queued.jobId).status).toBe("queued");
+      // "Restart" = a brand-new adapter invocation (runKnowledge spawns a new process).
+      await runKnowledge(config, { operation: "tracker_sync_worker" as never, input: {} });
+      expect(jobRow(config, queued.jobId).status).toBe("ok");
+    } finally {
+      await mock.close();
+    }
   });
 
   it("keeps app.tsx free of direct network calls", async () => {

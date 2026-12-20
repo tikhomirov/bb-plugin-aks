@@ -1,8 +1,31 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent } from "@testing-library/react";
+import { fireEvent, within } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import app from "../app";
+
+function installSubmissionDataApi() {
+  const calls: unknown[] = [];
+  const key = "experimental_setSubmissionData";
+  const previous = Object.getOwnPropertyDescriptor(Object.prototype, key);
+  Object.defineProperty(Object.prototype, key, {
+    configurable: true,
+    writable: true,
+    value(data: unknown) {
+      calls.push(data);
+    },
+  });
+  return {
+    calls,
+    restore() {
+      if (previous !== undefined) {
+        Object.defineProperty(Object.prototype, key, previous);
+      } else {
+        Reflect.deleteProperty(Object.prototype, key);
+      }
+    },
+  };
+}
 
 function dashboard(overrides: Record<string, unknown> = {}) {
   return {
@@ -306,7 +329,7 @@ describe("AKS Memory page", () => {
     }
   });
 
-  it("renders memory cloud, filters by project and saves optional semantic settings", async () => {
+  it("renders memory graph, filters by project and saves optional semantic settings", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const base = dashboard();
     const graph = {
@@ -367,8 +390,8 @@ describe("AKS Memory page", () => {
       },
     );
     await slot.findByText("AKS Memory");
-    fireEvent.click(slot.getByRole("tab", { name: /Облако/ }));
-    await slot.findByText("Карта знаний");
+    fireEvent.click(slot.getByRole("tab", { name: /Граф/ }));
+    await slot.findByText("Граф знаний");
     const node = await slot.findByRole("button", { name: /память: Demo memory/ });
     expect(graphCall).toHaveBeenCalledWith(expect.objectContaining({ limit: 600, statuses: "active" }));
     fireEvent.click(node);
@@ -1277,7 +1300,146 @@ describe("AKS Memory page", () => {
     compactWithText.lifecycle.unmount();
   });
 
-  it("shows project gates and adopts AKS in a new thread without guessing a pending mode", async () => {
+  it("chooses a pending AKS mode in a new thread and attaches it to the composer submission", async () => {
+    const submissionApi = installSubmissionDataApi();
+    try {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const customization = loaded.composerCustomizations[0]!;
+    const popup = customization.experimental_popups![0]!;
+    const composer = {
+      scope: {
+        kind: "new-thread" as const,
+        projectId: "proj_demo",
+      },
+    };
+    const projectState = vi.fn(async () => ({
+      id: "proj_demo",
+      name: "Demo BB",
+      aksProjectId: "p_demo",
+      code: "DEM",
+      path: "/tmp/demo",
+      quality: {
+        hasQualityFile: true,
+        qualityFile: "/tmp/demo/.ai/quality.yml",
+        adopted: false,
+        gates: { tdd: true, dor: true, dod: true },
+        warnings: [],
+      },
+    }));
+    const projectAdopt = vi.fn(async () => ({
+      ok: true,
+      message: "AKS внедрён в проект",
+    }));
+
+    const actionPendingState = vi.fn(async () => ({
+      projectId: "proj_demo",
+      mode: "orchestrator",
+      role: null,
+      updatedAt: 123,
+    }));
+    const newThreadAction = renderSlot(customization.actions![0]!, {}, {
+      context: { projectId: "proj_demo" },
+      composer: { scope: composer.scope, text: "" },
+      rpc: { aks_thread_pending_state: actionPendingState },
+    });
+    const chip = await newThreadAction.findByRole("button", { name: /AKS: orchestrator/ });
+    expect(chip.textContent).toContain("AKS: orchestrator");
+    expect(actionPendingState).toHaveBeenCalledWith({
+      projectId: "proj_demo",
+      intentId: newThreadAction.composer.key,
+    });
+    newThreadAction.lifecycle.unmount();
+
+    const pendingState = vi.fn(async (input: { projectId: string }) => ({
+      projectId: input.projectId,
+      mode: "off",
+      role: null,
+      updatedAt: null,
+    }));
+    const pendingMode = vi.fn(async (input: {
+      projectId: string;
+      mode: string;
+      role?: string;
+      intentId?: string;
+    }) => ({
+      ok: true,
+      state: {
+        projectId: input.projectId,
+        mode: input.mode,
+        role: input.mode === "worker" ? (input.role ?? "implementer") : null,
+        updatedAt: 123,
+      },
+    }));
+    const slot = renderSlot({ component: popup.component }, {}, {
+      context: { projectId: "proj_demo" },
+      composer,
+      rpc: {
+        project_state: projectState,
+        project_adopt: projectAdopt,
+        aks_thread_pending_state: pendingState,
+        aks_thread_pending_mode: pendingMode,
+      },
+    });
+    await slot.findByText("Demo BB");
+    const intentId = slot.composer.key;
+    expect(projectState).toHaveBeenCalledWith({ projectId: "proj_demo" });
+    await vi.waitFor(() => expect(pendingState).toHaveBeenCalledWith({
+      projectId: "proj_demo",
+      intentId,
+    }));
+    expect(slot.getByRole("group", { name: "Выбор режима AKS" })).toBeTruthy();
+    expect(slot.getByRole("button", { name: "orchestrator" })).toBeTruthy();
+    expect(slot.getByRole("button", { name: "worker" })).toBeTruthy();
+    expect(slot.queryByText(/Режим AKS выбирается после создания треда/i)).toBeNull();
+    expect(slot.composer.draft?.text ?? "").not.toMatch(/\/plan/);
+
+    fireEvent.click(slot.getByRole("button", { name: "orchestrator" }));
+    await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith({
+      projectId: "proj_demo",
+      mode: "orchestrator",
+      intentId,
+    }));
+    await slot.findByText(/Режим нового треда: orchestrator/);
+    expect(submissionApi.calls).toContainEqual({ intentId });
+    expect(slot.getByRole("button", { name: "orchestrator" }).getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(slot.getByRole("button", { name: "worker" }));
+    await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith({
+      projectId: "proj_demo",
+      mode: "worker",
+      role: "implementer",
+      intentId,
+    }));
+    await slot.findByText(/Режим нового треда: worker: implementer/);
+    fireEvent.click(slot.getByRole("button", { name: /^Роль worker/ }));
+    fireEvent.click(slot.getByRole("menuitemradio", { name: "verifier" }));
+    await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith({
+      projectId: "proj_demo",
+      mode: "worker",
+      role: "verifier",
+      intentId,
+    }));
+    await slot.findByText(/Режим нового треда: worker: verifier/);
+
+    fireEvent.click(slot.getByRole("button", { name: "off" }));
+    await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith({
+      projectId: "proj_demo",
+      mode: "off",
+      intentId,
+    }));
+    await slot.findByText(/Режим нового треда: off/);
+    expect(submissionApi.calls).toContainEqual(null);
+    expect(slot.composer.draft?.text ?? "").not.toMatch(/\/plan/);
+
+    fireEvent.click(slot.getByRole("button", { name: "Внедрить AKS в проект" }));
+    await vi.waitFor(() => expect(projectAdopt).toHaveBeenCalledWith({ projectId: "proj_demo" }));
+    slot.lifecycle.unmount();
+    } finally {
+      submissionApi.restore();
+    }
+  });
+
+  it("disables new-thread mode choices when the host lacks submission data support", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const customization = loaded.composerCustomizations[0]!;
     const popup = customization.experimental_popups![0]!;
@@ -1316,16 +1478,15 @@ describe("AKS Memory page", () => {
       state: { projectId: "proj_demo", mode: "orchestrator", role: null, updatedAt: 123 },
     }));
 
-    const newThreadAction = renderSlot(customization.actions![0]!, {}, {
+    const actionSlot = renderSlot(customization.actions![0]!, {}, {
       context: { projectId: "proj_demo" },
       composer: { scope: composer.scope, text: "" },
       rpc: { aks_thread_pending_state: pendingState, aks_thread_pending_mode: pendingMode },
     });
-    const chip = await newThreadAction.findByRole("button", { name: /AKS: off/ });
-    expect(chip).toBeTruthy();
+    const chip = await actionSlot.findByRole("button", { name: /AKS: off/ });
     expect(chip.textContent).toContain("AKS: off");
     expect(pendingState).not.toHaveBeenCalled();
-    newThreadAction.lifecycle.unmount();
+    actionSlot.lifecycle.unmount();
 
     const slot = renderSlot({ component: popup.component }, {}, {
       context: { projectId: "proj_demo" },
@@ -1338,13 +1499,13 @@ describe("AKS Memory page", () => {
       },
     });
     await slot.findByText("Demo BB");
-    expect(projectState).toHaveBeenCalledWith({ projectId: "proj_demo" });
-    expect(pendingState).not.toHaveBeenCalled();
-    expect(pendingMode).not.toHaveBeenCalled();
+    const warning = await slot.findByRole("status");
+    expect(warning.textContent).toMatch(/Выбор режима AKS до создания треда недоступен/i);
+    expect(slot.queryByRole("group", { name: "Выбор режима AKS" })).toBeNull();
     expect(slot.queryByRole("button", { name: "orchestrator" })).toBeNull();
     expect(slot.queryByRole("button", { name: "worker" })).toBeNull();
-    expect(slot.getAllByText(/Режим AKS выбирается после создания треда/i).length).toBeGreaterThan(0);
-    expect(slot.composer.draft?.text ?? "").not.toMatch(/\/plan/);
+    expect(pendingState).not.toHaveBeenCalled();
+    expect(pendingMode).not.toHaveBeenCalled();
 
     fireEvent.click(slot.getByRole("button", { name: "Внедрить AKS в проект" }));
     await vi.waitFor(() => expect(projectAdopt).toHaveBeenCalledWith({ projectId: "proj_demo" }));
@@ -1443,6 +1604,18 @@ describe("AKS Memory page", () => {
         },
       ],
       outbox: [],
+      jobs: [{
+        id: 42,
+        status: "ok",
+        error: null,
+        started_at: 1700000001000,
+        finished_at: 1700000002000,
+        stats: {
+          project: "BAK",
+          direction: "both",
+          result: { done: 2, failed: 0, dead: 0, imported: 1, human: "Pushed 2, imported 1" },
+        },
+      }],
     });
     let numbering = { project: "BAK", next_number: 5001, last_issued: 5000, max_task_number: 5000 };
     const trackerStatus = vi.fn(async () => statusResult());
@@ -1507,6 +1680,17 @@ describe("AKS Memory page", () => {
       expect(slot.getByText("failed 1")).toBeTruthy();
       expect(slot.getByText("conflicts 1")).toBeTruthy();
       expect(slot.getByText(/Timeout while pushing/)).toBeTruthy();
+      const activationHeader = slot.getByRole("heading", { name: "AKS Memory" }).closest("header");
+      expect(activationHeader).toBeTruthy();
+      expect(within(activationHeader!).getByText("готово")).toBeTruthy();
+      const jobRow = (await slot.findByText(/Job #42/)).closest("div");
+      expect(jobRow).toBeTruthy();
+      const jobCard = jobRow!.parentElement;
+      expect(jobCard).toBeTruthy();
+      expect(within(jobCard!).getByText("готово")).toBeTruthy();
+      expect(within(jobCard!).getByText(/Pushed 2, imported 1/)).toBeTruthy();
+      expect(within(jobCard!).getByText(/done 2/)).toBeTruthy();
+      expect(slot.getByText(/done 2/)).toBeTruthy();
       const external = slot.getByRole("link", { name: /PROJ-123/ });
       expect(external.getAttribute("href")).toBe("https://jira.example.test/browse/PROJ-123");
       await slot.findByText(/5001/);

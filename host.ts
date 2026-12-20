@@ -26,6 +26,7 @@ export default experimental_defineHostEntry({
           runtimeDir: join(context.experimental_paths.dataDir, "runtime"),
           home: input.home,
           signal: context.signal,
+          ...(input.request.operation === "tracker_sync_worker" ? { timeoutMs: 600_000 } : {}),
         },
         input.request,
       );

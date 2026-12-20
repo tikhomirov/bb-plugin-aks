@@ -44,6 +44,7 @@ import {
 } from './src/aks/integrations/config.mjs';
 import { KNOWN_PROVIDERS } from './src/aks/integrations/adapter.mjs';
 import { verifyTrackerAccount } from './src/aks/integrations/registry.mjs';
+import { runQueuedTrackerSyncJob, runQueuedTrackerSyncJobs } from './src/aks/integrations/sync.mjs';
 
 // Host-side worker role policy. BB thread metadata is trusted host context;
 // model arguments never carry a role. Verifier/researcher are read-only for
@@ -155,7 +156,9 @@ function projectBrief(row) {
 function isWorktreeProjectPath(value) {
   const normalized = String(value ?? '').replaceAll('\\', '/');
   return /(?:^|\/)\.bb\/plugins\/[^/]*worktree[^/]*\//u.test(normalized)
-    || /(?:^|\/)worktrees\/thr_[^/]+\//u.test(normalized);
+    || /(?:^|\/)\.bb\/plugins\/[^/]+\/host-data\/workspaces\/thr_[^/]+(?:\/|$)/u.test(normalized)
+    || /(?:^|\/)worktrees\/thr_[^/]+(?:\/|$)/u.test(normalized)
+    || /(?:^|\/)workspaces\/thr_[^/]+(?:\/|$)/u.test(normalized);
 }
 
 function duplicateProjectMap(rows) {
@@ -1335,7 +1338,7 @@ function bindProjectCanonical(store, db, request) {
     const normalizedPath = normalizePath(request.path);
     if (isWorktreeProjectPath(normalizedPath)) {
       throw new Error(
-        `Refusing to register a transient git worktree as an AKS project: ${normalizedPath}. Bind the BB project source path instead.`,
+        `Refusing to register a transient BB thread workspace as an AKS project: ${normalizedPath}. Bind the BB project source path instead.`,
       );
     }
     const code = request.code ? String(request.code).trim().toUpperCase() : null;
@@ -2335,11 +2338,32 @@ function handleTrackerStatus(db, input, request, p) {
     }
     taskMap.get(link.task_id).links.push(link);
   }
+  let jobs = [];
+  try {
+    if (tableExists(db, 'jobs')) {
+      const rows = db.prepare(
+        "SELECT id, status, error, started_at, finished_at, stats FROM jobs WHERE kind = 'aks-tracker-sync' ORDER BY id DESC LIMIT 10",
+      ).all();
+      jobs = rows.map((row) => {
+        let stats = null;
+        try { stats = row.stats ? JSON.parse(row.stats) : null; } catch { stats = null; }
+        return {
+          id: Number(row.id),
+          status: row.status,
+          error: row.error ?? null,
+          started_at: row.started_at ?? null,
+          finished_at: row.finished_at ?? null,
+          stats,
+        };
+      });
+    }
+  } catch { jobs = []; }
   return {
     ...raw,
     bindings,
     links,
     tasks: [...taskMap.values()],
+    jobs,
     counts: {
       ...raw.counts,
       conflicts: openConflicts.length,
@@ -2380,10 +2404,13 @@ function handleTrackerSync(db, input, request) {
     projectId: project?.id ?? null,
     direction,
     limit: rawLimit,
+    jql: input.jql ?? null,
     dryRun: input.dryRun === true,
     pending,
     bindings: status.bindings.length,
     requestedAt: timestamp,
+    ...(input.budgetMs !== undefined && input.budgetMs !== null ? { budgetMs: Number(input.budgetMs) } : {}),
+    ...(input.offline !== undefined && input.offline !== null ? { offline: Boolean(input.offline) } : {}),
   };
   const info = db.prepare(`INSERT INTO jobs(kind, status, started_at, finished_at, stats, error)
     VALUES('aks-tracker-sync', 'queued', ?, NULL, ?, NULL)`).run(timestamp, JSON.stringify(stats));
@@ -2398,7 +2425,8 @@ function handleTrackerSync(db, input, request) {
     pending,
     bindings: status.bindings.length,
     dryRun: input.dryRun === true,
-    mechanism: 'timer',
+    mechanism: 'background-worker',
+    message: 'queued != выполнено: синхронизация выполнится фоновым обработчиком (tracker_sync_worker), результат появится в этом job после обработки',
     queuedAt: timestamp,
   };
 }
@@ -2489,6 +2517,16 @@ function handleTrackerAccountAdd(db, input, request, p) {
   }
 }
 
+async function handleTrackerSyncWorker(db, input, p) {
+  const deps = { p, env: process.env };
+  if (input.jobId !== undefined && input.jobId !== null && input.jobId !== '') {
+    const jobId = Number(input.jobId);
+    if (!Number.isInteger(jobId) || jobId < 1) throw new Error('jobId must be a positive integer');
+    return runQueuedTrackerSyncJob(db, jobId, deps);
+  }
+  return runQueuedTrackerSyncJobs(db, deps);
+}
+
 async function handleTrackerTest(db, input, request, p) {
   const id = String(input.accountId ?? input.id ?? input.account ?? '').trim();
   if (!id) throw new Error('Tracker account id is required');
@@ -2521,6 +2559,8 @@ async function handleTrackerOperation(request) {
       return handleTrackerConflicts(db, input, request, p);
     case 'tracker_sync':
       return handleTrackerSync(db, input, request);
+    case 'tracker_sync_worker':
+      return await handleTrackerSyncWorker(db, input, p);
     case 'tracker_resolve':
       return handleTrackerResolve(db, input, request, p);
     case 'tracker_bind':

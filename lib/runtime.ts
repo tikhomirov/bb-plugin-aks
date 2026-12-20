@@ -89,6 +89,7 @@ export interface KnowledgeRequest {
     | "tracker_bind"
     | "tracker_account_add"
     | "tracker_test"
+    | "tracker_sync_worker"
     | "numbering_get"
     | "numbering_set";
   input?: Record<string, unknown>;
@@ -112,10 +113,27 @@ export interface KnowledgeRequest {
 function verifyBundle(): Record<string, string> {
   const files = (coreBundle as { files?: Record<string, string> }).files;
   const digest = (coreBundle as { digest?: string }).digest;
+  const source = (coreBundle as { source?: { sha?: string; apiVersion?: number | null } }).source;
   if (!files || typeof digest !== "string") throw new Error("Bundled AKS runtime is invalid");
+  if (!source || typeof source.sha !== "string" || !/^[0-9a-f]{40}$/i.test(source.sha)) {
+    throw new Error("Bundled AKS runtime has no recorded source commit; re-vendor the core (npm run vendor:core <aks>)");
+  }
+  const apiMatch = String(files["src/aks/api.mjs"] ?? "").match(/API_VERSION\s*=\s*(\d+)/);
+  if (source.apiVersion !== null && source.apiVersion !== undefined
+    && (!apiMatch || Number(apiMatch[1]) !== source.apiVersion)) {
+    throw new Error("Bundled AKS runtime API version does not match its recorded source metadata");
+  }
   const actual = createHash("sha256").update(JSON.stringify(files)).digest("hex");
   if (actual !== digest) throw new Error("Bundled AKS runtime failed its integrity check");
   return files;
+}
+
+export function vendoredCoreSource(): { sha: string; apiVersion: number | null } {
+  const source = (coreBundle as { source?: { sha?: string; apiVersion?: number | null } }).source;
+  return {
+    sha: typeof source?.sha === "string" ? source.sha : "",
+    apiVersion: typeof source?.apiVersion === "number" ? source.apiVersion : null,
+  };
 }
 
 async function writeAtomic(path: string, content: string): Promise<void> {

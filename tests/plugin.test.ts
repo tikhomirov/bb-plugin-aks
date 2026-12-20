@@ -3193,6 +3193,190 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(spawnCount).toBe(2);
   });
 
+  it("does not spawn a duplicate thread when reading the spawn attempt fails on retry", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-spawn-kv-fail-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    let spawnCount = 0;
+    let ctxRef: Awaited<ReturnType<typeof setup>> | null = null;
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_orch", name: "Orchestrate BB", sources: [{ path: workspace }] }],
+      threadEnvironmentId: "env_orch",
+      threads: {
+        spawn: async (args: any) => {
+          spawnCount += 1;
+          const threadId = String(args.threadId);
+          ctxRef!.threadMetadata.set(threadId, { ...(args.pluginMetadata ?? {}) });
+          return {
+            id: threadId,
+            projectId: args.projectId,
+            parentThreadId: args.parentThreadId,
+            status: "pending",
+            title: args.title ?? `Worker ${threadId}`,
+          };
+        },
+      },
+    });
+    ctxRef = ctx;
+    ctx.setThreadMode("thr_orch", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_orch", name: "Orchestrate", path: workspace, code: "ORC" });
+    const context = { projectId: "proj_orch", threadId: "thr_orch" };
+    await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Worker spawn kv failure", kind: "docs", role: "orchestrator", operationId: "spawn-kv-fail-start" },
+      context,
+    );
+
+    const firstText = await ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "implementer", attemptId: "attempt-kv-fail-1" },
+      context,
+    );
+    const first = JSON.parse(String(firstText)) as Record<string, any>;
+    expect(first.threadId).toBe("thr_worker_1");
+    expect(spawnCount).toBe(1);
+
+    // Simulate a storage outage on the retry read of the existing attempt.
+    const kv = ctx.bb.storage.kv as unknown as {
+      get: (key: string) => Promise<unknown>;
+      set: (key: string, value: unknown) => Promise<unknown>;
+      list: (prefix?: string) => Promise<string[]>;
+    };
+    const originalGet = kv.get;
+    kv.get = async (key: string) => {
+      if (key.startsWith("spawn-attempt:")) throw new Error("simulated kv outage");
+      return originalGet(key);
+    };
+    try {
+      await expect(ctx.harness.behavior.callAgentTool(
+        "aks_spawn_worker",
+        { taskId: "ORC-1", role: "implementer", attemptId: "attempt-kv-fail-1" },
+        context,
+      )).rejects.toThrow(/spawn attempt storage read failed.*same attemptId.*no new thread was spawned/i);
+      expect(spawnCount).toBe(1);
+      expect(ctx.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+
+      // Other readers must block on the failed read, not treat it as "no record".
+      await expect(ctx.harness.behavior.callAgentTool(
+        "aks_worker_wait",
+        { threadId: "thr_worker_1" },
+        context,
+      )).rejects.toThrow(/spawn attempt storage read failed/i);
+
+      const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
+      const spawnArgs = ctx.harness.inspection.sdk.callsTo("threads.spawn")[0]![0] as Record<string, any>;
+      const blocks = Array.isArray(spawnArgs.input)
+        ? spawnArgs.input as unknown[]
+        : [{ type: "text", text: String(spawnArgs.prompt ?? "") }];
+      const dispatch = await hook!({
+        initiator: "user",
+        input: {
+          text: (blocks as Array<Record<string, any>>)
+            .filter((block) => block.type === "text")
+            .map((block) => String(block.text ?? ""))
+            .join("\n"),
+          blocks,
+        },
+        project: { id: spawnArgs.projectId, kind: "standard", name: "Orchestrate BB", gitRemoteUrl: null },
+        thread: {
+          id: "thr_worker_1",
+          projectId: spawnArgs.projectId,
+          parentThreadId: spawnArgs.parentThreadId,
+          status: "pending",
+        },
+        parentThreadId: spawnArgs.parentThreadId,
+        attempt: "start-turn",
+      } as never) as Record<string, any>;
+      expect(dispatch.action).toBe("reject");
+      expect(String(dispatch.message)).toMatch(/spawn attempt storage read failed/i);
+    } finally {
+      kv.get = originalGet;
+    }
+
+    // After storage recovery the same attemptId returns the original thread, no new spawn,
+    // and the failed read did not poison the record as failed.
+    const recoveredText = await ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "implementer", attemptId: "attempt-kv-fail-1" },
+      context,
+    );
+    const recovered = JSON.parse(String(recoveredText)) as Record<string, any>;
+    expect(recovered).toMatchObject({ threadId: "thr_worker_1", attemptId: "attempt-kv-fail-1" });
+    expect(spawnCount).toBe(1);
+  });
+
+  it("does not spawn a duplicate thread when the stored spawn attempt record is invalid", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-spawn-kv-invalid-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    let spawnCount = 0;
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_orch", name: "Orchestrate BB", sources: [{ path: workspace }] }],
+      threadEnvironmentId: "env_orch",
+      threads: {
+        spawn: async (args: any) => {
+          spawnCount += 1;
+          return {
+            id: String(args.threadId),
+            projectId: args.projectId,
+            parentThreadId: args.parentThreadId,
+            status: "pending",
+            title: args.title ?? `Worker ${args.threadId}`,
+          };
+        },
+      },
+    });
+    ctx.setThreadMode("thr_orch", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_orch", name: "Orchestrate", path: workspace, code: "ORC" });
+    const context = { projectId: "proj_orch", threadId: "thr_orch" };
+    await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Worker spawn invalid record", kind: "docs", role: "orchestrator", operationId: "spawn-kv-invalid-start" },
+      context,
+    );
+    const firstText = await ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "implementer", attemptId: "attempt-kv-invalid-1" },
+      context,
+    );
+    expect(JSON.parse(String(firstText)).threadId).toBe("thr_worker_1");
+    expect(spawnCount).toBe(1);
+
+    const kv = ctx.bb.storage.kv as unknown as {
+      get: (key: string) => Promise<unknown>;
+      set: (key: string, value: unknown) => Promise<unknown>;
+      list: (prefix?: string) => Promise<string[]>;
+    };
+    const storageKeys = await kv.list("spawn-attempt:");
+    expect(storageKeys).toHaveLength(1);
+    const storageKey = storageKeys[0]!;
+    const originalRecord = await kv.get(storageKey);
+    await kv.set(storageKey, { junk: true });
+
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "implementer", attemptId: "attempt-kv-invalid-1" },
+      context,
+    )).rejects.toThrow(/invalid.*attempt record|attempt record.*invalid/i);
+    expect(spawnCount).toBe(1);
+    expect(ctx.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+
+    // Restoring the record recovers the original thread without a poisoned failed state.
+    await kv.set(storageKey, originalRecord);
+    const recoveredText = await ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "implementer", attemptId: "attempt-kv-invalid-1" },
+      context,
+    );
+    expect(JSON.parse(String(recoveredText))).toMatchObject({
+      threadId: "thr_worker_1",
+      attemptId: "attempt-kv-invalid-1",
+    });
+    expect(spawnCount).toBe(1);
+  });
+
   it("spawns workers through BB threads.spawn, assigns task roles, waits and messages them", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-orchestrate-"));
     cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
@@ -3525,7 +3709,7 @@ describe("AKS task scope metadata regression", () => {
 });
 
 describe("AKS tracker integrations", () => {
-  it("exposes tracker RPCs and agent tools with write-only token, queue-only sync and confirmed resolve", async () => {
+  it("exposes tracker RPCs and agent tools with write-only token, queued sync drained by background worker and confirmed resolve", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-trackers-"));
     cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
     const workspace = await createWorkspace(tempRoot, "trackers");
@@ -3692,11 +3876,15 @@ describe("AKS tracker integrations", () => {
       direction: "push",
     }) as Record<string, any>;
     expect(rpcSync).toMatchObject({ ok: true, message: expect.any(String) });
-    expect(rpcSync.result).toMatchObject({ ok: true, queued: true, status: "queued" });
+    expect(rpcSync.message).toMatch(/поставлена в очередь.*job #\d+.*результат появится после обработки/i);
+    expect(rpcSync.result).toMatchObject({ ok: true, queued: true, status: "queued", mechanism: "background-worker" });
     const jobsDb = new DatabaseSync(join(ctx.root, "aks-home", "data", "aks.db"));
     const queuedJobs = jobsDb.prepare("SELECT status FROM jobs WHERE kind = 'aks-tracker-sync'").all() as Array<{ status: string }>;
     jobsDb.close();
-    expect(queuedJobs.some((job) => job.status === "queued")).toBe(true);
+    // RPC fires the background worker fire-and-forget, so by assertion time a
+    // job may already be claimed/running/finished instead of still queued.
+    expect(queuedJobs.length).toBeGreaterThanOrEqual(1);
+    expect(queuedJobs.every((job) => ["queued", "running", "ok", "error"].includes(job.status))).toBe(true);
 
     const failedRpcResolve = await ctx.harness.behavior.callRpc("tracker_resolve", {
       conflictId: Number(descConflict.lastInsertRowid),

@@ -322,6 +322,14 @@ export const trackerStatusSchema = z.object({
   links: z.array(trackerLinkSchema),
   tasks: z.array(trackerTaskSchema).optional(),
   outbox: z.array(z.unknown()).optional(),
+  jobs: z.array(z.object({
+    id: z.number(),
+    status: z.string(),
+    error: z.string().nullable().optional(),
+    started_at: z.number().nullable().optional(),
+    finished_at: z.number().nullable().optional(),
+    stats: z.unknown().optional(),
+  }).passthrough()).optional(),
 }).passthrough();
 export type TrackerStatusData = z.infer<typeof trackerStatusSchema>;
 
@@ -1075,6 +1083,22 @@ function formatTrackerStatus(result: Record<string, unknown>): string {
   }
   const conflictCount = typeof counts.conflicts === "number" ? counts.conflicts : 0;
   if (conflictCount > 0) lines.push(`Open conflicts: ${conflictCount}`);
+  const jobs = Array.isArray(result.jobs) ? result.jobs as Array<Record<string, unknown>> : [];
+  if (jobs.length) {
+    lines.push(`Recent tracker-sync jobs: ${jobs.length}`);
+    for (const job of jobs.slice(0, 5)) {
+      const stats = asRecord(job.stats);
+      const jobResult = asRecord(stats.result);
+      const detail = job.error
+        ? `error=${String(job.error)}`
+        : jobResult.human
+          ? String(jobResult.human)
+          : job.status === "queued" || job.status === "running"
+            ? "not finished yet"
+            : "";
+      lines.push(`- job #${String(job.id)} [${String(job.status)}]${detail ? ` ${detail}` : ""}`);
+    }
+  }
   return bounded(lines.join("\n"));
 }
 
@@ -1732,6 +1756,8 @@ export default async function plugin(bb: BbPluginApi) {
         state = { ...state, skillsSyncError: warning };
         bb.log.warn(`skills sync failed: ${warning}`);
       }
+      // Recovery after restart: drain any tracker-sync jobs left queued.
+      queueTrackerSyncWorker();
     } catch (error) {
       state = {
         ...state,
@@ -2221,23 +2247,43 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function readSpawnAttemptByKey(key: string): Promise<SpawnAttemptRecord | null> {
+    // Only a genuinely absent record (null/undefined from kv.get) may return
+    // null and allow a new spawn attempt. A storage failure or a corrupt
+    // record must throw: treating either as "no record" would spawn a second
+    // thread for an attempt that may already have created one.
+    let attemptLabel = key;
     try {
-      const raw = await bb.storage.kv.get<unknown>(spawnAttemptStorageKey(key));
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-      const record = raw as Partial<SpawnAttemptRecord>;
-      if (
-        record.version !== 1
-        || record.key !== key
-        || typeof record.attemptId !== "string"
-        || typeof record.projectId !== "string"
-        || typeof record.parentThreadId !== "string"
-        || typeof record.role !== "string"
-        || typeof record.status !== "string"
-      ) return null;
-      return record as SpawnAttemptRecord;
-    } catch {
-      return null;
+      const parsedKey = JSON.parse(key) as { attemptId?: unknown };
+      if (typeof parsedKey.attemptId === "string" && parsedKey.attemptId) attemptLabel = parsedKey.attemptId;
+    } catch { /* fall back to the raw key in messages */ }
+    let raw: unknown;
+    try {
+      raw = await bb.storage.kv.get<unknown>(spawnAttemptStorageKey(key));
+    } catch (error) {
+      throw new Error(
+        `AKS spawn attempt storage read failed for attempt ${attemptLabel}: ${messageOf(error)}. `
+        + "Retry with the same attemptId after storage recovery; no new thread was spawned.",
+      );
     }
+    if (raw === null || raw === undefined) return null;
+    const invalid = (reason: string): Error => new Error(
+      `AKS spawn attempt invalid attempt record for attempt ${attemptLabel} (${reason}). `
+      + "Retry with the same attemptId after storage recovery; no new thread was spawned.",
+    );
+    if (typeof raw !== "object" || Array.isArray(raw)) {
+      throw invalid("stored value is not an object");
+    }
+    const record = raw as Partial<SpawnAttemptRecord>;
+    if (record.version !== 1) throw invalid(`unsupported version ${String(record.version)}`);
+    if (record.key !== key) throw invalid("key mismatch");
+    if (
+      typeof record.attemptId !== "string"
+      || typeof record.projectId !== "string"
+      || typeof record.parentThreadId !== "string"
+      || typeof record.role !== "string"
+      || typeof record.status !== "string"
+    ) throw invalid("missing or invalid required fields");
+    return record as SpawnAttemptRecord;
   }
 
   async function writeSpawnAttempt(record: SpawnAttemptRecord): Promise<void> {
@@ -2993,6 +3039,29 @@ export default async function plugin(bb: BbPluginApi) {
     return response.result;
   }
 
+  // Background tracker-sync drain: at most one worker call runs at a time
+  // (in-process chain); the DB claim in the core is the second line of defence
+  // against duplicate execution. Fire-and-forget: callers never await this.
+  let trackerSyncWorkerChain: Promise<void> = Promise.resolve();
+  const trackerSyncWorkerQueued = new Set<string>();
+  function queueTrackerSyncWorker(jobId?: number): void {
+    const key = jobId !== undefined ? `job:${jobId}` : "all";
+    if (trackerSyncWorkerQueued.has(key)) return;
+    trackerSyncWorkerQueued.add(key);
+    trackerSyncWorkerChain = trackerSyncWorkerChain.then(async () => {
+      try {
+        await globalKnowledge({
+          operation: "tracker_sync_worker",
+          input: jobId !== undefined ? { jobId } : {},
+        });
+      } catch (error) {
+        bb.log.warn(`tracker sync worker failed: ${messageOf(error)}`);
+      } finally {
+        trackerSyncWorkerQueued.delete(key);
+      }
+    });
+  }
+
   async function knowledge(
     request: Record<string, unknown> & { operation: string },
     context: {
@@ -3611,10 +3680,12 @@ export default async function plugin(bb: BbPluginApi) {
           { operation: "tracker_sync", input },
           context?.experimental_signal,
         ) as Record<string, unknown>;
+        const jobId = typeof result.jobId === "number" ? result.jobId : undefined;
+        if (jobId !== undefined) queueTrackerSyncWorker(jobId);
         const pending = typeof result.pending === "number" ? ` (pending ${result.pending})` : "";
         return {
           ok: true,
-          message: `Синхронизация поставлена в очередь${pending}`,
+          message: `Синхронизация поставлена в очередь (job #${jobId ?? "—"}); результат появится после обработки${pending}`,
           result,
         };
       } catch (error) {
@@ -4057,7 +4128,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   registerAgentTool({
     name: "aks_tracker_sync",
-    description: "Enqueue a background tracker sync (push/pull/both) for the current project. Performs no HTTP inside the call and returns immediately with queued status; the AKS timer/worker drains the outbox later. Orchestrator/strategist only.",
+    description: "Enqueue a tracker sync (push/pull/both) for the current project. The RPC call itself performs no HTTP and queued does not mean synced; a background worker on the same host executes the job and writes the result into the same jobId — check aks_tracker_status for the outcome. Orchestrator/strategist only.",
     presentation: {
       label: { pending: "Queueing tracker sync", completed: "Queued tracker sync" },
     },
@@ -4074,10 +4145,11 @@ export default async function plugin(bb: BbPluginApi) {
         { operation: "tracker_sync", input: omitUndefined(input) },
         ctx,
       ) as Record<string, unknown>;
+      if (typeof result.jobId === "number") queueTrackerSyncWorker(result.jobId);
       return bounded(
         `Tracker sync queued: job #${String(result.jobId ?? "—")}, status ${String(result.status ?? "queued")}, `
         + `pending ${String(result.pending ?? 0)}, bindings ${String(result.bindings ?? 0)}. `
-        + "The background AKS timer/worker performs delivery outside this call.",
+        + "Queued is not synced: the background worker on this host executes the job and writes the result into the same jobId; check aks_tracker_status for the outcome.",
       );
     },
   });
@@ -5758,7 +5830,14 @@ export default async function plugin(bb: BbPluginApi) {
         ? meta.aksSpawnAttemptKey.trim()
         : "";
       if (spawnAttemptKey) {
-        const record = await readSpawnAttemptByKey(spawnAttemptKey);
+        let record: SpawnAttemptRecord | null;
+        try {
+          record = await readSpawnAttemptByKey(spawnAttemptKey);
+        } catch (error) {
+          // Storage failure / invalid record: fail closed, never fall through
+          // to an unconfirmed worker or weaken the assignment barrier.
+          return { action: "reject", message: messageOf(error) };
+        }
         if (!record || record.key !== spawnAttemptKey) {
           return {
             action: "reject",

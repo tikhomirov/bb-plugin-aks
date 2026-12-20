@@ -9,6 +9,7 @@ import {
 import type {
   DashboardData,
   GraphData,
+  PendingThreadModeState,
   PlanningState,
   PluginSettingsValues,
   ProjectState,
@@ -46,7 +47,7 @@ const TABS: Array<{ id: TabId; label: string; icon: string }> = [
   { id: "integrations", label: "Интеграции", icon: "Network" },
   { id: "prompts", label: "Промпты", icon: "MessageSquare" },
   { id: "memory", label: "Память", icon: "Brain" },
-  { id: "cloud", label: "Облако", icon: "Network" },
+  { id: "cloud", label: "Граф", icon: "Workflow" },
   { id: "skills", label: "Навыки", icon: "Sparkles" },
   { id: "context", label: "Контекст", icon: "Layers" },
   { id: "settings", label: "Настройки", icon: "Settings" },
@@ -2025,7 +2026,7 @@ function cloudEdgeColor(relation: string, status?: string) {
   if (relation === "handoff") return "#34d399";
   if (relation === "claims") return "#facc15";
   if (relation === "supersedes") return "#a78bfa";
-  return "#94a3b8";
+  return "#8f8f8f";
 }
 
 function cloudLayout(nodes: GraphData["nodes"], edges: GraphData["edges"]): Map<string, { x: number; y: number }> {
@@ -2035,35 +2036,15 @@ function cloudLayout(nodes: GraphData["nodes"], edges: GraphData["edges"]): Map<
   if (!nodes.length) return points;
   const centerX = width / 2;
   const centerY = height / 2;
-  const projectNodes = nodes.filter((node) => node.kind === "project");
-  const projectPositions = new Map<string, { x: number; y: number }>();
-  const projectRadius = Math.min(width, height) * 0.27;
-  projectNodes.forEach((node, index) => {
-    const angle = (index / Math.max(projectNodes.length, 1)) * Math.PI * 2 - Math.PI / 2;
-    projectPositions.set(node.project_id ?? node.id.replace(/^project:/, ""), {
-      x: centerX + Math.cos(angle) * projectRadius,
-      y: centerY + Math.sin(angle) * projectRadius,
-    });
-  });
-  const positions = nodes.map((node, index) => {
-    if (nodes.length === 1) return { x: centerX, y: centerY };
-    if (node.kind === "project") {
-      return projectPositions.get(node.project_id ?? "") ?? { x: centerX, y: centerY };
-    }
-    const anchor = node.project_id ? projectPositions.get(node.project_id) : null;
+  const count = nodes.length;
+  const discRadius = Math.min(width, height) * 0.39;
+  const positions = nodes.map((_, index) => {
+    if (count === 1) return { x: centerX, y: centerY };
+    const spread = Math.sqrt((index + 0.5) / count) * discRadius * 0.9;
     const angle = index * 2.399963229728653;
-    const radius = 28 + ((index * 37) % 64);
-    if (anchor) {
-      return {
-        x: anchor.x + Math.cos(angle) * radius,
-        y: anchor.y + Math.sin(angle) * radius,
-      };
-    }
-    const fallbackAngle = (index / nodes.length) * Math.PI * 2;
-    const fallbackRadius = Math.min(width, height) * 0.3;
     return {
-      x: centerX + Math.cos(fallbackAngle) * fallbackRadius,
-      y: centerY + Math.sin(fallbackAngle) * fallbackRadius,
+      x: centerX + Math.cos(angle) * spread,
+      y: centerY + Math.sin(angle) * spread,
     };
   });
   const indexById = new Map(nodes.map((node, index) => [node.id, index]));
@@ -2073,22 +2054,28 @@ function cloudLayout(nodes: GraphData["nodes"], edges: GraphData["edges"]): Map<
     const target = indexById.get(edge.target);
     if (source !== undefined && target !== undefined && source !== target) links.push([source, target]);
   }
-  const iterations = nodes.length <= 220 ? 110 : nodes.length <= 380 ? 60 : 25;
+  const iterations = count <= 160 ? 140 : count <= 320 ? 80 : count <= 520 ? 45 : 24;
+  const repulsionRange = count > 380 ? 105 : 175;
+  const linkDistance = count > 380 ? 42 : 58;
+  const maxRadius = Math.min(width, height) * 0.44;
   for (let iteration = 0; iteration < iterations; iteration += 1) {
-    const alpha = 1 - iteration / (iterations + 1);
-    const forceX = new Array<number>(nodes.length).fill(0);
-    const forceY = new Array<number>(nodes.length).fill(0);
-    for (let i = 0; i < nodes.length; i += 1) {
+    const alpha = 1 - iteration / iterations;
+    const forceX = new Array<number>(count).fill(0);
+    const forceY = new Array<number>(count).fill(0);
+    for (let i = 0; i < count; i += 1) {
       const current = positions[i]!;
-      for (let j = i + 1; j < nodes.length; j += 1) {
+      for (let j = i + 1; j < count; j += 1) {
         const other = positions[j]!;
         let dx = current.x - other.x;
         let dy = current.y - other.y;
         let distance = Math.sqrt(dx * dx + dy * dy);
-        if (distance < 0.5) { dx = ((i - j) % 7) * 0.7 + 0.5; dy = 0.5; distance = 1; }
-        const limit = 150;
-        if (distance < limit) {
-          const push = ((limit - distance) / distance) * 0.013 * alpha;
+        if (distance < 0.5) {
+          dx = ((i - j) % 7) * 0.7 + 0.5;
+          dy = 0.5;
+          distance = Math.sqrt(dx * dx + dy * dy);
+        }
+        if (distance < repulsionRange) {
+          const push = ((repulsionRange - distance) / distance) * 0.015 * alpha;
           forceX[i]! += dx * push;
           forceY[i]! += dy * push;
           forceX[j]! -= dx * push;
@@ -2102,18 +2089,27 @@ function cloudLayout(nodes: GraphData["nodes"], edges: GraphData["edges"]): Map<
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const distance = Math.sqrt(dx * dx + dy * dy) || 1;
-      const pull = ((distance - 82) / distance) * 0.0028 * alpha;
+      const pull = ((distance - linkDistance) / distance) * 0.0032 * alpha;
       forceX[source]! += dx * pull;
       forceY[source]! += dy * pull;
       forceX[target]! -= dx * pull;
       forceY[target]! -= dy * pull;
     }
-    for (let i = 0; i < nodes.length; i += 1) {
+    for (let i = 0; i < count; i += 1) {
       const current = positions[i]!;
-      forceX[i]! += (centerX - current.x) * 0.0012 * alpha;
-      forceY[i]! += (centerY - current.y) * 0.0012 * alpha;
-      current.x = Math.min(width - 34, Math.max(34, current.x + forceX[i]!));
-      current.y = Math.min(height - 28, Math.max(28, current.y + forceY[i]!));
+      forceX[i]! += (centerX - current.x) * 0.0018 * alpha;
+      forceY[i]! += (centerY - current.y) * 0.0018 * alpha;
+      let nextX = Math.min(width - 34, Math.max(34, current.x + forceX[i]!));
+      let nextY = Math.min(height - 28, Math.max(28, current.y + forceY[i]!));
+      const dx = nextX - centerX;
+      const dy = nextY - centerY;
+      const distance = Math.sqrt(dx * dx + dy * dy);
+      if (distance > maxRadius) {
+        nextX = centerX + (dx / distance) * maxRadius;
+        nextY = centerY + (dy / distance) * maxRadius;
+      }
+      current.x = nextX;
+      current.y = nextY;
     }
   }
   nodes.forEach((node, index) => {
@@ -2121,7 +2117,6 @@ function cloudLayout(nodes: GraphData["nodes"], edges: GraphData["edges"]): Map<
   });
   return points;
 }
-
 function ProjectFilterPicker({
   projects,
   selected,
@@ -2262,6 +2257,11 @@ function CloudTab({ data }: { data: DashboardData }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 700, y: 400 });
+  const graphSvgRef = useRef<SVGSVGElement>(null);
+  const viewRef = useRef({ zoom, pan });
+  viewRef.current = { zoom, pan };
+  const dragRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
   const [showTasks, setShowTasks] = useState(false);
   const [showSkills, setShowSkills] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
@@ -2324,6 +2324,31 @@ function CloudTab({ data }: { data: DashboardData }) {
     rawEdges.filter((edge) => visibleNodeIds.has(edge.source) && visibleNodeIds.has(edge.target))
   ), [rawEdges, visibleNodeIds]);
   const positions = useMemo(() => cloudLayout(visibleNodes, visibleEdges), [visibleNodes, visibleEdges]);
+
+  useEffect(() => {
+    const svg = graphSvgRef.current;
+    if (!svg) return;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const localX = (event.clientX - rect.left) / rect.width;
+      const localY = (event.clientY - rect.top) / rect.height;
+      const current = viewRef.current;
+      const nextZoom = Math.min(3, Math.max(0.35, current.zoom * Math.exp(-event.deltaY * 0.0015)));
+      if (Math.abs(nextZoom - current.zoom) < 0.0001) return;
+      const worldX = current.pan.x + (localX - 0.5) * (1400 / current.zoom);
+      const worldY = current.pan.y + (localY - 0.5) * (800 / current.zoom);
+      setZoom(nextZoom);
+      setPan({
+        x: worldX - (localX - 0.5) * (1400 / nextZoom),
+        y: worldY - (localY - 0.5) * (800 / nextZoom),
+      });
+    };
+    svg.addEventListener("wheel", onWheel, { passive: false });
+    return () => svg.removeEventListener("wheel", onWheel);
+  }, [graph, visibleNodes.length]);
+
 
   const stats = (graph?.stats ?? {}) as Record<string, unknown>;
   const memoryStats = (stats.memory ?? {}) as {
@@ -2402,14 +2427,14 @@ function CloudTab({ data }: { data: DashboardData }) {
 
   const viewWidth = 1400 / zoom;
   const viewHeight = 800 / zoom;
-  const viewX = (1400 - viewWidth) / 2;
-  const viewY = (800 - viewHeight) / 2;
+  const viewX = pan.x - viewWidth / 2;
+  const viewY = pan.y - viewHeight / 2;
 
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-          <h3 className="mr-1 text-sm font-semibold tracking-tight text-foreground">Карта знаний</h3>
+          <h3 className="mr-1 text-sm font-semibold tracking-tight text-foreground">Граф знаний</h3>
           <span className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-card/60 px-2.5 py-1">
             <Icon name="Brain" className="size-3 text-sky-500" aria-hidden />
             память <strong className="font-semibold tabular-nums text-foreground">{formatNumber(memoryStats.active ?? 0)}</strong>
@@ -2435,13 +2460,11 @@ function CloudTab({ data }: { data: DashboardData }) {
         </div>
       </div>
 
-      <section className="relative overflow-hidden rounded-2xl border border-slate-800/80 bg-[#0b0f19] shadow-2xl shadow-black/20">
-        <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_25%_20%,rgba(56,189,248,0.12),transparent_45%),radial-gradient(ellipse_at_75%_75%,rgba(168,85,247,0.10),transparent_45%)]" aria-hidden />
-        <div className="pointer-events-none absolute inset-0 opacity-[0.35] [background-image:radial-gradient(circle_at_1px_1px,rgba(148,163,184,0.18)_1px,transparent_0)] [background-size:26px_26px]" aria-hidden />
+      <section className="relative overflow-hidden rounded-lg border border-[#2d2d2d] bg-[#1e1e1e] shadow-lg shadow-black/25">
 
         <div className="relative flex h-[calc(100vh-250px)] min-h-[580px] w-full flex-col">
           <div className="pointer-events-none absolute inset-x-3 top-3 z-20 flex flex-wrap items-start justify-between gap-2">
-            <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-2 rounded-xl border border-white/10 bg-slate-950/80 p-1.5 shadow-2xl shadow-black/40 backdrop-blur-md">
+            <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border border-[#343434] bg-[#252526]/95 p-1 shadow-lg shadow-black/30 backdrop-blur-sm">
               <form
                 className="flex items-center"
                 onSubmit={(event) => {
@@ -2455,8 +2478,8 @@ function CloudTab({ data }: { data: DashboardData }) {
                     value={filters.search}
                     onChange={(event) => setFilters({ ...filters, search: event.target.value })}
                     placeholder="Найти узел…"
-                    aria-label="Поиск в облаке"
-                    className="h-9 w-52 border-white/15 bg-slate-900/80 pl-8 text-xs text-slate-100 placeholder:text-slate-500"
+                    aria-label="Поиск в графе"
+                    className="h-8 w-52 border-[#3a3a3a] bg-[#1e1e1e] pl-8 text-xs text-[#d6d6d6] placeholder:text-[#777] focus-visible:ring-[#5a5a5a]"
                   />
                 </div>
               </form>
@@ -2571,7 +2594,7 @@ function CloudTab({ data }: { data: DashboardData }) {
           {error ? (
             <div role="alert" className="absolute inset-x-4 top-16 z-20 rounded-xl border border-red-400/30 bg-red-950/70 px-3 py-2 text-xs text-red-200 backdrop-blur">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span>Не удалось загрузить облако: {error}</span>
+                <span>Не удалось загрузить граф: {error}</span>
                 <Button size="sm" variant="outline" onClick={() => load(filters)}>Повторить</Button>
               </div>
             </div>
@@ -2580,17 +2603,17 @@ function CloudTab({ data }: { data: DashboardData }) {
           {loading && !graph ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 text-sm text-slate-400" aria-busy="true">
               <Icon name="Loader" className="size-5 motion-safe:animate-spin" aria-hidden />
-              Собираем облако памяти…
+              Собираем граф памяти…
             </div>
           ) : null}
 
           {!loading && !error && graph && visibleNodes.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-12 text-center text-slate-300">
               <span className="inline-flex size-12 items-center justify-center rounded-2xl border border-white/10 bg-white/5 text-slate-400">
-                <Icon name="Cloud" className="size-5" aria-hidden />
+                <Icon name="Workflow" className="size-5" aria-hidden />
               </span>
               <div className="max-w-sm space-y-1">
-                <div className="text-sm font-medium text-slate-100">Облако пустое</div>
+                <div className="text-sm font-medium text-slate-100">Граф пустой</div>
                 <p className="text-xs text-slate-400">По выбранным фильтрам узлов нет. Сбросьте фильтры или включите задачи.</p>
               </div>
               {hasFilters ? <Button size="sm" variant="outline" onClick={resetFilters}>Сбросить фильтры</Button> : null}
@@ -2599,11 +2622,47 @@ function CloudTab({ data }: { data: DashboardData }) {
 
           {graph && visibleNodes.length > 0 ? (
             <svg
+              ref={graphSvgRef}
               viewBox={`${viewX} ${viewY} ${viewWidth} ${viewHeight}`}
-              className="h-full w-full touch-manipulation select-none"
+              className="h-full w-full cursor-grab touch-manipulation select-none active:cursor-grabbing"
               role="img"
-              aria-label="Облако памяти AKS"
+              aria-label="Граф памяти AKS"
               onMouseLeave={() => setHoveredId(null)}
+              onPointerDown={(event) => {
+                if (event.button !== 0) return;
+                if ((event.target as Element).closest?.("[data-node-id]")) return;
+                const svg = graphSvgRef.current;
+                if (!svg) return;
+                dragRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+                svg.setPointerCapture(event.pointerId);
+              }}
+              onPointerMove={(event) => {
+                const drag = dragRef.current;
+                if (!drag || drag.pointerId !== event.pointerId) return;
+                const svg = graphSvgRef.current;
+                const rect = svg?.getBoundingClientRect();
+                if (!rect?.width || !rect?.height) return;
+                const dx = event.clientX - drag.x;
+                const dy = event.clientY - drag.y;
+                if (Math.abs(dx) + Math.abs(dy) < 1) return;
+                drag.x = event.clientX;
+                drag.y = event.clientY;
+                const current = viewRef.current;
+                setPan({
+                  x: current.pan.x - (dx / rect.width) * (1400 / current.zoom),
+                  y: current.pan.y - (dy / rect.height) * (800 / current.zoom),
+                });
+              }}
+              onPointerUp={(event) => {
+                if (dragRef.current?.pointerId !== event.pointerId) return;
+                dragRef.current = null;
+                graphSvgRef.current?.releasePointerCapture(event.pointerId);
+              }}
+              onPointerCancel={(event) => {
+                if (dragRef.current?.pointerId !== event.pointerId) return;
+                dragRef.current = null;
+                graphSvgRef.current?.releasePointerCapture(event.pointerId);
+              }}
             >
               <g aria-hidden="true">
                 {visibleEdges.map((edge) => {
@@ -2621,10 +2680,10 @@ function CloudTab({ data }: { data: DashboardData }) {
                       x2={to.x}
                       y2={to.y}
                       stroke={cloudEdgeColor(edge.relation, edge.status)}
-                      strokeWidth={focused ? 1.8 : 0.7}
+                      strokeWidth={focused ? 1.1 : 0.55}
                       strokeDasharray={open ? "4 3" : undefined}
                       strokeLinecap="round"
-                      opacity={dimmed ? 0.04 : focused ? 0.75 : 0.18}
+                      opacity={dimmed ? 0.03 : focused ? 0.65 : 0.24}
                     />
                   );
                 })}
@@ -2633,21 +2692,20 @@ function CloudTab({ data }: { data: DashboardData }) {
                 {visibleNodes.map((node) => {
                   const point = positions.get(node.id);
                   if (!point) return null;
-                  const color = CLOUD_KIND_COLOR[node.kind] ?? "#94a3b8";
                   const degree = degrees.get(node.id) ?? 0;
-                  const radius = Math.min(17, (node.kind === "project" ? 9 : 3.2) + Math.log1p(degree) * 2 + Math.log1p(Math.max(0, Number(node.size) || 1)) * 1.8);
+                  const radius = Math.min(7.5, 2.1 + Math.log1p(degree) * 1.45 + Math.log1p(Math.max(0, Number(node.size) || 1)) * 0.55);
                   const active = selectedId === node.id;
                   const hovered = hoveredId === node.id;
                   const conflict = Boolean(node.flags?.includes("conflict") || node.status === "disputed");
                   const dimmed = Boolean(focusNeighbors && !focusNeighbors.has(node.id));
-                  const showLabel = active || hovered || node.kind === "project" || node.pinned
-                    || visibleNodes.length <= 70 || radius >= 11 || zoom >= 1.35;
+                  const showLabel = active || hovered || (zoom >= 1.6 && degree >= 5);
+                  const faded = node.status === "stale" || node.status === "archived";
                   const common = {
-                    fill: color,
-                    fillOpacity: node.status === "stale" || node.status === "archived" ? 0.35 : 0.92,
-                    stroke: conflict ? "#ef4444" : node.pinned ? "#e2e8f0" : color,
-                    strokeWidth: conflict || node.pinned ? 2 : 1,
-                    strokeDasharray: node.status === "proposed" ? "3 2" : undefined,
+                    fill: active || hovered ? "#ffffff" : conflict ? "#e05b5b" : "#cfcfcf",
+                    fillOpacity: faded ? 0.32 : active || hovered ? 1 : 0.88,
+                    stroke: conflict ? "#e05b5b" : node.pinned ? "#ffffff" : "none",
+                    strokeWidth: conflict || node.pinned ? 1.2 : 0,
+                    strokeDasharray: node.status === "proposed" ? "2 2" : undefined,
                   };
                   return (
                     <g
@@ -2676,26 +2734,25 @@ function CloudTab({ data }: { data: DashboardData }) {
                       onBlur={() => setHoveredId((current) => current === node.id ? null : current)}
                     >
                       <title>{`${node.label}${node.subtitle ? ` — ${node.subtitle}` : ""}`}</title>
-                      <circle r={radius + 8} fill={color} opacity={active ? 0.24 : 0.10} pointerEvents="none" />
                       {active || hovered ? (
-                        <circle r={radius + 5} fill="none" stroke={color} strokeWidth={1.4} opacity={active ? 0.9 : 0.5} pointerEvents="none" />
+                        <circle r={radius + 6} fill="#ffffff" opacity={active ? 0.10 : 0.06} pointerEvents="none" />
                       ) : null}
                       <circle r={radius} {...common} />
-                      {node.pinned ? <circle r={radius + 2.5} fill="none" stroke="#e2e8f0" strokeWidth={0.8} opacity={0.7} pointerEvents="none" /> : null}
+                      {node.pinned ? <circle r={radius + 2.2} fill="none" stroke="#e5e5e5" strokeWidth={0.7} opacity={0.7} pointerEvents="none" /> : null}
                       {showLabel ? (
                         <text
-                          y={radius + 13}
+                          y={radius + 12}
                           textAnchor="middle"
-                          fontSize={active || node.kind === "project" ? 11 : 9.5}
-                          fill="#e2e8f0"
-                          stroke="#0b0f19"
-                          strokeWidth={3}
+                          fontSize={active ? 11.5 : 10}
+                          fill="#e6e6e6"
+                          stroke="#1e1e1e"
+                          strokeWidth={2.5}
                           paintOrder="stroke"
-                          opacity={active || hovered ? 1 : 0.82}
-                          fontWeight={active || node.kind === "project" ? 600 : 400}
+                          opacity={active || hovered ? 1 : 0.85}
+                          fontWeight={active ? 600 : 400}
                           pointerEvents="none"
                         >
-                          {node.label.length > 30 ? `${node.label.slice(0, 29)}…` : node.label}
+                          {node.label.length > 36 ? `${node.label.slice(0, 35)}…` : node.label}
                         </text>
                       ) : null}
                     </g>
@@ -2706,7 +2763,7 @@ function CloudTab({ data }: { data: DashboardData }) {
           ) : null}
 
           {panel ? (
-            <div className="absolute bottom-3 right-3 top-16 z-30 flex w-[min(340px,calc(100%-24px))] flex-col overflow-hidden rounded-xl border border-white/12 bg-slate-950/90 text-slate-100 shadow-2xl shadow-black/50 backdrop-blur-md">
+            <div className="absolute bottom-3 right-3 top-16 z-30 flex w-[min(340px,calc(100%-24px))] flex-col overflow-hidden rounded-lg border border-[#343434] bg-[#252526]/95 text-[#d6d6d6] shadow-2xl shadow-black/50 backdrop-blur-md">
               <div className="flex items-center justify-between border-b border-white/10 px-3 py-2">
                 <div className="text-xs font-semibold uppercase tracking-wider text-slate-300">
                   {panel === "metrics" ? "Показатели" : "Детали узла"}
@@ -2846,23 +2903,13 @@ function CloudTab({ data }: { data: DashboardData }) {
             </div>
           ) : null}
 
-          <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex flex-wrap items-end justify-between gap-2">
-            <div className="pointer-events-auto flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-xl border border-white/10 bg-slate-950/75 px-3 py-2 text-[10px] text-slate-300 shadow-xl backdrop-blur-md">
-              {Object.entries(CLOUD_KIND_LABEL).map(([kind, label]) => (
-                <span key={kind} className="inline-flex items-center gap-1.5">
-                  <span className="inline-block size-2 rounded-full" style={{ backgroundColor: CLOUD_KIND_COLOR[kind] }} />
-                  {label}
-                </span>
-              ))}
-              <span className="inline-flex items-center gap-1.5"><span className="inline-block h-0.5 w-3.5 rounded bg-red-400" /> конфликт</span>
-              <span className="inline-flex items-center gap-1.5"><span className="inline-block h-0.5 w-3.5 rounded bg-emerald-400" /> handoff</span>
-              {meta.truncated === true ? <span className="rounded-full border border-amber-400/30 bg-amber-500/15 px-2 py-0.5 text-amber-200">показано не всё</span> : null}
-            </div>
-            <div className="pointer-events-auto flex items-center gap-1 rounded-xl border border-white/10 bg-slate-950/75 p-1 text-slate-200 shadow-xl backdrop-blur-md">
-              <button type="button" aria-label="Отдалить облако" onClick={() => setZoom((value) => Math.max(0.5, Number((value - 0.25).toFixed(2))))} className="inline-flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">−</button>
-              <button type="button" aria-label="Сбросить масштаб" onClick={() => setZoom(1)} className="min-w-11 px-1 text-[11px] tabular-nums text-slate-300 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">{Math.round(zoom * 100)}%</button>
-              <button type="button" aria-label="Приблизить облако" onClick={() => setZoom((value) => Math.min(2, Number((value + 0.25).toFixed(2))))} className="inline-flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">+</button>
-              <button type="button" aria-label="Обновить облако памяти" onClick={() => load(filters)} disabled={loading} className="inline-flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">
+          <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex flex-wrap items-end justify-end gap-2">
+            {meta.truncated === true ? <span className="pointer-events-auto rounded-full border border-amber-400/30 bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-200">показано не всё</span> : null}
+            <div className="pointer-events-auto flex items-center gap-1 rounded-lg border border-[#343434] bg-[#252526]/90 p-1 text-[#c9c9c9] shadow-lg shadow-black/30 backdrop-blur-sm">
+              <button type="button" aria-label="Отдалить граф" onClick={() => setZoom((value) => Math.max(0.35, Number((value / 1.25).toFixed(2))))} className="inline-flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">−</button>
+              <button type="button" aria-label="Сбросить масштаб" onClick={() => { setZoom(1); setPan({ x: 700, y: 400 }); }} className="min-w-11 px-1 text-[11px] tabular-nums text-slate-300 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">{Math.round(zoom * 100)}%</button>
+              <button type="button" aria-label="Приблизить граф" onClick={() => setZoom((value) => Math.min(3, Number((value * 1.25).toFixed(2))))} className="inline-flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">+</button>
+              <button type="button" aria-label="Обновить граф памяти" onClick={() => load(filters)} disabled={loading} className="inline-flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">
                 <Icon name="RefreshCw" className={cn("size-3.5", loading && "motion-safe:animate-spin")} aria-hidden />
               </button>
             </div>
@@ -2958,6 +3005,16 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
   useEffect(() => {
     load();
   }, [load]);
+
+  const syncJobs = status?.jobs ?? [];
+  const latestSyncJob = syncJobs[0];
+  const syncJobPending = latestSyncJob?.status === "queued" || latestSyncJob?.status === "running";
+
+  useEffect(() => {
+    if (!syncJobPending) return;
+    const timer = setInterval(() => { load(); }, 2500);
+    return () => clearInterval(timer);
+  }, [syncJobPending, load]);
 
   useEffect(() => {
     if (!numberingProject.trim()) return;
@@ -3144,6 +3201,16 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
                   };
                   const bindingLinks = links.filter((link) => link.tracker_project_id === binding.id);
                   const syncDirection = binding.direction === "pull" ? "pull" : binding.direction === "both" ? "both" : "push";
+                  const bindingSyncPending = syncJobs.some((job) => {
+                    if (job.status !== "queued" && job.status !== "running") return false;
+                    const jobStats = job.stats && typeof job.stats === "object" && !Array.isArray(job.stats)
+                      ? job.stats as Record<string, unknown>
+                      : null;
+                    const jobProject = typeof jobStats?.project === "string" ? jobStats.project : null;
+                    const jobProjectId = typeof jobStats?.projectId === "string" ? jobStats.projectId : null;
+                    if (!jobProject && !jobProjectId) return true;
+                    return jobProject === binding.project || jobProjectId === binding.project_id;
+                  });
                   return (
                     <div key={binding.id} className="rounded-lg border border-border/70 bg-background/40 p-3">
                       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -3170,7 +3237,7 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
                           variant="outline"
                           size="sm"
                           aria-label={`Sync now ${binding.project ?? binding.id}`}
-                          disabled={busy !== null}
+                          disabled={busy !== null || bindingSyncPending}
                           onClick={() => runAction(
                             `sync:${binding.id}`,
                             () => rpc.call("tracker_sync", {
@@ -3180,7 +3247,7 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
                             () => { load(); },
                           )}
                         >
-                          {busy === `sync:${binding.id}` ? "В очереди…" : "Sync now"}
+                          {busy === `sync:${binding.id}` || bindingSyncPending ? "В очереди…" : "Sync now"}
                         </Button>
                       </div>
                       {bindingLinks.length > 0 ? (
@@ -3207,6 +3274,64 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
                             </span>
                           ))}
                         </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </SectionCard>
+
+          <SectionCard
+            title="Синхронизации"
+            hint="Последние задания tracker-sync. Статус «в очереди» или «выполняется» — ещё не синхронизировано: результат появится после обработки задания."
+          >
+            {syncJobs.length === 0 ? (
+              <EmptyState>Синхронизаций пока нет.</EmptyState>
+            ) : (
+              <div className="space-y-2">
+                {syncJobs.map((job) => {
+                  const stats = job.stats && typeof job.stats === "object" && !Array.isArray(job.stats)
+                    ? job.stats as Record<string, unknown>
+                    : null;
+                  const result = stats?.result && typeof stats.result === "object" && !Array.isArray(stats.result)
+                    ? stats.result as Record<string, unknown>
+                    : null;
+                  const num = (value: unknown) => typeof value === "number" ? value : null;
+                  const counters = result ? [
+                    num(result.done) !== null ? `done ${result.done}` : null,
+                    num(result.failed) !== null ? `failed ${result.failed}` : null,
+                    num(result.dead) !== null ? `dead ${result.dead}` : null,
+                    num(result.imported) !== null ? `imported ${result.imported}` : null,
+                  ].filter(Boolean).join(" · ") : "";
+                  const label = job.status === "queued" ? "в очереди"
+                    : job.status === "running" ? "выполняется"
+                    : job.status === "ok" ? "готово"
+                    : job.status === "error" ? "ошибка"
+                    : job.status;
+                  const tone = job.status === "ok" ? "success"
+                    : job.status === "error" ? "danger"
+                    : job.status === "queued" || job.status === "running" ? "warn"
+                    : "neutral";
+                  return (
+                    <div key={job.id} className="rounded-lg border border-border/70 bg-background/40 p-3">
+                      <div className="flex flex-wrap items-center gap-2 text-sm">
+                        <span className="font-medium">Job #{job.id}</span>
+                        <Badge tone={tone}>{label}</Badge>
+                        {typeof stats?.direction === "string" ? <Badge tone="info">{stats.direction}</Badge> : null}
+                        {typeof stats?.project === "string" ? <span className="text-xs text-muted-foreground">{stats.project}</span> : null}
+                      </div>
+                      {job.status === "ok" ? (
+                        <div className="mt-1 text-xs text-muted-foreground">
+                          {typeof result?.human === "string" && result.human ? result.human : "Синхронизация выполнена"}
+                          {counters ? ` (${counters})` : ""}
+                        </div>
+                      ) : null}
+                      {job.status === "error" && job.error ? (
+                        <div className="mt-1 text-xs text-destructive">Ошибка: {job.error}</div>
+                      ) : null}
+                      {job.status === "queued" || job.status === "running" ? (
+                        <div className="mt-1 text-xs text-muted-foreground">Задание ещё не выполнено, результат появится после обработки.</div>
                       ) : null}
                     </div>
                   );
@@ -3980,7 +4105,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
                   {tab === "integrations" && "Трекеры Jira: аккаунты без секретов, привязки, outbox, конфликты, ссылки и нумерация"}
                   {tab === "prompts" && "Промпты из истории BB: частота, размер, проекты и время"}
                   {tab === "memory" && "Последние записи долговременной памяти"}
-                  {tab === "cloud" && "Живое облако памяти, задач, решений и стратегий: связи, фильтры по проектам и показатели"}
+                  {tab === "cloud" && "Живой граф памяти, задач, решений и стратегий: связи, фильтры по проектам и показатели"}
                   {tab === "skills" && "Реестр навыков AKS и их состояние"}
                   {tab === "context" && "Сколько контекста добавляется агенту и лимиты выборки"}
                   {tab === "settings" && "Живые настройки узла памяти и диагностика"}
@@ -4042,10 +4167,26 @@ function composerProjectId(scope: ComposerScope): string | null {
 
 type PlanAwareComposer = {
   key?: string;
+  experimental_instanceId?: string;
   draft?: { text: string; mentions?: ReadonlyArray<Record<string, any>> };
   replace?: (next: any) => void;
   onSubmitted?: (listener: () => void) => () => void;
+  experimental_setSubmissionData?: (data: Record<string, unknown> | null) => void;
 };
+
+function composerSupportsSubmissionData(composer: unknown): boolean {
+  const api = composer as unknown as PlanAwareComposer | null | undefined;
+  return typeof api?.experimental_setSubmissionData === "function";
+}
+
+function composerIntentId(composer: unknown): string | undefined {
+  const api = composer as unknown as PlanAwareComposer | null | undefined;
+  if (typeof api?.experimental_instanceId === "string" && api.experimental_instanceId.length > 0) {
+    return api.experimental_instanceId;
+  }
+  const key = api?.key;
+  return typeof key === "string" && key.length > 0 ? key : undefined;
+}
 
 // Read-only AKS modes and roles require provider-enforced plan mode, but the
 // user chooses Plan/Build explicitly. AKS only cleans up a leftover /plan
@@ -4099,9 +4240,11 @@ function aksModeDescription(mode: string, role: string | null): string {
   return "Обычный BB-агент: доступна только память AKS, задачи и ворота не создаются";
 }
 
-function modeNotice(mode: AksThreadMode, role: string | null): string {
+function modeNotice(mode: AksThreadMode, role: string | null, forNewThread: boolean): string {
   const label = mode === "worker" ? `worker: ${role ?? DEFAULT_WORKER_ROLE}` : mode;
-  return `Режим треда: ${label}. Изменение применится к следующему сообщению.`;
+  return forNewThread
+    ? `Режим нового треда: ${label}. Применится к первому сообщению.`
+    : `Режим треда: ${label}. Изменение применится к следующему сообщению.`;
 }
 
 function useAksComposerMode(): { mode: string; role: string | null } {
@@ -4109,6 +4252,10 @@ function useAksComposerMode(): { mode: string; role: string | null } {
   const rpc = useRpc<typeof rpcContract>();
   const scope = composer.scope;
   const threadId = composerThreadId(scope);
+  const projectId = composerProjectId(scope);
+  const isNewThread = scope.kind === "new-thread";
+  const intentId = composerIntentId(composer);
+  const pendingModeSupported = composerSupportsSubmissionData(composer);
   const [mode, setMode] = useState<string>("off");
   const [role, setRole] = useState<string | null>(null);
 
@@ -4120,11 +4267,19 @@ function useAksComposerMode(): { mode: string; role: string | null } {
       }, () => { /* mode indicator is best effort */ });
       return;
     }
-    // A new-thread composer has no mode yet: ordinary threads stay off and the
-    // mode is chosen explicitly after the thread exists.
+    if (isNewThread && projectId && intentId && pendingModeSupported) {
+      rpc.call("aks_thread_pending_state", { projectId, intentId }).then((pending) => {
+        setMode(pending.mode);
+        setRole(pending.role);
+      }, () => {
+        setMode("off");
+        setRole(null);
+      });
+      return;
+    }
     setMode("off");
     setRole(null);
-  }, [rpc, threadId]);
+  }, [intentId, isNewThread, pendingModeSupported, projectId, rpc, threadId]);
 
   useEffect(() => {
     load();
@@ -4134,6 +4289,37 @@ function useAksComposerMode(): { mode: string; role: string | null } {
   useEffect(() => {
     if (!needsPlan) removePlanMention(composer);
   }, [composer, needsPlan]);
+
+  useEffect(() => {
+    const api = composer as unknown as PlanAwareComposer;
+    if (typeof api.experimental_setSubmissionData !== "function") return;
+    if (isNewThread && projectId && intentId && mode !== "off") {
+      api.experimental_setSubmissionData({ intentId });
+    } else {
+      api.experimental_setSubmissionData(null);
+    }
+  }, [composer, intentId, isNewThread, mode, projectId]);
+
+  useEffect(() => {
+    if (!isNewThread || !projectId || !intentId || !pendingModeSupported) return;
+    const api = composer as unknown as PlanAwareComposer;
+    if (typeof api.onSubmitted !== "function") return;
+    return api.onSubmitted((event?: { pluginSubmission?: { pluginId?: string; data?: unknown } }) => {
+      const submission = event?.pluginSubmission;
+      if (!submission || submission.pluginId !== "aks") return;
+      const data = submission.data && typeof submission.data === "object" && !Array.isArray(submission.data)
+        ? submission.data as Record<string, unknown>
+        : null;
+      if (data?.intentId !== intentId) return;
+      setMode("off");
+      setRole(null);
+      void rpc.call("aks_thread_pending_mode", {
+        projectId,
+        mode: "off",
+        intentId,
+      }).catch(() => { /* clearing a spent pending mode is best effort */ });
+    });
+  }, [composer, intentId, isNewThread, pendingModeSupported, projectId, rpc]);
 
   useRealtime("aks-thread-state", () => {
     load();
@@ -4230,7 +4416,11 @@ function AksPanel() {
   const scope = composer.scope;
   const threadId = composerThreadId(scope);
   const projectId = composerProjectId(scope);
+  const intentId = composerIntentId(composer);
+  const isNewThread = !threadId;
+  const pendingModeSupported = composerSupportsSubmissionData(composer);
   const [state, setState] = useState<ThreadState | null>(null);
+  const [pending, setPending] = useState<PendingThreadModeState | null>(null);
   const [projectState, setProjectState] = useState<ProjectState | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -4279,28 +4469,59 @@ function AksPanel() {
     }
     if (projectId) {
       setLoading(true);
-      rpc.call("project_state", { projectId }).then((next) => {
-        setProjectState(next);
-      }, (cause: unknown) => {
-        setError(errorMessage(cause));
+      if (!pendingModeSupported) {
+        setPending(null);
+        rpc.call("project_state", { projectId }).then((next) => {
+          setProjectState(next);
+        }, (cause: unknown) => {
+          setError(errorMessage(cause));
+        }).finally(() => setLoading(false));
+        return;
+      }
+      void Promise.allSettled([
+        rpc.call("project_state", { projectId }),
+        rpc.call("aks_thread_pending_state", {
+          projectId,
+          ...(intentId ? { intentId } : {}),
+        }),
+      ]).then(([projectResult, pendingResult]) => {
+        if (projectResult.status === "fulfilled") {
+          setProjectState(projectResult.value);
+        } else {
+          setError(errorMessage(projectResult.reason));
+        }
+        setPending(pendingResult.status === "fulfilled"
+          ? pendingResult.value
+          : { projectId, mode: "off", role: null, updatedAt: null });
       }).finally(() => setLoading(false));
       return;
     }
     setLoading(false);
-  }, [projectId, rpc, threadId]);
+  }, [intentId, pendingModeSupported, projectId, rpc, threadId]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
   useRealtime("aks-thread-state", () => {
-    if (threadId) void load();
+    if (threadId) {
+      void load();
+      return;
+    }
+    if (projectId && pendingModeSupported) {
+      rpc.call("aks_thread_pending_state", {
+        projectId,
+        ...(intentId ? { intentId } : {}),
+      }).then((next) => {
+        setPending(next);
+      }, () => { /* pending mode is best effort */ });
+    }
   });
 
   const currentMode: AksThreadMode = threadId
     ? ((state?.mode as AksThreadMode | undefined) ?? "off")
-    : "off";
-  const currentRole = threadId ? (state?.role ?? null) : null;
+    : ((pending?.mode as AksThreadMode | undefined) ?? "off");
+  const currentRole = threadId ? (state?.role ?? null) : (pending?.role ?? null);
   const active = currentMode !== "off";
 
   const applyMode = (mode: AksThreadMode, role?: WorkerRoleOption) => {
@@ -4312,24 +4533,43 @@ function AksPanel() {
     const workerRole = mode === "worker"
       ? (role ?? (currentRole as WorkerRoleOption | null) ?? DEFAULT_WORKER_ROLE)
       : undefined;
-    if (!threadId) {
+    if (!threadId && !pendingModeSupported) {
       setBusy(false);
-      setError("Режим AKS выбирается после создания треда: создайте тред, затем откройте панель AKS в нём.");
+      setError("Выбор режима AKS до создания треда недоступен в этой версии BB: создайте тред и выберите режим в панели AKS треда.");
+      return;
+    }
+    if (!threadId && !projectId) {
+      setBusy(false);
+      setError("Не выбран проект для нового треда");
       return;
     }
     const run = async () => {
       try {
-        const result = await rpc.call("aks_thread_mode", {
-          threadId,
-          mode,
-          ...(workerRole ? { role: workerRole } : {}),
-        });
-        setState(result.state);
+        if (threadId) {
+          const result = await rpc.call("aks_thread_mode", {
+            threadId,
+            mode,
+            ...(workerRole ? { role: workerRole } : {}),
+          });
+          setState(result.state);
+        } else if (projectId) {
+          const result = await rpc.call("aks_thread_pending_mode", {
+            projectId,
+            mode,
+            ...(workerRole ? { role: workerRole } : {}),
+            ...(intentId ? { intentId } : {}),
+          });
+          setPending(result.state);
+          const api = composer as unknown as PlanAwareComposer;
+          if (intentId && pendingModeSupported) {
+            api.experimental_setSubmissionData?.(mode === "off" ? null : { intentId });
+          }
+        }
         const effectiveRole = mode === "worker" ? (workerRole ?? currentRole) : null;
         const needsPlan = modeNeedsPlan(mode, effectiveRole);
         if (!needsPlan) removePlanMention(composer);
         const readOnlyHint = needsPlan ? " Режим read-only: включите Plan в composer." : "";
-        setNotice(`${modeNotice(mode, workerRole ? workerRole : currentRole)}${readOnlyHint}`);
+        setNotice(`${modeNotice(mode, workerRole ? workerRole : currentRole, isNewThread)}${readOnlyHint}`);
       } catch (cause) {
         setError(errorMessage(cause));
       } finally {
@@ -4434,7 +4674,9 @@ function AksPanel() {
           <p className="mt-1 text-xs text-muted-foreground">
             {threadId
               ? aksModeDescription(currentMode, currentRole)
-              : "Новый тред стартует как обычный BB-агент (off). Режим AKS выбирается после создания треда; проект можно проверить и внедрить заранее."}
+              : pendingModeSupported
+                ? "Режим AKS нового треда. Выбранный режим применится к первому сообщению; проект можно проверить и внедрить заранее."
+                : "Выбор режима AKS до создания треда недоступен в этой версии BB: новый тред стартует как обычный BB-агент (off)."}
           </p>
         </div>
         <Button variant="ghost" size="sm" onClick={() => composer.experimental_closePopup()}>
@@ -4456,14 +4698,22 @@ function AksPanel() {
       <section className="rounded-lg border border-border/70 bg-background/40 p-3" aria-label="Режим AKS">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            Режим треда
+            {threadId ? "Режим треда" : "Режим нового треда"}
           </span>
           <Badge tone={currentMode === "worker" ? "warn" : active ? "success" : "neutral"}>
             {currentMode === "worker" && currentRole ? `worker: ${currentRole}` : currentMode}
           </Badge>
         </div>
-        {threadId ? (
-          <>
+        {!threadId && !pendingModeSupported ? (
+          <div
+            role="status"
+            data-aks-pending-unavailable=""
+            className="mt-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-700 dark:text-amber-300"
+          >
+            Выбор режима AKS до создания треда недоступен в этой версии BB: новый тред стартует как off. Создайте тред и выберите режим в панели AKS этого треда.
+          </div>
+        ) : (
+        <>
             <div className="mt-2 grid grid-cols-2 gap-1 sm:grid-cols-3" role="group" aria-label="Выбор режима AKS">
               <Button
                 type="button"
@@ -4599,22 +4849,29 @@ function AksPanel() {
                 ) : null}
               </div>
             </div>
-            {loading && !state ? (
+            {loading && (threadId ? !state : !pending) ? (
               <p className="mt-1 text-xs text-muted-foreground">Загрузка состояния…</p>
             ) : null}
             <p className="mt-1 text-xs text-muted-foreground">
-              {aksModeDescription(currentMode, currentRole)}
+              {threadId
+                ? aksModeDescription(currentMode, currentRole)
+                : currentMode === "off"
+                  ? "Новый тред стартует как обычный BB-агент (off): только память AKS. Выберите strategist, orchestrator или worker, чтобы работать по циклу AKS."
+                  : currentMode === "worker"
+                    ? `Новый тред стартует как worker (${currentRole ?? DEFAULT_WORKER_ROLE}): только инструменты и обязанности роли, без оркестрации.`
+                    : `Новый тред стартует в режиме ${currentMode}: ${aksModeDescription(currentMode, currentRole)}`}
             </p>
-            {state?.mode === "worker" ? (
+            {!threadId && currentMode !== "off" ? (
+              <p className="mt-1 text-xs text-muted-foreground">
+                Применится к первому сообщению нового треда и сохранится в его metadata.
+              </p>
+            ) : null}
+            {threadId && state?.mode === "worker" ? (
               <p className="mt-1 text-xs text-muted-foreground">
                 Режим worker обычно задаёт оркестратор через aks_spawn_worker; смена режима здесь изменит metadata треда.
               </p>
             ) : null}
-          </>
-        ) : (
-          <p className="mt-2 text-xs text-muted-foreground">
-            Режим AKS выбирается после создания треда: новый тред стартует как обычный BB-агент (off), затем выберите strategist, orchestrator или worker в панели AKS этого треда.
-          </p>
+        </>
         )}
       </section>
 

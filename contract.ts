@@ -15,7 +15,7 @@ const knowledgeRequest = z.object({
     "cycle_start", "cycle_close", "cycle_list", "cycle_get", "cycle_status",
     "decision_create", "decision_list", "decision_resolve", "decision_reopen",
     "tracker_status", "tracker_conflicts", "tracker_sync", "tracker_resolve",
-    "tracker_bind", "tracker_account_add", "tracker_test",
+    "tracker_bind", "tracker_account_add", "tracker_test", "tracker_sync_worker",
     "numbering_get", "numbering_set",
   ]),
   input: z.record(z.string(), z.unknown()).optional(),

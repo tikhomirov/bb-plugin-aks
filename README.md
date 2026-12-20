@@ -35,6 +35,10 @@ bb plugin install . --yes
 
 Requires BB 0.52+, Plugin SDK 0.6.255+ and Node.js 22+ on the memory host.
 
+## Version boundary
+
+The vendored AKS core in this plugin is `tikhomirov/aks@8e671740742f24dc200ed1b2e161d47cf7338691` (see `source` in `vendor/aks-core.json`); BB exposes only Jira tracker sync. GitHub Issues and Confluence sync are standalone AKS CLI features and are not included in the BB plugin.
+
 ## Quick start
 
 1. Open **AKS Memory** in the BB sidebar.
@@ -44,13 +48,13 @@ Requires BB 0.52+, Plugin SDK 0.6.255+ and Node.js 22+ on the memory host.
 
 ## What you get
 
-- **Memory** — on-demand SQLite memory with `global` / `domain` / `project` / `task` / `agent` scopes, FTS5 history, cloud graph and optional semantic search.
+- **Memory** — on-demand SQLite memory with `global` / `domain` / `project` / `task` / `agent` scopes, FTS5 history, knowledge graph and optional semantic search.
 - **Tasks and quality** — Jira-style `ABC-N` tasks, `.ai/quality.yml` criteria, DoR / TDD / DoD gates, real `aks_task_run` evidence, reports, scores and independent verification.
 - **BB workers** — the orchestrator and strategist delegate work to child BB threads (`planner`, `test-writer`, `implementer`, `verifier`, `researcher`) through `aks_spawn_worker`. They operate on memory, task data and worker reports, never ask to leave Plan mode and never do the work themselves. Spawn attempts are durable, wait for `task_assign`, collapse parallel retries and recover unknown outcomes without duplicates.
 - **Strategy and cycles** — strategies, plans, hypothesis-driven development cycles with a stop rule and blocking decisions.
 - **Skills** — global skills are human-managed; project skills are real files in `.agents/skills`; drafts stay inactive until promoted.
-- **Tracker integrations** — Jira/Confluence accounts with write-only tokens stored on the memory host, queue-only sync, conflict resolution and project numbering in the **Integrations** tab.
-- **BB-native dashboard** — Overview, Projects, Tasks, Prompts, Memory, Cloud, Skills, Context, Strategy, Integrations and Settings, plus project binding reconciliation, live context and an optional BB Tasks mirror.
+- **Tracker integrations** — Jira/Confluence accounts with write-only tokens stored on the memory host, background-worker tracker sync (queued jobs are executed on the same host and their result is shown in the **Integrations** tab), conflict resolution and project numbering.
+- **BB-native dashboard** — Overview, Projects, Tasks, Prompts, Memory, Graph, Skills, Context, Strategy, Integrations and Settings, plus project binding reconciliation, live context and an optional BB Tasks mirror.
 - **Read-only Plan mode** — read-only modes and roles require provider-enforced Plan. OpenCode enters Plan automatically on dispatch when needed; slash-command providers ask you to enable Plan or switch mode.
 
 ## Modes
