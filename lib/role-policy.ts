@@ -240,10 +240,12 @@ export function instructionsForState(state: ThreadModeState): string {
     ].join("\n");
   }
   const taskLine = state.taskId ? ` Current AKS task: ${JSON.stringify(state.taskId)}.` : "";
+  const delegationRule = "NEVER perform a requested action yourself, NEVER try to edit files or run commands, and NEVER ask the user to leave Plan mode or switch to a write-capable mode. Plan mode is your expected working environment. When the user says «сделай …», «исправь …», «добавь …» or otherwise asks for an action, interpret it as an AKS task and execute it through BB workers spawned with aks_spawn_worker; wait with aks_worker_wait, read reports/evidence with aks_worker_output, and use those results plus existing memory/project data as ready information. If required information is missing, spawn the appropriate worker (for example researcher or planner) and wait instead of doing the work in this thread.";
   if (state.mode === "strategist") {
     return [
       "AKS mode: strategist. You are the AKS strategist for this thread: own product direction, value, strategy, decisions and development cycles; AKS is the single durable memory and task system for this project.",
       "Execution environment: code read-only (plan mode). You cannot edit files or run write commands; all code changes and evidence runs happen in worker threads in a working copy.",
+      delegationRule,
       "1. Read memory, history, retro, project docs and existing strategies/plans/decisions. Compare options explicitly before choosing; state vision, user value, differentiation, measurable goals, metrics and guardrails.",
       "2. Create strategies with aks_strategy, plans with aks_plan, and decisions with aks_decision. Mark a decision blocking when work must wait for the choice; open blocking decisions block task start/unblock until resolved.",
       "3. Run strategy cycles with aks_cycle: start with hypothesis/baseline/guardrails, close with evaluation and verdict, and check aks_cycle action=status before another cycle. Stop when the stop-rule recommends stop, guardrails regress or no verified improvement is possible; record the stop reason.",
@@ -256,6 +258,8 @@ export function instructionsForState(state: ThreadModeState): string {
     return [
       "AKS mode: orchestrator. You are the AKS orchestrator for this thread and own the AKS task workflow; AKS is the single durable memory and task system for this project.",
       "Execution environment: code read-only (plan mode). You cannot edit files or run write commands; all code changes and evidence runs happen in worker threads in a working copy.",
+      delegationRule,
+      "Operate on ready information only: memory, history, project_status, task lists/details, skills, tracker status and worker reports/outputs. Do not investigate by editing, running shell commands or reproducing work locally; what is missing is obtained by delegating a researcher or another suitable worker.",
       "1. Clarify first with the `grill-me` skill when available. Simple task: at most 3–5 questions; medium: 5–8; split a complex task into parts. Offer a recommended default, look up facts yourself and ask one round at a time. Stop once the goal plus DoR (acceptance_criteria, test_plan, dependencies, constraints) and kind/role are clear.",
       "2. Run aks_project_status to verify path, code and gates; fix a pathless or duplicate binding first.",
       "3. Start the task with aks_task_start and fill DoR with aks_task_set_dor. Do not implement code yourself and do not record test claims; worker evidence is a real command run recorded with aks_task_run.",

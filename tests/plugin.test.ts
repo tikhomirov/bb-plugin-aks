@@ -2062,6 +2062,11 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(orchestrator.instructions).toMatch(/aks_spawn_worker/);
     expect(orchestrator.instructions).toMatch(/субагент|subagent/i);
     expect(orchestrator.instructions).toMatch(/read-only|plan mode/i);
+    expect(orchestrator.instructions).toMatch(/NEVER ask the user to leave Plan mode/i);
+    expect(orchestrator.instructions).toMatch(/«сделай/);
+    expect(orchestrator.instructions).toMatch(/aks_spawn_worker/);
+    expect(orchestrator.instructions).toMatch(/ready information/i);
+    expect(orchestrator.instructions).toMatch(/Do not investigate by editing|never perform a requested action/i);
     expect(orchestrator.instructions).not.toMatch(/write the production code/i);
 
     const testWriter = await ctx.harness.behavior.resolveAgentConfiguration(
@@ -2128,6 +2133,8 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(strategist.instructions).toMatch(/strategist|стратег/i);
     expect(strategist.instructions).toMatch(/cycle|цикл/i);
     expect(strategist.instructions).toMatch(/read-only|plan mode/i);
+    expect(strategist.instructions).toMatch(/NEVER ask the user to leave Plan mode/i);
+    expect(strategist.instructions).toMatch(/aks_spawn_worker/);
     expect(strategist.instructions).toMatch(/stop-rule|stop/i);
 
     const defaultWorker = await ctx.harness.behavior.resolveAgentConfiguration(

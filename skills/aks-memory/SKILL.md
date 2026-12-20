@@ -44,7 +44,13 @@ AKS is opt-in per BB thread:
   write-capable mode removes a leftover `/plan` mention and resets an OpenCode
   plan session. It never edits files, runs write shell commands or records test evidence; code
   changes and real RED/GREEN evidence runs (`aks_task_run`) happen only in
-  workers.
+  workers. When the user says «сделай …», «исправь …», «добавь …» or asks for
+  any other action, the orchestrator must not do it itself and must not ask the
+  user to leave Plan mode or switch modes: it turns the request into an AKS
+  task and delegates execution to BB workers via `aks_spawn_worker`. It
+  operates on ready information (memory, history, project/task state, worker
+  reports/evidence); if facts are missing it spawns a researcher/planner worker
+  instead of investigating or performing the action in the orchestrator thread.
 - **worker**: a child BB thread created by the orchestrator via
   `aks_spawn_worker`, or a new thread explicitly started in worker mode from
   the AKS panel, with roles `planner`, `test-writer`, `implementer`,
@@ -167,6 +173,14 @@ task cycle:
    test-writer → implementer → verifier.
 
 ## Full task cycle in BB (orchestrator)
+
+**Delegation rule:** an orchestrator never executes a user action request
+literally, never asks to exit Plan mode and never runs code or shell itself.
+A request like «сделай то-то» is converted into a task and assigned to BB
+worker threads (`aks_spawn_worker`); the orchestrator only consumes ready
+memory, project/task data and worker reports, decides next steps, verifies
+evidence and closes tasks. Missing facts are delegated to a researcher or
+planner worker.
 
 1. **Clarify with `grill-me`** (when the skill is available; otherwise ask the
    same minimum yourself). Do not interrogate the user: a simple task needs at
