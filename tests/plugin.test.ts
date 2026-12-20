@@ -1360,6 +1360,7 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
       aksProjectId: "p_main",
       bbProjectId: "proj_dup",
       code: "MAN",
+      hostId: "host_primary",
     });
     expect(state.project.duplicates).toEqual([]);
 

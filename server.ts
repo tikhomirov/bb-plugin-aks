@@ -616,6 +616,8 @@ export const projectStateSchema = z.object({
   aksProjectId: z.string().nullable().optional(),
   code: z.string().nullable().optional(),
   path: z.string().nullable().optional(),
+  /** Host that owns the BB project source path, for opening live files. */
+  hostId: z.string().nullable().optional(),
   /** BB project bound to this AKS project, when known. */
   bbProjectId: z.string().optional(),
   duplicates: z.array(z.object({
@@ -1108,10 +1110,10 @@ function normalizePath(value: unknown): string | null {
   return trimmed || null;
 }
 
-function firstProjectSourcePath(project: unknown): string | null {
+function firstProjectSourceInfo(project: unknown): { path: string | null; hostId: string | null } {
   const sources = (project as { sources?: unknown } | null)?.sources;
-  if (!Array.isArray(sources)) return null;
-  const paths: Array<{ path: string; isDefault: boolean }> = [];
+  if (!Array.isArray(sources)) return { path: null, hostId: null };
+  const entries: Array<{ path: string; hostId: string | null; isDefault: boolean }> = [];
   for (const source of sources) {
     const raw = typeof source === "string"
       ? source
@@ -1120,13 +1122,24 @@ function firstProjectSourcePath(project: unknown): string | null {
         : null;
     const normalized = normalizePath(raw);
     if (normalized) {
-      paths.push({
+      const hostId = source && typeof source === "object" && "hostId" in source
+        && typeof (source as { hostId?: unknown }).hostId === "string"
+        && (source as { hostId: string }).hostId.trim()
+        ? (source as { hostId: string }).hostId.trim()
+        : null;
+      entries.push({
         path: normalized,
+        hostId,
         isDefault: Boolean(source && typeof source === "object" && (source as { isDefault?: unknown }).isDefault),
       });
     }
   }
-  return (paths.find((item) => item.isDefault) ?? paths[0])?.path ?? null;
+  const chosen = entries.find((item) => item.isDefault) ?? entries[0];
+  return { path: chosen?.path ?? null, hostId: chosen?.hostId ?? null };
+}
+
+function firstProjectSourcePath(project: unknown): string | null {
+  return firstProjectSourceInfo(project).path;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -1831,6 +1844,7 @@ export default async function plugin(bb: BbPluginApi) {
     id: string;
     name: string;
     path?: string;
+    hostId?: string;
     remote?: string;
     code?: string;
     domains?: string[];
@@ -1846,10 +1860,19 @@ export default async function plugin(bb: BbPluginApi) {
       remote?: string;
       sources?: unknown;
     };
+    const source = firstProjectSourceInfo(project);
+    let hostId = source.hostId ?? undefined;
+    if (!hostId) {
+      try {
+        const config = await bb.sdk.system.config() as { primaryHostId?: string | null };
+        hostId = config.primaryHostId ?? undefined;
+      } catch { /* fall back to the server primary host */ }
+    }
     const base: BbProjectContext = {
       id: projectId,
       name: project.name || projectId,
-      path: firstProjectSourcePath(project) ?? undefined,
+      path: source.path ?? undefined,
+      hostId,
       remote: typeof project.gitRemoteUrl === "string" && project.gitRemoteUrl.trim()
         ? project.gitRemoteUrl.trim()
         : typeof project.remote === "string" && project.remote.trim()
@@ -3205,13 +3228,14 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function buildProjectState(projectId: string, threadId?: string | null, signal?: AbortSignal): Promise<ProjectState> {
-    let project: ProjectState = { id: projectId, name: projectId, path: null };
+    let project: ProjectState = { id: projectId, name: projectId, path: null, hostId: null };
     try {
       const contextProject = await bbProjectContext(projectId);
       project = {
         id: projectId,
         name: contextProject.name,
         path: contextProject.path ?? null,
+        hostId: contextProject.hostId ?? null,
       };
     } catch { /* project lookup is best effort */ }
     try {

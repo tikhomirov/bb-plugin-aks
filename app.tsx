@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   definePluginApp,
+  experimental_FileLink as FileLink,
   useComposer,
   useRealtime,
   useRpc,
@@ -96,13 +97,62 @@ const TONE_CLASSES: Record<Tone, string> = {
   violet: "border-violet-500/25 bg-violet-500/10 text-violet-600 dark:text-violet-400",
 };
 
-function Badge({ children, tone = "neutral" }: { children: ReactNode; tone?: Tone }) {
+function Badge({
+  children,
+  tone = "neutral",
+  className,
+}: {
+  children: ReactNode;
+  tone?: Tone;
+  className?: string;
+}) {
   return (
     <span className={cn(
       "inline-flex shrink-0 items-center whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium",
       TONE_CLASSES[tone],
+      className,
     )}>
       {children}
+    </span>
+  );
+}
+
+function HoverTip({
+  label,
+  children,
+  focusable = true,
+  className,
+}: {
+  label: string;
+  children: ReactNode;
+  focusable?: boolean;
+  className?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  return (
+    <span
+      className={cn("relative inline-flex", className)}
+      {...(focusable ? { tabIndex: 0 } : {})}
+      aria-describedby={open ? id : undefined}
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+      onFocus={() => setOpen(true)}
+      onBlur={() => setOpen(false)}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") setOpen(false);
+      }}
+    >
+      {children}
+      {open ? (
+        <span
+          role="tooltip"
+          id={id}
+          className="pointer-events-none absolute left-0 top-full z-50 mt-1.5 w-max max-w-72 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-normal leading-snug text-foreground shadow-md"
+        >
+          {label}
+        </span>
+      ) : null}
     </span>
   );
 }
@@ -4148,6 +4198,17 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
 
 type ComposerScope = ReturnType<typeof useComposer>["scope"];
 type AksThreadMode = "off" | "strategist" | "orchestrator" | "worker";
+
+const GATE_TOOLTIPS = {
+  tdd: "TDD — сначала падающий тест, потом код",
+  dor: "DoR — до старта есть цель, критерии приёмки и план тестов",
+  dod: "DoD — перед закрытием пройдены тесты нужных типов, mutation и статанализ, готов отчёт и есть независимая проверка",
+} as const;
+
+function projectFileTarget(hostId: string | null | undefined, path: string | null | undefined) {
+  if (!hostId || !path) return null;
+  return { kind: "host" as const, hostId, path };
+}
 const WORKER_ROLE_OPTIONS = ["planner", "test-writer", "implementer", "verifier", "researcher"] as const;
 type WorkerRoleOption = (typeof WORKER_ROLE_OPTIONS)[number];
 
@@ -4652,6 +4713,8 @@ function AksPanel() {
   const warnings = quality?.warnings ?? [];
   const gatesReady = Boolean(quality?.hasQualityFile && gates.tdd && gates.dor && gates.dod);
   const adopted = Boolean(quality?.adopted);
+  const projectTarget = projectFileTarget(project?.hostId, project?.path);
+  const qualityTarget = projectFileTarget(project?.hostId, quality?.qualityFile);
 
   return (
     <div className="w-[min(92vw,460px)] space-y-3 p-4 text-sm">
@@ -4882,28 +4945,57 @@ function AksPanel() {
             <>
               <span className="min-w-0 truncate font-medium">{project.name}</span>
               {project.code ? <Badge tone="violet">{project.code}</Badge> : null}
-              {quality?.hasQualityFile ? <Badge tone="info">quality.yml</Badge> : <Badge tone="warn">нет quality.yml</Badge>}
+              {quality?.hasQualityFile ? (
+                qualityTarget ? (
+                  <HoverTip label="Открыть .ai/quality.yml" focusable={false}>
+                    <FileLink
+                      target={qualityTarget}
+                      className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+                    >
+                      <Badge
+                        tone="info"
+                        className="underline decoration-sky-500/40 underline-offset-2 transition-colors hover:bg-sky-500/20"
+                      >
+                        quality.yml
+                      </Badge>
+                    </FileLink>
+                  </HoverTip>
+                ) : (
+                  <Badge tone="info">quality.yml</Badge>
+                )
+              ) : (
+                <Badge tone="warn">нет quality.yml</Badge>
+              )}
             </>
           ) : null}
         </div>
         {project ? (
           <div className="mt-1 space-y-1.5">
-            <div className="truncate font-mono text-[11px] text-muted-foreground" title={project.path ?? undefined}>
-              {project.path ?? project.id}
-            </div>
+            {projectTarget ? (
+              <HoverTip label="Открыть папку проекта" focusable={false} className="flex w-full min-w-0">
+                <FileLink
+                  target={projectTarget}
+                  className="block min-w-0 max-w-full truncate rounded-sm font-mono text-[11px] text-muted-foreground underline decoration-muted-foreground/40 underline-offset-2 transition-colors hover:text-foreground hover:decoration-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+                >
+                  {project.path}
+                </FileLink>
+              </HoverTip>
+            ) : (
+              <div className="truncate font-mono text-[11px] text-muted-foreground" title={project.path ?? undefined}>
+                {project.path ?? project.id}
+              </div>
+            )}
             <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
               <span>Гейты:</span>
-              <Badge tone={gates.tdd ? "success" : "warn"}>TDD {gates.tdd ? "вкл" : "нет"}</Badge>
-              <Badge tone={gates.dor ? "success" : "warn"}>DoR {gates.dor ? "вкл" : "нет"}</Badge>
-              <Badge tone={gates.dod ? "success" : "warn"}>DoD {gates.dod ? "вкл" : "нет"}</Badge>
-            </div>
-            <div className="text-[11px] leading-snug text-muted-foreground">
-              <div>Проверки задач из <span className="font-mono">.ai/quality.yml</span>:</div>
-              <ul className="mt-0.5 list-disc space-y-0.5 pl-4">
-                <li>TDD — сначала падающий тест, потом код</li>
-                <li>DoR — до старта есть цель, критерии приёмки и план тестов</li>
-                <li>DoD — перед закрытием пройдены тесты нужных типов, mutation и статанализ, готов отчёт и есть независимая проверка</li>
-              </ul>
+              <HoverTip label={GATE_TOOLTIPS.tdd}>
+                <Badge tone={gates.tdd ? "success" : "warn"}>TDD {gates.tdd ? "вкл" : "нет"}</Badge>
+              </HoverTip>
+              <HoverTip label={GATE_TOOLTIPS.dor}>
+                <Badge tone={gates.dor ? "success" : "warn"}>DoR {gates.dor ? "вкл" : "нет"}</Badge>
+              </HoverTip>
+              <HoverTip label={GATE_TOOLTIPS.dod}>
+                <Badge tone={gates.dod ? "success" : "warn"}>DoD {gates.dod ? "вкл" : "нет"}</Badge>
+              </HoverTip>
             </div>
             {!gatesReady ? (
               <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">

@@ -903,6 +903,7 @@ describe("AKS Memory page", () => {
         aksProjectId: "p_demo",
         code: "DEM",
         path: "/tmp/demo",
+        hostId: "host_primary",
         quality: {
           hasQualityFile: true,
           qualityFile: "/tmp/demo/.ai/quality.yml",
@@ -983,9 +984,48 @@ describe("AKS Memory page", () => {
     });
     await popupSlot.findByText("Demo BB");
     expect(popupSlot.getByRole("button", { name: "Внедрить AKS в проект" })).toBeTruthy();
-    expect(popupSlot.getByText(/TDD — сначала падающий тест/)).toBeTruthy();
-    expect(popupSlot.getByText(/DoR — до старта есть цель/)).toBeTruthy();
-    expect(popupSlot.getByText(/DoD — перед закрытием пройдены тесты нужных типов/)).toBeTruthy();
+    expect(popupSlot.queryByText(/TDD — сначала падающий тест/)).toBeNull();
+    expect(popupSlot.queryByText(/DoR — до старта есть цель/)).toBeNull();
+    expect(popupSlot.queryByText(/DoD — перед закрытием пройдены тесты нужных типов/)).toBeNull();
+
+    for (const [label, tooltip] of [
+      ["TDD вкл", "TDD — сначала падающий тест, потом код"],
+      ["DoR вкл", "DoR — до старта есть цель, критерии приёмки и план тестов"],
+      ["DoD вкл", "DoD — перед закрытием пройдены тесты нужных типов, mutation и статанализ, готов отчёт и есть независимая проверка"],
+    ] as const) {
+      const trigger = popupSlot.getByText(label).parentElement!;
+      fireEvent.mouseEnter(trigger);
+      expect(popupSlot.getByRole("tooltip").textContent).toBe(tooltip);
+      fireEvent.mouseLeave(trigger);
+      expect(popupSlot.queryByRole("tooltip")).toBeNull();
+    }
+
+    const qualityLink = popupSlot.getByRole("link", { name: "quality.yml" });
+    fireEvent.mouseEnter(qualityLink.parentElement!);
+    expect(popupSlot.getByRole("tooltip").textContent).toBe("Открыть .ai/quality.yml");
+    fireEvent.mouseLeave(qualityLink.parentElement!);
+    fireEvent.click(qualityLink);
+    expect(popupSlot.navigateCalls).toContainEqual({
+      method: "experimental_openFilePreview",
+      options: {
+        target: { kind: "host", hostId: "host_primary", path: "/tmp/demo/.ai/quality.yml" },
+        location: null,
+      },
+    });
+
+    const pathLink = popupSlot.getByRole("link", { name: "/tmp/demo" });
+    fireEvent.mouseEnter(pathLink.parentElement!);
+    expect(popupSlot.getByRole("tooltip").textContent).toBe("Открыть папку проекта");
+    fireEvent.mouseLeave(pathLink.parentElement!);
+    fireEvent.click(pathLink);
+    expect(popupSlot.navigateCalls).toContainEqual({
+      method: "experimental_openFilePreview",
+      options: {
+        target: { kind: "host", hostId: "host_primary", path: "/tmp/demo" },
+        location: null,
+      },
+    });
+
     expect(popupSlot.queryByText("Активные задачи")).toBeNull();
     expect(popupSlot.queryByText("Дочерние worker-треды")).toBeNull();
     expect(popupSlot.queryByText("Исполнитель worker")).toBeNull();
