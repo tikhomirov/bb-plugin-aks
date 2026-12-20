@@ -976,13 +976,21 @@ describe("AKS Memory page", () => {
     }));
     await popupSlot.findByText(/AKS внедрён в проект/);
 
-    fireEvent.click(popupSlot.getByRole("button", { name: "strategist" }));
+    const modeGroup = popupSlot.getByRole("group", { name: "Выбор режима AKS" });
+    expect(modeGroup.className).toContain("grid-cols-2");
+    expect(modeGroup.className).not.toContain("grid-cols-4");
+
+    const orchestratorMenuTrigger = popupSlot.getByRole("button", { name: /^Режим оркестратора/ });
+    expect(orchestratorMenuTrigger.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(orchestratorMenuTrigger);
+    expect(popupSlot.getByRole("menu", { name: "Режим оркестратора" })).toBeTruthy();
+    fireEvent.click(popupSlot.getByRole("menuitemradio", { name: "strategist" }));
     await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
       threadId: "thr_ui",
       mode: "strategist",
     }));
     await popupSlot.findByText(/Режим треда: strategist/);
-    expect(popupSlot.getByRole("button", { name: "strategist" }).getAttribute("aria-pressed")).toBe("true");
+    expect(popupSlot.getByRole("button", { name: "orchestrator" }).getAttribute("aria-pressed")).toBe("true");
 
     fireEvent.click(popupSlot.getByRole("button", { name: "orchestrator" }));
     await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
@@ -1084,7 +1092,7 @@ describe("AKS Memory page", () => {
       rpc: { aks_thread_state: threadState, aks_thread_mode: threadMode },
     });
     try {
-      await slot.findByRole("button", { name: "strategist" });
+      await slot.findByRole("button", { name: "orchestrator" });
       expect(slot.composer.draft.text).toBe("/plan Привет");
 
       fireEvent.click(slot.getByRole("button", { name: "worker" }));
@@ -1098,7 +1106,8 @@ describe("AKS Memory page", () => {
         mention.kind === "command" && mention.name === "plan"
       ))).toBe(false);
 
-      fireEvent.click(slot.getByRole("button", { name: "strategist" }));
+      fireEvent.click(slot.getByRole("button", { name: /^Режим оркестратора/ }));
+      fireEvent.click(slot.getByRole("menuitemradio", { name: "strategist" }));
       await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
         threadId: "thr_plan_ui",
         mode: "strategist",

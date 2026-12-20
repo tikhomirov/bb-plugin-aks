@@ -28,8 +28,9 @@ AKS is opt-in per BB thread:
   and decisions with orchestrator-level task/worker tools, while remaining
   read-only for code in provider-enforced plan mode.
 - **orchestrator**: selected explicitly in the AKS panel (mode buttons
-  `off` / `strategist` / `orchestrator` / `worker`, plus a worker role
-  selector), enabled by `/aks` or «используй AKS», or via `aks_mode_enter`.
+  `off` / `orchestrator ▾` with `orchestrator` and `strategist` in the menu /
+  `worker ▾` with worker roles), enabled by `/aks` or «используй AKS», or via
+  `aks_mode_enter`.
   Only this mode follows the full cycle below. Has memory,
   project/task/skills/retro and worker orchestration tools. The orchestrator
   is read-only for code: its turns must run in provider-enforced plan mode
