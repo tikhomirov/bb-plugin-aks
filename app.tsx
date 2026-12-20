@@ -15,6 +15,9 @@ import type {
   rpcContract,
   SemanticStatus,
   ThreadState,
+  TrackerConflictsData,
+  TrackerNumbering,
+  TrackerStatusData,
 } from "./server";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -27,6 +30,7 @@ type TabId =
   | "projects"
   | "tasks"
   | "strategy"
+  | "integrations"
   | "prompts"
   | "memory"
   | "cloud"
@@ -39,6 +43,7 @@ const TABS: Array<{ id: TabId; label: string; icon: string }> = [
   { id: "projects", label: "Проекты", icon: "Folder" },
   { id: "tasks", label: "Задачи", icon: "ListTodo" },
   { id: "strategy", label: "Стратегия", icon: "Layers" },
+  { id: "integrations", label: "Интеграции", icon: "Network" },
   { id: "prompts", label: "Промпты", icon: "MessageSquare" },
   { id: "memory", label: "Память", icon: "Brain" },
   { id: "cloud", label: "Облако", icon: "Network" },
@@ -2868,6 +2873,665 @@ function CloudTab({ data }: { data: DashboardData }) {
   );
 }
 
+function IntegrationsTab({ data }: { data: DashboardData }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [status, setStatus] = useState<TrackerStatusData | null>(null);
+  const [conflicts, setConflicts] = useState<TrackerConflictsData["conflicts"]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [accountForm, setAccountForm] = useState({
+    id: "",
+    name: "",
+    provider: "jira" as "jira" | "confluence",
+    baseUrl: "",
+    authKind: "pat" as "pat" | "bearer" | "basic" | "oauth",
+    email: "",
+    secretRef: "",
+    token: "",
+  });
+  const [bindForm, setBindForm] = useState({
+    trackerId: "",
+    project: "",
+    externalProjectKey: "",
+    direction: "push" as "push" | "pull" | "both" | "off",
+    importPolicy: "off" as "off" | "backlog" | "active",
+  });
+  type ResolveChoice = "local" | "remote" | "merge";
+  const [resolveDraft, setResolveDraft] = useState<Record<number, { choice: ResolveChoice; note: string }>>({});
+  const [pendingResolve, setPendingResolve] = useState<{ conflictId: number; choice: ResolveChoice; note: string } | null>(null);
+  const [numberingProject, setNumberingProject] = useState("");
+  const [numbering, setNumbering] = useState<TrackerNumbering | null>(null);
+  const [numberingStart, setNumberingStart] = useState("");
+  const [numberingBusy, setNumberingBusy] = useState(false);
+  const [numberingError, setNumberingError] = useState<string | null>(null);
+  const [pendingNumbering, setPendingNumbering] = useState(false);
+
+  const errorText = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
+
+  const loadNumbering = useCallback((project: string) => {
+    const code = project.trim();
+    if (!code) {
+      setNumbering(null);
+      return;
+    }
+    setNumberingBusy(true);
+    setNumberingError(null);
+    rpc.call("numbering_get", { project: code }).then((result) => {
+      setNumbering(result);
+      setNumberingStart(String(result.next_number));
+    }, (cause: unknown) => {
+      setNumbering(null);
+      setNumberingError(errorText(cause));
+    }).finally(() => setNumberingBusy(false));
+  }, [rpc]);
+
+  const load = useCallback(() => {
+    setLoading(true);
+    setLoadError(null);
+    Promise.all([
+      rpc.call("tracker_status", {}),
+      rpc.call("tracker_conflicts", {}),
+    ]).then(([nextStatus, nextConflicts]) => {
+      setStatus(nextStatus);
+      setConflicts(nextConflicts.conflicts);
+      setLoadError(null);
+      setBindForm((form) => ({
+        ...form,
+        trackerId: form.trackerId || nextStatus.accounts?.[0]?.id || "",
+        project: form.project
+          || nextStatus.bindings?.find((binding) => binding.project)?.project
+          || data.projects.find((project) => project.code)?.code
+          || "",
+      }));
+      const firstNumberingProject = nextStatus.bindings?.find((binding) => binding.project)?.project
+        || data.projects.find((project) => project.code)?.code
+        || "";
+      setNumberingProject((current) => current || firstNumberingProject);
+    }, (cause: unknown) => {
+      setLoadError(errorText(cause));
+    }).finally(() => setLoading(false));
+  }, [rpc, data.projects]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  useEffect(() => {
+    if (!numberingProject.trim()) return;
+    loadNumbering(numberingProject);
+  }, [numberingProject, loadNumbering]);
+
+  const runAction = (
+    key: string,
+    action: () => Promise<{ ok: boolean; message: string }>,
+    onSuccess?: () => void | Promise<void>,
+  ) => {
+    setBusy(key);
+    setActionError(null);
+    setNotice(null);
+    void action().then(async (result) => {
+      if (!result.ok) {
+        setActionError(result.message);
+        return;
+      }
+      setNotice(result.message);
+      if (onSuccess) await onSuccess();
+    }, (cause: unknown) => {
+      setActionError(errorText(cause));
+    }).finally(() => {
+      setBusy((current) => current === key ? null : current);
+    });
+  };
+
+  const addAccount = () => {
+    const id = accountForm.id.trim();
+    const baseUrl = accountForm.baseUrl.trim();
+    const name = accountForm.name.trim();
+    const email = accountForm.email.trim();
+    const secretRef = accountForm.secretRef.trim();
+    const token = accountForm.token;
+    const payload = {
+      id,
+      ...(name ? { name } : {}),
+      provider: accountForm.provider,
+      baseUrl,
+      authKind: accountForm.authKind,
+      ...(email ? { email } : {}),
+      ...(secretRef ? { secretRef } : {}),
+      ...(token ? { token } : {}),
+      confirm: true,
+    };
+    runAction("account-add", () => rpc.call("tracker_account_add", payload), () => {
+      setAccountForm((form) => ({ ...form, token: "" }));
+      load();
+    });
+  };
+
+  const bindProject = () => {
+    const trackerId = bindForm.trackerId.trim();
+    const project = bindForm.project.trim();
+    const externalProjectKey = bindForm.externalProjectKey.trim();
+    runAction("bind", () => rpc.call("tracker_bind", {
+      trackerId,
+      project,
+      externalProjectKey,
+      direction: bindForm.direction,
+      importPolicy: bindForm.importPolicy,
+      confirm: true,
+    }), () => {
+      load();
+    });
+  };
+
+  const resolveConflict = (pending: { conflictId: number; choice: ResolveChoice; note: string }) => {
+    const note = pending.note.trim();
+    runAction(`resolve:${pending.conflictId}`, () => rpc.call("tracker_resolve", {
+      conflictId: pending.conflictId,
+      choice: pending.choice,
+      ...(note ? { note } : {}),
+      confirm: true,
+    }), () => {
+      setPendingResolve(null);
+      load();
+    });
+  };
+
+  const saveNumbering = () => {
+    const start = Number(numberingStart);
+    if (!Number.isInteger(start) || start < 1) {
+      setNumberingError("Следующий номер должен быть положительным целым числом");
+      return;
+    }
+    const project = numberingProject.trim();
+    runAction("numbering-set", () => rpc.call("numbering_set", {
+      project,
+      start,
+      confirm: true,
+    }), () => {
+      setPendingNumbering(false);
+      loadNumbering(project);
+    });
+  };
+
+  const accounts = status?.accounts ?? [];
+  const bindings = status?.bindings ?? [];
+  const links = status?.links ?? [];
+
+  return (
+    <div className="space-y-4">
+      {loading ? (
+        <div className="flex items-center gap-2 text-sm text-muted-foreground">
+          <Icon name="Spinner" className="size-4 animate-spin" aria-hidden />
+          Загрузка интеграций…
+        </div>
+      ) : null}
+      {loadError ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+          <span>{loadError}</span>
+          <Button variant="outline" size="sm" onClick={() => load()} disabled={loading}>Повторить</Button>
+        </div>
+      ) : null}
+      {actionError ? (
+        <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+          {actionError}
+        </div>
+      ) : null}
+      {notice ? (
+        <div role="status" className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-700 dark:text-emerald-300">
+          {notice}
+        </div>
+      ) : null}
+
+      {status ? (
+        <>
+          <SectionCard
+            title="Аккаунты трекеров"
+            hint="Секреты хранятся только на хосте AKS; интерфейс получает только имя secret_ref и никогда не токен."
+          >
+            {accounts.length === 0 ? (
+              <EmptyState>Аккаунты трекеров не настроены.</EmptyState>
+            ) : (
+              <div className="space-y-2">
+                {accounts.map((account) => (
+                  <div key={account.id} className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border/70 bg-background/40 p-3">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-medium">{account.name}</span>
+                        <Badge tone={account.status === "active" ? "success" : "warn"}>{account.status}</Badge>
+                        <span className="font-mono text-[11px] text-muted-foreground">{account.id}</span>
+                      </div>
+                      <div className="mt-1 text-xs text-muted-foreground">
+                        {account.provider} · {account.base_url} · auth {account.auth_kind}
+                        {account.secret_ref ? ` · secret_ref ${account.secret_ref}` : ""}
+                      </div>
+                    </div>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      aria-label={`Test connection ${account.id}`}
+                      disabled={busy !== null}
+                      onClick={() => runAction(`test:${account.id}`, () => rpc.call("tracker_test", { accountId: account.id }))}
+                    >
+                      {busy === `test:${account.id}` ? "Проверка…" : "Test connection"}
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </SectionCard>
+
+          <SectionCard
+            title="Привязки"
+            hint="AKS-проект ↔ внешний проект: направление, импорт, счётчики outbox, конфликты и внешние ключи задач."
+          >
+            {bindings.length === 0 ? (
+              <EmptyState>Привязок нет. Добавьте аккаунт и привяжите проект ниже.</EmptyState>
+            ) : (
+              <div className="space-y-3">
+                {bindings.map((binding) => {
+                  const externalKey = binding.external_project_key ?? binding.external_key ?? binding.external_project_id;
+                  const counts = binding.counts ?? {
+                    pending: binding.outbox?.pending ?? 0,
+                    running: 0,
+                    done: 0,
+                    failed: binding.outbox?.failed ?? 0,
+                    dead: 0,
+                    conflicts: binding.conflicts ?? 0,
+                    links: 0,
+                  };
+                  const bindingLinks = links.filter((link) => link.tracker_project_id === binding.id);
+                  const syncDirection = binding.direction === "pull" ? "pull" : binding.direction === "both" ? "both" : "push";
+                  return (
+                    <div key={binding.id} className="rounded-lg border border-border/70 bg-background/40 p-3">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <h4 className="text-sm font-medium">
+                            {binding.project ?? binding.project_id} ↔ {externalKey}
+                          </h4>
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                            <Badge tone="info">direction {binding.direction}</Badge>
+                            <Badge tone="violet">import {binding.import ?? "off"}</Badge>
+                            <Badge tone={counts.pending > 0 ? "warn" : "neutral"}>pending {counts.pending}</Badge>
+                            <Badge tone={counts.failed > 0 ? "danger" : "neutral"}>failed {counts.failed}</Badge>
+                            <Badge tone={counts.conflicts > 0 ? "danger" : "neutral"}>conflicts {counts.conflicts}</Badge>
+                          </div>
+                          <div className="mt-1 text-xs text-muted-foreground">
+                            Последняя синхронизация: {binding.last_sync_at ? formatDate(binding.last_sync_at) : "—"}
+                            {binding.numbering ? ` · Следующий номер: ${binding.numbering.next_number}` : ""}
+                          </div>
+                          {binding.last_error ? (
+                            <div className="mt-1 text-xs text-destructive">Ошибка: {binding.last_error}</div>
+                          ) : null}
+                        </div>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          aria-label={`Sync now ${binding.project ?? binding.id}`}
+                          disabled={busy !== null}
+                          onClick={() => runAction(
+                            `sync:${binding.id}`,
+                            () => rpc.call("tracker_sync", {
+                              project: binding.project ?? undefined,
+                              direction: syncDirection,
+                            }),
+                            () => { load(); },
+                          )}
+                        >
+                          {busy === `sync:${binding.id}` ? "В очереди…" : "Sync now"}
+                        </Button>
+                      </div>
+                      {bindingLinks.length > 0 ? (
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {bindingLinks.map((link) => (
+                            <span
+                              key={link.id ?? `${link.task_id}-${link.external_key}`}
+                              className="inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-background/60 px-2 py-1 text-xs"
+                            >
+                              <Badge tone="neutral">{link.task_id}</Badge>
+                              {link.external_url ? (
+                                <a
+                                  href={link.external_url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="font-medium text-primary underline-offset-2 hover:underline"
+                                >
+                                  {link.external_key}
+                                </a>
+                              ) : (
+                                <span className="font-medium">{link.external_key}</span>
+                              )}
+                              <Badge tone={link.sync_state === "linked" ? "success" : "warn"}>{link.sync_state}</Badge>
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </SectionCard>
+
+          <SectionCard
+            title="Конфликты"
+            hint="Конфликты синхронизации с Jira. Решение (local/remote/merge) требует явного подтверждения; gated-задачу нельзя закрыть из Jira."
+          >
+            {conflicts.length === 0 ? (
+              <EmptyState>Открытых конфликтов нет.</EmptyState>
+            ) : (
+              <div className="space-y-3">
+                {conflicts.map((conflict) => {
+                  const draft = resolveDraft[conflict.id] ?? { choice: "local" as ResolveChoice, note: "" };
+                  const pending = pendingResolve?.conflictId === conflict.id;
+                  return (
+                    <div key={conflict.id} className="rounded-lg border border-border/70 bg-background/40 p-3">
+                      <div className="flex flex-wrap items-center gap-1.5 text-sm">
+                        <span className="font-medium">#{conflict.id}</span>
+                        <Badge tone="neutral">{conflict.task_id ?? "—"}</Badge>
+                        <Badge tone="warn">{conflict.type ?? "conflict"}</Badge>
+                        <Badge tone="neutral">{conflict.field}</Badge>
+                        {conflict.external_key ? <span className="text-xs text-muted-foreground">{conflict.external_key}</span> : null}
+                        <Badge tone={conflict.status === "open" ? "danger" : "success"}>{conflict.status}</Badge>
+                      </div>
+                      <div className="mt-2 grid gap-1 text-xs md:grid-cols-3">
+                        <div><span className="text-muted-foreground">base: </span>{conflict.base_value ?? "—"}</div>
+                        <div><span className="text-muted-foreground">local: </span>{conflict.local_value ?? "—"}</div>
+                        <div><span className="text-muted-foreground">remote: </span>{conflict.remote_value ?? "—"}</div>
+                      </div>
+                      {conflict.status === "open" ? (
+                        <>
+                          <div className="mt-2 flex flex-wrap items-end gap-2">
+                            <label className="text-xs text-muted-foreground">
+                              Решение
+                              <select
+                                aria-label={`Решение конфликта #${conflict.id}`}
+                                className="mt-0.5 block h-8 rounded-md border border-input bg-transparent px-2 text-xs text-foreground"
+                                value={draft.choice}
+                                onChange={(event) => setResolveDraft((previous) => ({
+                                  ...previous,
+                                  [conflict.id]: { ...draft, choice: event.target.value as ResolveChoice },
+                                }))}
+                              >
+                                <option value="local">local — оставить AKS</option>
+                                <option value="remote">remote — принять Jira</option>
+                                <option value="merge">merge — объединить</option>
+                              </select>
+                            </label>
+                            <Input
+                              aria-label={`Комментарий к конфликту #${conflict.id}`}
+                              className="max-w-xs text-xs"
+                              value={draft.note}
+                              placeholder="Комментарий (необязательно)"
+                              onChange={(event) => setResolveDraft((previous) => ({
+                                ...previous,
+                                [conflict.id]: { ...draft, note: event.target.value },
+                              }))}
+                            />
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              aria-label={`Resolve conflict #${conflict.id}`}
+                              disabled={busy !== null}
+                              onClick={() => {
+                                setPendingResolve({ conflictId: conflict.id, choice: draft.choice, note: draft.note });
+                                setActionError(null);
+                                setNotice(null);
+                              }}
+                            >
+                              Resolve conflict
+                            </Button>
+                          </div>
+                          {pending && pendingResolve ? (
+                            <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-primary/40 bg-primary/10 px-2 py-1.5 text-xs">
+                              <span>Подтвердить разрешение конфликта #{pendingResolve.conflictId} ({pendingResolve.choice})?</span>
+                              <Button size="sm" disabled={busy !== null} onClick={() => resolveConflict(pendingResolve)}>
+                                Подтвердить
+                              </Button>
+                              <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setPendingResolve(null)}>
+                                Отмена
+                              </Button>
+                            </div>
+                          ) : null}
+                        </>
+                      ) : conflict.resolution ? (
+                        <div className="mt-2 text-xs text-muted-foreground">Решение: {conflict.resolution}</div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </SectionCard>
+
+          <SectionCard
+            title="Добавить аккаунт"
+            hint="Токен передаётся только на хост AKS и сохраняется write-only в secrets.env (0600); в БД хранится только secret_ref."
+          >
+            <div className="grid gap-2 md:grid-cols-2">
+              <Input
+                aria-label="ID аккаунта"
+                placeholder="jira-main"
+                value={accountForm.id}
+                onChange={(event) => setAccountForm({ ...accountForm, id: event.target.value })}
+              />
+              <Input
+                aria-label="Название аккаунта"
+                placeholder="Jira Main"
+                value={accountForm.name}
+                onChange={(event) => setAccountForm({ ...accountForm, name: event.target.value })}
+              />
+              <label className="text-xs text-muted-foreground">
+                Провайдер
+                <select
+                  aria-label="Провайдер аккаунта"
+                  className="mt-0.5 block h-8 w-full rounded-md border border-input bg-transparent px-2 text-xs text-foreground"
+                  value={accountForm.provider}
+                  onChange={(event) => setAccountForm({ ...accountForm, provider: event.target.value as "jira" | "confluence" })}
+                >
+                  <option value="jira">jira</option>
+                  <option value="confluence">confluence</option>
+                </select>
+              </label>
+              <Input
+                aria-label="URL Jira"
+                placeholder="jira.example.com"
+                value={accountForm.baseUrl}
+                onChange={(event) => setAccountForm({ ...accountForm, baseUrl: event.target.value })}
+              />
+              <label className="text-xs text-muted-foreground">
+                Тип авторизации
+                <select
+                  aria-label="Тип авторизации"
+                  className="mt-0.5 block h-8 w-full rounded-md border border-input bg-transparent px-2 text-xs text-foreground"
+                  value={accountForm.authKind}
+                  onChange={(event) => setAccountForm({ ...accountForm, authKind: event.target.value as "pat" | "bearer" | "basic" | "oauth" })}
+                >
+                  <option value="pat">pat</option>
+                  <option value="bearer">bearer</option>
+                  <option value="basic">basic</option>
+                  <option value="oauth">oauth</option>
+                </select>
+              </label>
+              <Input
+                aria-label="Email для basic"
+                placeholder="agent@example.com"
+                value={accountForm.email}
+                onChange={(event) => setAccountForm({ ...accountForm, email: event.target.value })}
+              />
+              <Input
+                aria-label="Имя секрета (secret_ref)"
+                placeholder="JIRA_PAT (необязательно)"
+                value={accountForm.secretRef}
+                onChange={(event) => setAccountForm({ ...accountForm, secretRef: event.target.value })}
+              />
+              <Input
+                aria-label="Токен"
+                type="password"
+                autoComplete="new-password"
+                placeholder="Токен (write-only)"
+                value={accountForm.token}
+                onChange={(event) => setAccountForm({ ...accountForm, token: event.target.value })}
+              />
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                disabled={busy !== null
+                  || !accountForm.id.trim()
+                  || !accountForm.baseUrl.trim()
+                  || (!accountForm.token && !accountForm.secretRef.trim())}
+                onClick={addAccount}
+              >
+                {busy === "account-add" ? "Сохранение…" : "Добавить аккаунт"}
+              </Button>
+              <span className="text-xs text-muted-foreground">Токен очищается после успешного сохранения.</span>
+            </div>
+          </SectionCard>
+
+          <SectionCard
+            title="Привязать проект"
+            hint="Привязка AKS-проекта к внешнему трекеру; операция требует подтверждения."
+          >
+            <div className="grid gap-2 md:grid-cols-2">
+              <label className="text-xs text-muted-foreground">
+                Аккаунт
+                <select
+                  aria-label="Аккаунт для привязки"
+                  className="mt-0.5 block h-8 w-full rounded-md border border-input bg-transparent px-2 text-xs text-foreground"
+                  value={bindForm.trackerId}
+                  onChange={(event) => setBindForm({ ...bindForm, trackerId: event.target.value })}
+                >
+                  {accounts.map((account) => (
+                    <option key={account.id} value={account.id}>{account.id}</option>
+                  ))}
+                </select>
+              </label>
+              <Input
+                aria-label="AKS проект для привязки"
+                placeholder="BAK"
+                value={bindForm.project}
+                onChange={(event) => setBindForm({ ...bindForm, project: event.target.value })}
+              />
+              <Input
+                aria-label="Внешний ключ для привязки"
+                placeholder="PROJ"
+                value={bindForm.externalProjectKey}
+                onChange={(event) => setBindForm({ ...bindForm, externalProjectKey: event.target.value })}
+              />
+              <label className="text-xs text-muted-foreground">
+                Направление
+                <select
+                  aria-label="Направление привязки"
+                  className="mt-0.5 block h-8 w-full rounded-md border border-input bg-transparent px-2 text-xs text-foreground"
+                  value={bindForm.direction}
+                  onChange={(event) => setBindForm({ ...bindForm, direction: event.target.value as "push" | "pull" | "both" | "off" })}
+                >
+                  <option value="push">push</option>
+                  <option value="pull">pull</option>
+                  <option value="both">both</option>
+                  <option value="off">off</option>
+                </select>
+              </label>
+              <label className="text-xs text-muted-foreground">
+                Политика импорта
+                <select
+                  aria-label="Политика импорта"
+                  className="mt-0.5 block h-8 w-full rounded-md border border-input bg-transparent px-2 text-xs text-foreground"
+                  value={bindForm.importPolicy}
+                  onChange={(event) => setBindForm({ ...bindForm, importPolicy: event.target.value as "off" | "backlog" | "active" })}
+                >
+                  <option value="off">off</option>
+                  <option value="backlog">backlog</option>
+                  <option value="active">active</option>
+                </select>
+              </label>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                disabled={busy !== null || !bindForm.trackerId.trim() || !bindForm.project.trim() || !bindForm.externalProjectKey.trim()}
+                onClick={bindProject}
+              >
+                {busy === "bind" ? "Привязка…" : "Привязать проект"}
+              </Button>
+            </div>
+          </SectionCard>
+
+          <SectionCard
+            title="Следующий номер"
+            hint="Нумерация задач AKS-проекта. Понизить следующий номер ниже последнего существующего нельзя."
+          >
+            <div className="flex flex-wrap items-end gap-2">
+              <Input
+                aria-label="Проект нумерации"
+                className="max-w-[180px] font-mono text-xs"
+                placeholder="BAK"
+                value={numberingProject}
+                onChange={(event) => setNumberingProject(event.target.value)}
+              />
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={numberingBusy || !numberingProject.trim()}
+                onClick={() => loadNumbering(numberingProject)}
+              >
+                {numberingBusy ? "Загрузка…" : "Загрузить номер"}
+              </Button>
+            </div>
+            {numberingError ? (
+              <div role="alert" className="mt-2 text-xs text-destructive">{numberingError}</div>
+            ) : null}
+            {numbering ? (
+              <div className="mt-2 space-y-1 text-xs">
+                <div className="font-medium text-foreground">Следующий номер: {numbering.next_number}</div>
+                <div className="text-muted-foreground">
+                  Последняя выдача: {numbering.last_issued ?? "—"} · максимум задач: {numbering.max_task_number}
+                </div>
+              </div>
+            ) : null}
+            <div className="mt-3 flex flex-wrap items-end gap-2">
+              <Input
+                aria-label="Новый следующий номер"
+                type="number"
+                min={1}
+                className="max-w-[180px] font-mono text-xs"
+                value={numberingStart}
+                onChange={(event) => setNumberingStart(event.target.value)}
+              />
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={numberingBusy || busy !== null || !numberingProject.trim() || !numberingStart}
+                onClick={() => {
+                  setPendingNumbering(true);
+                  setActionError(null);
+                  setNotice(null);
+                }}
+              >
+                Сохранить номер
+              </Button>
+              {pendingNumbering ? (
+                <div className="flex flex-wrap items-center gap-2 rounded-md border border-primary/40 bg-primary/10 px-2 py-1 text-xs">
+                  <span>Подтвердить смену номера на {numberingStart}?</span>
+                  <Button size="sm" disabled={busy !== null} onClick={saveNumbering}>
+                    Подтвердить номер
+                  </Button>
+                  <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => setPendingNumbering(false)}>
+                    Отмена
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          </SectionCard>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
 function SemanticSettings() {
   const rpc = useRpc<typeof rpcContract>();
   const [status, setStatus] = useState<SemanticStatus | null>(null);
@@ -3180,7 +3844,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
   const groups: Array<{ label: string; ids: TabId[] }> = [
     { label: "Обзор", ids: ["overview", "projects", "tasks", "prompts"] },
     { label: "Знания", ids: ["memory", "cloud", "skills", "context"] },
-    { label: "Управление", ids: ["strategy", "settings"] },
+    { label: "Управление", ids: ["strategy", "integrations", "settings"] },
   ];
   const tabMeta = (id: TabId) => TABS.find((item) => item.id === id)!;
   const badgeFor = (id: TabId): string | number | null => {
@@ -3313,6 +3977,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
                   {tab === "projects" && "Проекты AKS с памятью, задачами и ссылками на репозитории"}
                   {tab === "tasks" && "Задачи AKS по проектам, статусам и оценкам качества"}
                   {tab === "strategy" && "Стратегии, планы, циклы разработки и решения проекта: режим strategist, роль planner и stop-rule"}
+                  {tab === "integrations" && "Трекеры Jira: аккаунты без секретов, привязки, outbox, конфликты, ссылки и нумерация"}
                   {tab === "prompts" && "Промпты из истории BB: частота, размер, проекты и время"}
                   {tab === "memory" && "Последние записи долговременной памяти"}
                   {tab === "cloud" && "Живое облако памяти, задач, решений и стратегий: связи, фильтры по проектам и показатели"}
@@ -3334,6 +3999,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
               ) : null}
               {tab === "tasks" ? <TasksTab data={data} initialProjectId={taskProjectId} /> : null}
               {tab === "strategy" ? <StrategyTab data={data} onChanged={() => { void load({ silent: true }); }} /> : null}
+              {tab === "integrations" ? <IntegrationsTab data={data} /> : null}
               {tab === "prompts" ? <PromptsTab data={data} /> : null}
               {tab === "memory" ? <MemoryTab data={data} /> : null}
               {tab === "cloud" ? <CloudTab data={data} /> : null}

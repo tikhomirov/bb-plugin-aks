@@ -64,6 +64,7 @@ const TOOL_INSTRUCTIONS = {
   verify: "Use aks_task_verify with role verifier only for independent verification on the current artifact; never claim human approval from an agent. The verifier must be a different thread/agent from the assignee and from every executor of this attempt. Set fail=true with a note when evidence is missing, stale or from another revision, otherwise pass after tests, coverage, mutation, test types, static checks and report are ready. Do not verify your own unfinished work as a substitute for a separate verifier thread when one is required.",
   project: "Use aks_project_status to inspect the current project binding: path, code, quality.yml presence, enabled gates and duplicate warnings. A pathless project must be bound to its BB source path (or initialized with aks project init --code ABC) before gated task operations and reports can succeed. Use project binding RPC/CLI to rebind duplicate bb_* projects to the canonical AKS project instead of creating new duplicates.",
   strategy: "Use aks_strategy for product direction (vision, value, differentiation, goals, metrics, guardrails), aks_plan to turn a strategy into an executable plan with scope, assumptions, risks and rollback, aks_cycle to run hypothesis-driven development cycles with baseline/evaluation/verdict and the stop rule, and aks_decision to record options and resolve blocking decisions. Check aks_cycle action=status before starting another cycle; stop when it recommends stop or guardrails regress. Blocking decisions block task start/unblock until resolved. Strategist mode owns direction, and the planner role owns planning; implementation evidence stays with code worker roles.",
+  tracker: "Use aks_tracker_status to inspect tracker integration accounts (without secrets), bindings with direction/import policy and pending/failed/conflict counters, open conflicts and external issue keys/URLs for the current project; it is read-only and available to read roles. Use aks_tracker_sync only to enqueue an asynchronous background sync: it performs no HTTP inside the call and returns queued status, while the AKS timer/worker delivers the outbox and pull later. Resolve a tracker conflict with aks_tracker_resolve_conflict only from orchestrator/strategist mode and only after the human explicitly chooses local, remote or merge and confirms with confirm=true; gated tasks cannot be closed from the tracker.",
 } as const;
 
 export const activationStatusSchema = z.object({
@@ -186,6 +187,156 @@ const semanticReindexSchema = z.object({
   skipped: z.number(),
   errors: z.array(z.object({ memory_id: z.number(), error: z.string() })),
   total: z.number(),
+}).passthrough();
+
+const trackerOutboxCountsSchema = z.object({
+  pending: z.number(),
+  running: z.number(),
+  done: z.number(),
+  failed: z.number(),
+  dead: z.number(),
+}).passthrough();
+
+const trackerAccountSchema = z.object({
+  id: z.string(),
+  provider: z.string(),
+  name: z.string(),
+  base_url: z.string(),
+  auth_kind: z.string(),
+  secret_ref: z.string().nullable().optional(),
+  email: z.string().nullable().optional(),
+  deployment: z.string().optional(),
+  status: z.string(),
+  created_at: z.number().optional(),
+  updated_at: z.number().optional(),
+}).passthrough();
+
+const trackerNumberingSchema = z.object({
+  project: z.string().nullable().optional(),
+  next_number: z.number(),
+  last_issued: z.number().nullable().optional(),
+  max_task_number: z.number(),
+}).passthrough();
+export type TrackerNumbering = z.infer<typeof trackerNumberingSchema>;
+
+const trackerBindingSchema = z.object({
+  id: z.number(),
+  tracker_id: z.string(),
+  account: z.string().optional(),
+  provider: z.string().nullable().optional(),
+  external_project_id: z.string(),
+  external_project_key: z.string().nullable().optional(),
+  external_key: z.string().nullable().optional(),
+  project_id: z.string(),
+  project: z.string().nullable().optional(),
+  aks_code: z.string().nullable().optional(),
+  direction: z.string(),
+  import: z.string().optional(),
+  cursor: z.string().nullable().optional(),
+  last_sync_at: z.number().nullable().optional(),
+  last_error: z.string().nullable().optional(),
+  revision: z.number().optional(),
+  outbox: trackerOutboxCountsSchema.optional(),
+  counts: z.object({
+    pending: z.number(),
+    running: z.number(),
+    done: z.number(),
+    failed: z.number(),
+    dead: z.number(),
+    conflicts: z.number(),
+    links: z.number(),
+  }).passthrough().optional(),
+  conflicts: z.number().optional(),
+  numbering: trackerNumberingSchema.nullable().optional(),
+}).passthrough();
+
+const trackerLinkSchema = z.object({
+  id: z.number().optional(),
+  task_id: z.string(),
+  tracker_project_id: z.number().optional(),
+  tracker_id: z.string().nullable().optional(),
+  provider: z.string().nullable().optional(),
+  external_id: z.string().optional(),
+  external_key: z.string(),
+  external_url: z.string().nullable().optional(),
+  url: z.string().nullable().optional(),
+  sync_state: z.string(),
+  last_synced_at: z.number().nullable().optional(),
+  last_error: z.string().nullable().optional(),
+  task_description: z.string().nullable().optional(),
+  task_status: z.string().nullable().optional(),
+}).passthrough();
+
+const trackerTaskSchema = z.object({
+  id: z.string(),
+  description: z.string().nullable().optional(),
+  status: z.string().nullable().optional(),
+  links: z.array(trackerLinkSchema),
+}).passthrough();
+
+const trackerConflictSchema = z.object({
+  id: z.number(),
+  task_id: z.string().nullable().optional(),
+  link_id: z.number().optional(),
+  tracker_project_id: z.number().nullable().optional(),
+  field: z.string(),
+  type: z.string().optional(),
+  base_value: z.string().nullable().optional(),
+  local_value: z.string().nullable().optional(),
+  remote_value: z.string().nullable().optional(),
+  status: z.string(),
+  resolution: z.string().nullable().optional(),
+  resolved_by: z.string().nullable().optional(),
+  resolved_at: z.number().nullable().optional(),
+  note: z.string().nullable().optional(),
+  created_at: z.number().optional(),
+  external_key: z.string().nullable().optional(),
+  external_url: z.string().nullable().optional(),
+}).passthrough();
+
+export const trackerStatusSchema = z.object({
+  scope: z.string(),
+  project: z.object({
+    id: z.string(),
+    code: z.string().nullable().optional(),
+    name: z.string().nullable().optional(),
+  }).passthrough().nullable().optional(),
+  task: z.object({
+    id: z.string(),
+    project_id: z.string().optional(),
+    description: z.string().optional(),
+    status: z.string().optional(),
+  }).passthrough().nullable().optional(),
+  accounts: z.array(trackerAccountSchema),
+  bindings: z.array(trackerBindingSchema),
+  counts: z.object({
+    links: z.number(),
+    outbox: trackerOutboxCountsSchema,
+    conflicts: z.number().optional(),
+  }).passthrough(),
+  links: z.array(trackerLinkSchema),
+  tasks: z.array(trackerTaskSchema).optional(),
+  outbox: z.array(z.unknown()).optional(),
+}).passthrough();
+export type TrackerStatusData = z.infer<typeof trackerStatusSchema>;
+
+const trackerConflictsSchema = z.object({
+  scope: z.string().optional(),
+  project: z.unknown().nullable().optional(),
+  all: z.boolean().optional(),
+  counts: z.object({
+    total: z.number(),
+    open: z.number(),
+    resolved: z.number().optional(),
+  }).passthrough().optional(),
+  conflicts: z.array(trackerConflictSchema),
+}).passthrough();
+export type TrackerConflictsData = z.infer<typeof trackerConflictsSchema>;
+
+const trackerActionResultSchema = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  result: z.unknown().optional(),
 }).passthrough();
 
 const strategyRecordSchema = z.object({
@@ -717,6 +868,86 @@ export const rpcContract = defineRpcContract({
     }).strict(),
     output: z.object({ ok: z.boolean(), message: z.string() }),
   },
+  tracker_status: {
+    input: z.object({
+      project: z.string().trim().min(1).max(512).optional(),
+      task: z.string().trim().min(1).max(512).optional(),
+      all: z.boolean().optional(),
+    }).strict(),
+    output: trackerStatusSchema,
+  },
+  tracker_conflicts: {
+    input: z.object({
+      project: z.string().trim().min(1).max(512).optional(),
+      all: z.boolean().optional(),
+    }).strict(),
+    output: trackerConflictsSchema,
+  },
+  tracker_sync: {
+    input: z.object({
+      project: z.string().trim().min(1).max(512).optional(),
+      direction: z.enum(["push", "pull", "both"]).optional(),
+      limit: z.number().int().min(1).max(500).optional(),
+      jql: z.string().max(4000).optional(),
+      dryRun: z.boolean().optional(),
+    }).strict(),
+    output: trackerActionResultSchema,
+  },
+  tracker_test: {
+    input: z.object({
+      accountId: z.string().trim().min(1).max(128),
+    }).strict(),
+    output: trackerActionResultSchema,
+  },
+  tracker_resolve: {
+    input: z.object({
+      conflictId: z.number().int().min(1),
+      choice: z.enum(["local", "remote", "merge"]),
+      note: z.string().trim().max(2000).optional(),
+      confirm: z.boolean(),
+    }).strict(),
+    output: trackerActionResultSchema,
+  },
+  tracker_bind: {
+    input: z.object({
+      trackerId: z.string().trim().min(1).max(128),
+      project: z.string().trim().min(1).max(512),
+      externalProjectKey: z.string().trim().min(1).max(512),
+      externalProjectId: z.string().trim().min(1).max(512).optional(),
+      direction: z.enum(["push", "pull", "both", "off"]).optional(),
+      importPolicy: z.enum(["off", "backlog", "active"]).optional(),
+      confirm: z.boolean(),
+    }).strict(),
+    output: trackerActionResultSchema,
+  },
+  tracker_account_add: {
+    input: z.object({
+      id: z.string().trim().min(2).max(64),
+      name: z.string().trim().min(1).max(200).optional(),
+      provider: z.enum(["jira", "confluence"]),
+      baseUrl: z.string().trim().min(1).max(2048),
+      authKind: z.enum(["pat", "bearer", "basic", "oauth"]).optional(),
+      secretRef: z.string().trim().max(128).optional(),
+      token: z.string().min(1).max(8192).optional(),
+      email: z.string().trim().max(320).optional(),
+      confirm: z.boolean(),
+    }).strict(),
+    output: trackerActionResultSchema,
+  },
+  numbering_get: {
+    input: z.object({
+      project: z.string().trim().min(1).max(512),
+    }).strict(),
+    output: trackerNumberingSchema,
+  },
+  numbering_set: {
+    input: z.object({
+      project: z.string().trim().min(1).max(512),
+      start: z.number().int().min(1),
+      confirm: z.boolean(),
+    }).strict(),
+    output: trackerActionResultSchema,
+  },
 });
 
 interface ActivationState {
@@ -802,6 +1033,43 @@ function formatTddStatus(result: Record<string, unknown>): string {
   ];
   const issues = Array.isArray(result.issues) ? result.issues : [];
   lines.push(`issues: ${issues.length ? issues.join("; ") : "none"}`);
+  return bounded(lines.join("\n"));
+}
+
+function formatTrackerStatus(result: Record<string, unknown>): string {
+  const accounts = Array.isArray(result.accounts) ? result.accounts as Array<Record<string, unknown>> : [];
+  const bindings = Array.isArray(result.bindings) ? result.bindings as Array<Record<string, unknown>> : [];
+  const links = Array.isArray(result.links) ? result.links as Array<Record<string, unknown>> : [];
+  const counts = asRecord(result.counts);
+  const lines = [`Tracker accounts: ${accounts.length}`];
+  for (const account of accounts) {
+    lines.push(
+      `- ${String(account.id)} (${String(account.provider)}, ${String(account.base_url)}, `
+      + `auth=${String(account.auth_kind)}, status=${String(account.status)}, `
+      + `secret_ref=${String(account.secret_ref ?? "—")})`,
+    );
+  }
+  lines.push(`Bindings: ${bindings.length}`);
+  for (const binding of bindings) {
+    const bindingCounts = asRecord(binding.counts);
+    const conflictCount = Number(bindingCounts.conflicts ?? binding.conflicts ?? 0);
+    lines.push(
+      `- ${String(binding.project ?? "—")} <-> ${String(binding.external_project_key ?? binding.external_project_id ?? "—")} `
+      + `(tracker=${String(binding.tracker_id)}, direction=${String(binding.direction)}, `
+      + `import=${String(binding.import ?? "off")}, pending ${Number(bindingCounts.pending ?? 0)}, `
+      + `failed ${Number(bindingCounts.failed ?? 0)}, conflicts ${conflictCount}`
+      + `${binding.last_error ? `, last_error=${String(binding.last_error)}` : ""})`,
+    );
+  }
+  lines.push(`Links: ${links.length}`);
+  for (const link of links) {
+    lines.push(
+      `- ${String(link.task_id)} -> ${String(link.external_key)}`
+      + `${link.external_url ? ` ${String(link.external_url)}` : ""} [${String(link.sync_state)}]`,
+    );
+  }
+  const conflictCount = typeof counts.conflicts === "number" ? counts.conflicts : 0;
+  if (conflictCount > 0) lines.push(`Open conflicts: ${conflictCount}`);
   return bounded(lines.join("\n"));
 }
 
@@ -3233,6 +3501,109 @@ export default async function plugin(bb: BbPluginApi) {
         return { ok: false, message: messageOf(error) };
       }
     },
+    tracker_status: async (input, context) => (
+      await globalKnowledge({ operation: "tracker_status", input }, context?.experimental_signal)
+    ) as TrackerStatusData,
+    tracker_conflicts: async (input, context) => (
+      await globalKnowledge({ operation: "tracker_conflicts", input }, context?.experimental_signal)
+    ) as TrackerConflictsData,
+    tracker_sync: async (input, context) => {
+      try {
+        const result = await globalKnowledge(
+          { operation: "tracker_sync", input },
+          context?.experimental_signal,
+        ) as Record<string, unknown>;
+        const pending = typeof result.pending === "number" ? ` (pending ${result.pending})` : "";
+        return {
+          ok: true,
+          message: `Синхронизация поставлена в очередь${pending}`,
+          result,
+        };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
+    tracker_test: async (input, context) => {
+      try {
+        const result = await globalKnowledge(
+          { operation: "tracker_test", input },
+          context?.experimental_signal,
+        ) as Record<string, unknown>;
+        const user = asRecord(result.user);
+        const label = String(user.displayName ?? user.name ?? "—");
+        return { ok: true, message: `Соединение установлено: ${label}`, result };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
+    tracker_resolve: async (input, context) => {
+      try {
+        const result = await globalKnowledge(
+          { operation: "tracker_resolve", input },
+          context?.experimental_signal,
+        ) as Record<string, unknown>;
+        const conflict = asRecord(result.conflict);
+        const resolution = String(conflict.resolution ?? input.choice);
+        return {
+          ok: true,
+          message: `Конфликт #${input.conflictId} разрешён (${resolution})`,
+          result,
+        };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
+    tracker_bind: async (input, context) => {
+      try {
+        const result = await globalKnowledge(
+          { operation: "tracker_bind", input },
+          context?.experimental_signal,
+        ) as Record<string, unknown>;
+        const binding = asRecord(result.binding);
+        const warning = typeof result.warning === "string" && result.warning ? ` — ${result.warning}` : "";
+        return {
+          ok: true,
+          message: `Проект ${String(binding.project ?? input.project)} привязан к ${String(binding.external_project_key ?? input.externalProjectKey)}${warning}`,
+          result,
+        };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
+    tracker_account_add: async (input, context) => {
+      try {
+        const result = await globalKnowledge(
+          { operation: "tracker_account_add", input },
+          context?.experimental_signal,
+        ) as Record<string, unknown>;
+        const account = asRecord(result.account);
+        return {
+          ok: true,
+          message: `Аккаунт ${String(account.id ?? input.id)} добавлен`,
+          result,
+        };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
+    numbering_get: async (input, context) => (
+      await globalKnowledge({ operation: "numbering_get", input }, context?.experimental_signal)
+    ) as TrackerNumbering,
+    numbering_set: async (input, context) => {
+      try {
+        const result = await globalKnowledge(
+          { operation: "numbering_set", input },
+          context?.experimental_signal,
+        ) as Record<string, unknown>;
+        return {
+          ok: true,
+          message: `Следующий номер проекта ${String(result.project ?? input.project)}: ${String(result.next_number ?? input.start)}`,
+          result,
+        };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
   });
 
   bb.onInstall(() => {
@@ -3561,6 +3932,93 @@ export default async function plugin(bb: BbPluginApi) {
         input: { name: input.name, action: input.action },
       }, ctx) as { skill?: { name?: string; status?: string } };
       return `Project skill ${result.skill?.name ?? input.name}: ${input.action === "promote" ? "active" : "archived"}.`;
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_tracker_status",
+    description: "Read tracker integration status for the current project (or all projects with all=true): accounts without secrets, bindings with direction/import policy, outbox pending/failed counters, open conflicts and external issue keys/URLs. Read-only; available to read roles.",
+    instructions: TOOL_INSTRUCTIONS.tracker,
+    presentation: {
+      label: { pending: "Reading tracker status", completed: "Read tracker status" },
+    },
+    parameters: z.object({
+      project: z.string().trim().min(1).max(200).optional(),
+      task: z.string().trim().min(1).max(100).optional(),
+      all: z.boolean().optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_tracker_status", ctx);
+      const result = await knowledge(
+        { operation: "tracker_status", input: omitUndefined(input) },
+        ctx,
+      ) as Record<string, unknown>;
+      return formatTrackerStatus(result);
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_tracker_sync",
+    description: "Enqueue a background tracker sync (push/pull/both) for the current project. Performs no HTTP inside the call and returns immediately with queued status; the AKS timer/worker drains the outbox later. Orchestrator/strategist only.",
+    instructions: TOOL_INSTRUCTIONS.tracker,
+    presentation: {
+      label: { pending: "Queueing tracker sync", completed: "Queued tracker sync" },
+    },
+    parameters: z.object({
+      project: z.string().trim().min(1).max(200).optional(),
+      direction: z.enum(["push", "pull", "both"]).optional(),
+      limit: z.number().int().min(1).max(500).optional(),
+      jql: z.string().max(4000).optional(),
+      dryRun: z.boolean().optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_tracker_sync", ctx);
+      const result = await knowledge(
+        { operation: "tracker_sync", input: omitUndefined(input) },
+        ctx,
+      ) as Record<string, unknown>;
+      return bounded(
+        `Tracker sync queued: job #${String(result.jobId ?? "—")}, status ${String(result.status ?? "queued")}, `
+        + `pending ${String(result.pending ?? 0)}, bindings ${String(result.bindings ?? 0)}. `
+        + "The background AKS timer/worker performs delivery outside this call.",
+      );
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_tracker_resolve_conflict",
+    description: "Resolve one tracker sync conflict by choosing local, remote or merge. Orchestrator/strategist only and requires explicit confirm=true after the human decision; gated remote_closed conflicts cannot be closed from the tracker and must be resolved locally or via aks_task_done.",
+    instructions: TOOL_INSTRUCTIONS.tracker,
+    presentation: {
+      label: { pending: "Resolving tracker conflict", completed: "Resolved tracker conflict" },
+    },
+    parameters: z.object({
+      conflictId: z.union([z.number().int().min(1), z.string().trim().min(1).max(100)]),
+      resolution: z.enum(["local", "remote", "merge"]),
+      note: z.string().trim().max(2000).optional(),
+      confirm: z.boolean(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_tracker_resolve_conflict", ctx);
+      if (input.confirm !== true) {
+        throw new Error("aks_tracker_resolve_conflict requires explicit confirm=true after the human chooses the resolution");
+      }
+      const state = await currentThreadState(ctx.threadId);
+      if (state.mode !== "orchestrator" && state.mode !== "strategist") {
+        throw new Error("Only the AKS orchestrator can resolve tracker conflicts");
+      }
+      const result = await knowledge({
+        operation: "tracker_resolve",
+        input: omitUndefined({
+          conflictId: input.conflictId,
+          choice: input.resolution,
+          note: input.note,
+          confirm: true,
+        }),
+      }, ctx) as Record<string, unknown>;
+      const conflict = asRecord(result.conflict);
+      const resolution = String(conflict.resolution ?? input.resolution);
+      return bounded(`Tracker conflict #${String(conflict.id ?? input.conflictId)} resolved (${resolution}).`);
     },
   });
 

@@ -15,6 +15,8 @@ export interface KnowledgeRuntimeConfig {
   home?: string;
   /** Node 22+ executable available on the target host. Defaults to this worker's Node. */
   node?: string;
+  /** Host RPC timeout in milliseconds. Defaults to the 30-second BB RPC limit. */
+  timeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -79,7 +81,16 @@ export interface KnowledgeRequest {
     | "decision_create"
     | "decision_list"
     | "decision_resolve"
-    | "decision_reopen";
+    | "decision_reopen"
+    | "tracker_status"
+    | "tracker_conflicts"
+    | "tracker_sync"
+    | "tracker_resolve"
+    | "tracker_bind"
+    | "tracker_account_add"
+    | "tracker_test"
+    | "numbering_get"
+    | "numbering_set";
   input?: Record<string, unknown>;
   serverId?: string;
   externalProjectId?: string;
@@ -181,6 +192,10 @@ export async function runKnowledge(
 
   const node = config.node ?? process.execPath;
   const adapter = join(config.runtimeDir, "aks-adapter.mjs");
+  const timeoutMs = config.timeoutMs && config.timeoutMs > 0 ? config.timeoutMs : TIMEOUT_MS;
+  const timeoutLabel = timeoutMs === TIMEOUT_MS
+    ? "30 seconds"
+    : (timeoutMs >= 1000 ? `${timeoutMs / 1000} seconds` : `${timeoutMs}ms`);
   const payload = JSON.stringify({
     ...request,
     home: config.home,
@@ -214,8 +229,8 @@ export async function runKnowledge(
     };
     const onAbort = () => stop(new Error("AKS request was aborted"));
     const timer = setTimeout(
-      () => stop(new Error("AKS operation timed out after 30 seconds")),
-      TIMEOUT_MS,
+      () => stop(new Error(`AKS operation timed out after ${timeoutLabel}`)),
+      timeoutMs,
     );
     timer.unref?.();
     config.signal?.addEventListener("abort", onAbort, { once: true });

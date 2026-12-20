@@ -8,16 +8,18 @@ import { paths } from './src/aks/paths.mjs';
 import { agentDefinitions } from './src/aks/agents.mjs';
 import { learnSkill, linkSkillsToAgents, moveSkill, officialSkillsSearch, parseSkillFile, renderSkill, validateSkillContent } from './src/aks/skills.mjs';
 import { syncSkills } from './src/aks/sources.mjs';
-import { slugify, hashText, now, sha1 } from './src/aks/util.mjs';
+import { slugify, hashText, now, redact, sha1 } from './src/aks/util.mjs';
 import { defaultCode, normalizePath, projectById, projectInit, registerProject, upgradeQualityFile } from './src/aks/project.mjs';
 import {
   createReport,
   getTask,
   listTasks,
   normalizeTags,
+  projectNumbering,
   qualitySettings,
   reopenTask,
   retro,
+  setProjectNumbering,
   setTaskDor,
   startTask,
   syncTasksFile,
@@ -26,6 +28,22 @@ import {
   tddStatus,
   unblockTask,
 } from './src/aks/tasks.mjs';
+import {
+  addTrackerAccount,
+  bindTrackerProject,
+  getTrackerAccount,
+  publicTrackerAccount,
+  trackerStatus,
+} from './src/aks/integrations/tracker.mjs';
+import { listTrackerConflicts, resolveTrackerConflict } from './src/aks/integrations/conflicts.mjs';
+import {
+  validateAuthKind,
+  validateBaseUrl,
+  validateSecretRef,
+  writeSecrets,
+} from './src/aks/integrations/config.mjs';
+import { KNOWN_PROVIDERS } from './src/aks/integrations/adapter.mjs';
+import { verifyTrackerAccount } from './src/aks/integrations/registry.mjs';
 
 // Host-side worker role policy. BB thread metadata is trusted host context;
 // model arguments never carry a role. Verifier/researcher are read-only for
@@ -38,6 +56,7 @@ const ROLE_READ_OPERATIONS = [
   'project_skills_list', 'project_skill_get',
   'strategy_list', 'strategy_get', 'plan_list', 'plan_get',
   'cycle_list', 'cycle_get', 'cycle_status', 'decision_list',
+  'tracker_status', 'tracker_conflicts', 'numbering_get',
 ];
 const ORCHESTRATOR_OPERATIONS = new Set([
   ...ROLE_READ_OPERATIONS,
@@ -48,6 +67,7 @@ const ORCHESTRATOR_OPERATIONS = new Set([
   'task_unblock', 'task_reopen', 'task_done',
   'cycle_start', 'cycle_close',
   'decision_create', 'decision_resolve', 'decision_reopen',
+  'tracker_sync', 'tracker_resolve',
 ]);
 const ROLE_OPERATION_POLICY = {
   strategist: new Set([...ORCHESTRATOR_OPERATIONS, 'strategy_create', 'plan_create']),
@@ -2207,6 +2227,317 @@ function callTaskOperation(store, db, context, operation, input) {
   }
 }
 
+function trackerScrubError(error, secrets = []) {
+  let text = String(error?.message ?? error);
+  for (const secret of secrets) {
+    const token = String(secret ?? '');
+    if (token.length >= 4) text = text.split(token).join('[REDACTED]');
+  }
+  return redact(text);
+}
+
+function resolveTrackerProject(db, input, request, { required = false } = {}) {
+  const explicit = input.project ?? input.projectCode ?? input.projectId ?? request.aksProjectId;
+  if (explicit !== undefined && explicit !== null && String(explicit).trim()) {
+    const value = String(explicit).trim();
+    const project = projectById(db, value);
+    if (!project) throw new Error(`Project not found: ${value}`);
+    return project;
+  }
+  if (request.serverId && request.externalProjectId) {
+    const row = db.prepare('SELECT project_id FROM integration_projects WHERE server_id = ? AND external_project_id = ?')
+      .get(request.serverId, request.externalProjectId);
+    if (row) {
+      const project = projectById(db, row.project_id);
+      if (project) return project;
+    }
+  }
+  if (request.code) {
+    const project = projectById(db, String(request.code));
+    if (project) return project;
+  }
+  if (request.path) {
+    const found = findCanonicalProject(db, { path: request.path, remote: request.remote }, { strict: false });
+    if (found.project) return found.project;
+  }
+  if (required) throw new Error('AKS project is required for tracker operation');
+  return null;
+}
+
+function emptyTrackerCounts() {
+  return { pending: 0, running: 0, done: 0, failed: 0, dead: 0, conflicts: 0, links: 0 };
+}
+
+function handleTrackerStatus(db, input, request, p) {
+  const project = resolveTrackerProject(db, input, request);
+  const task = input.task ?? input.taskId ?? null;
+  const raw = trackerStatus(db, { project, task });
+  const conflictRows = listTrackerConflicts(db, { project, all: true, p });
+  const openConflicts = conflictRows.filter((row) => row.status === 'open');
+  const countsByBinding = new Map();
+  const ensureCounts = (id) => {
+    const key = Number(id);
+    if (!countsByBinding.has(key)) countsByBinding.set(key, emptyTrackerCounts());
+    return countsByBinding.get(key);
+  };
+  for (const row of raw.outbox) {
+    const counts = ensureCounts(row.tracker_project_id);
+    if (Object.hasOwn(counts, row.status)) counts[row.status] += 1;
+  }
+  for (const link of raw.links) {
+    const counts = ensureCounts(link.tracker_project_id);
+    counts.links += 1;
+  }
+  for (const conflict of openConflicts) {
+    const counts = ensureCounts(conflict.tracker_project_id);
+    counts.conflicts += 1;
+  }
+  const bindings = raw.bindings.map((binding) => {
+    const counts = ensureCounts(binding.id);
+    const outbox = {
+      pending: counts.pending,
+      running: counts.running,
+      done: counts.done,
+      failed: counts.failed,
+      dead: counts.dead,
+    };
+    let numbering = null;
+    try {
+      const projectRow = projectById(db, binding.project_id);
+      if (projectRow) numbering = projectNumbering(db, projectRow);
+    } catch { numbering = null; }
+    return {
+      ...binding,
+      aks_code: binding.project ?? null,
+      outbox,
+      counts: { ...outbox, conflicts: counts.conflicts, links: counts.links },
+      conflicts: counts.conflicts,
+      numbering,
+    };
+  });
+  const links = raw.links.map((link) => {
+    const taskRow = db.prepare('SELECT id, description, status FROM tasks WHERE id = ?').get(link.task_id);
+    return {
+      ...link,
+      task_description: taskRow?.description ?? null,
+      task_status: taskRow?.status ?? null,
+    };
+  });
+  const taskMap = new Map();
+  for (const link of links) {
+    if (!taskMap.has(link.task_id)) {
+      taskMap.set(link.task_id, {
+        id: link.task_id,
+        description: link.task_description,
+        status: link.task_status,
+        links: [],
+      });
+    }
+    taskMap.get(link.task_id).links.push(link);
+  }
+  return {
+    ...raw,
+    bindings,
+    links,
+    tasks: [...taskMap.values()],
+    counts: {
+      ...raw.counts,
+      conflicts: openConflicts.length,
+    },
+  };
+}
+
+function handleTrackerConflicts(db, input, request, p) {
+  const project = resolveTrackerProject(db, input, request);
+  const all = input.all === true;
+  const conflicts = listTrackerConflicts(db, { project, all, p });
+  const open = conflicts.filter((entry) => entry.status === 'open').length;
+  return {
+    scope: project ? 'project' : 'all',
+    project: project ? { id: project.id, code: project.code ?? null, name: project.name ?? null } : null,
+    all,
+    counts: { total: conflicts.length, open, resolved: conflicts.length - open },
+    conflicts,
+  };
+}
+
+function handleTrackerSync(db, input, request) {
+  const project = resolveTrackerProject(db, input, request);
+  const direction = String(input.direction ?? 'push').trim().toLowerCase();
+  if (!['push', 'pull', 'both'].includes(direction)) {
+    throw new Error('direction must be one of push|pull|both');
+  }
+  const rawLimit = input.limit === undefined || input.limit === null ? 20 : Number(input.limit);
+  if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 500) {
+    throw new Error('limit must be an integer between 1 and 500');
+  }
+  const status = trackerStatus(db, { project });
+  const pending = Number(status.counts?.outbox?.pending ?? 0);
+  const timestamp = now();
+  const stats = {
+    queued: true,
+    project: project?.code ?? null,
+    projectId: project?.id ?? null,
+    direction,
+    limit: rawLimit,
+    dryRun: input.dryRun === true,
+    pending,
+    bindings: status.bindings.length,
+    requestedAt: timestamp,
+  };
+  const info = db.prepare(`INSERT INTO jobs(kind, status, started_at, finished_at, stats, error)
+    VALUES('aks-tracker-sync', 'queued', ?, NULL, ?, NULL)`).run(timestamp, JSON.stringify(stats));
+  return {
+    ok: true,
+    queued: true,
+    status: 'queued',
+    jobId: Number(info.lastInsertRowid),
+    project: project?.code ?? null,
+    direction,
+    limit: rawLimit,
+    pending,
+    bindings: status.bindings.length,
+    dryRun: input.dryRun === true,
+    mechanism: 'timer',
+    queuedAt: timestamp,
+  };
+}
+
+function handleTrackerResolve(db, input, request, p) {
+  if (input.confirm !== true) {
+    throw new Error('Confirmation required: pass confirm=true to resolve a tracker conflict');
+  }
+  const conflictId = input.conflictId ?? input.id;
+  const choice = input.choice ?? input.resolution;
+  const note = input.note ?? null;
+  return resolveTrackerConflict(db, {
+    conflictId,
+    choice,
+    note,
+    actor: request.agentId ?? request.role ?? 'bb-ui',
+    p,
+    env: process.env,
+  });
+}
+
+function handleTrackerBind(db, input, request) {
+  if (input.confirm !== true) {
+    throw new Error('Confirmation required: pass confirm=true to bind a tracker project');
+  }
+  const trackerId = input.trackerId ?? input.tracker ?? input.accountId;
+  if (!trackerId) throw new Error('trackerId is required');
+  const project = resolveTrackerProject(db, input, request, { required: true });
+  const externalProjectKey = input.externalProjectKey ?? input.externalKey ?? input.external;
+  const externalProjectId = input.externalProjectId ?? input.externalId ?? externalProjectKey;
+  return bindTrackerProject(db, {
+    trackerId,
+    project,
+    externalProjectId,
+    externalProjectKey,
+    direction: input.direction ?? 'push',
+    importPolicy: input.importPolicy ?? input.import,
+  });
+}
+
+function handleTrackerAccountAdd(db, input, request, p) {
+  const token = typeof input.token === 'string' && input.token.length > 0 ? input.token : null;
+  try {
+    if (input.confirm !== true) {
+      throw new Error('Confirmation required: pass confirm=true to add a tracker account');
+    }
+    const id = String(input.id ?? input.name ?? '').trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$/.test(id)) {
+      throw new Error('Tracker id must be 2-64 characters: letters, digits, dot, dash or underscore');
+    }
+    if (getTrackerAccount(db, id)) throw new Error(`Tracker account already exists: ${id}`);
+    const provider = String(input.provider ?? 'jira').trim().toLowerCase();
+    if (!KNOWN_PROVIDERS.includes(provider)) {
+      throw new Error(`Unknown tracker provider: ${provider}. Known: ${KNOWN_PROVIDERS.join(', ')}`);
+    }
+    const baseUrl = validateBaseUrl(input.baseUrl ?? input.url);
+    const authKind = validateAuthKind(input.authKind ?? input.auth ?? 'pat');
+    const email = input.email ? String(input.email).trim() : null;
+    if (authKind === 'basic' && !email) throw new Error('email is required for basic auth');
+    let secretRef = input.secretRef ?? input.secretEnv;
+    if (secretRef !== undefined && secretRef !== null && String(secretRef).trim()) {
+      secretRef = validateSecretRef(secretRef);
+    } else if (token) {
+      const suffix = id.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'ACCOUNT';
+      secretRef = validateSecretRef(`AKS_TRACKER_${suffix}`);
+    } else {
+      throw new Error('Either token or secretRef is required');
+    }
+    if (token) writeSecrets({ [secretRef]: token }, { p });
+    const account = addTrackerAccount(db, {
+      id,
+      name: input.name ?? id,
+      provider,
+      baseUrl,
+      authKind,
+      secretRef,
+      email,
+      deployment: input.deployment ?? 'server',
+    });
+    return {
+      ok: true,
+      account: publicTrackerAccount(account),
+      secret_ref: secretRef,
+      token_saved: Boolean(token),
+    };
+  } catch (error) {
+    throw new Error(trackerScrubError(error, [token]));
+  }
+}
+
+async function handleTrackerTest(db, input, request, p) {
+  const id = String(input.accountId ?? input.id ?? input.account ?? '').trim();
+  if (!id) throw new Error('Tracker account id is required');
+  const account = getTrackerAccount(db, id);
+  if (!account) throw new Error(`Tracker account not found: ${id}`);
+  return verifyTrackerAccount(account, { p });
+}
+
+function handleNumberingGet(db, input, request) {
+  const project = resolveTrackerProject(db, input, request, { required: true });
+  return projectNumbering(db, project);
+}
+
+function handleNumberingSet(db, input, request) {
+  if (input.confirm !== true) {
+    throw new Error('Confirmation required: pass confirm=true to change project numbering');
+  }
+  const project = resolveTrackerProject(db, input, request, { required: true });
+  return setProjectNumbering(db, project, input.start);
+}
+
+async function handleTrackerOperation(request) {
+  const db = dbFor(request.home);
+  const p = paths({ home: request.home || undefined });
+  const input = request.input ?? {};
+  switch (request.operation) {
+    case 'tracker_status':
+      return handleTrackerStatus(db, input, request, p);
+    case 'tracker_conflicts':
+      return handleTrackerConflicts(db, input, request, p);
+    case 'tracker_sync':
+      return handleTrackerSync(db, input, request);
+    case 'tracker_resolve':
+      return handleTrackerResolve(db, input, request, p);
+    case 'tracker_bind':
+      return handleTrackerBind(db, input, request);
+    case 'tracker_account_add':
+      return handleTrackerAccountAdd(db, input, request, p);
+    case 'tracker_test':
+      return await handleTrackerTest(db, input, request, p);
+    case 'numbering_get':
+      return handleNumberingGet(db, input, request);
+    case 'numbering_set':
+      return handleNumberingSet(db, input, request);
+    default:
+      throw new Error(`Unsupported tracker operation: ${request.operation}`);
+  }
+}
+
 try {
   const request = JSON.parse(await readStdin());
   assertRoleAllowsOperation(request.role, request.operation);
@@ -2228,6 +2559,10 @@ try {
     result = readDashboard(request.home || undefined);
   } else if (String(request.operation).startsWith('skills_')) {
     result = handleSkills(request);
+  } else if (String(request.operation).startsWith('tracker_')
+    || request.operation === 'numbering_get'
+    || request.operation === 'numbering_set') {
+    result = await handleTrackerOperation(request);
   } else if (request.operation === 'project_reconcile') {
     const db = dbFor(request.home);
     result = reconcileProjects(db, store, request);

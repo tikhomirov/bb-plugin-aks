@@ -3400,3 +3400,240 @@ describe("AKS task scope metadata regression", () => {
     expect(ctx.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
   });
 });
+
+describe("AKS tracker integrations", () => {
+  it("exposes tracker RPCs and agent tools with write-only token, queue-only sync and confirmed resolve", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-trackers-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "trackers");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_trk", name: "Trackers BB", sources: [{ path: workspace }] }],
+      threadMetadata: {
+        thr_trk_orch: { aksMode: "orchestrator" },
+        thr_trk_ver: { aksMode: "worker", aksRole: "verifier" },
+        thr_trk_impl: { aksMode: "worker", aksRole: "implementer", aksTaskId: "TRK-1" },
+      },
+    });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_trk", name: "Trackers", path: workspace, code: "TRK" });
+    await ctx.harness.behavior.callAgentTool(
+      "aks_recall",
+      { query: "bind tracker project" },
+      { projectId: "proj_trk", threadId: "thr_trk_orch" },
+    );
+    expect(bindingFor(ctx.root, "proj_trk")?.project_id).toBe("p_trk");
+
+    const token = "pat-plugin-write-only-token-778899";
+    const added = await ctx.harness.behavior.callRpc("tracker_account_add", {
+      id: "local-jira",
+      name: "Local Jira",
+      provider: "jira",
+      baseUrl: "https://jira.example.test",
+      authKind: "pat",
+      token,
+      confirm: true,
+    }) as Record<string, any>;
+    expect(added.ok).toBe(true);
+    expect(added.result?.account ?? added.account).toMatchObject({
+      id: "local-jira",
+      secret_ref: "AKS_TRACKER_LOCAL_JIRA",
+    });
+    expect(JSON.stringify(added)).not.toContain(token);
+    const secretFile = join(ctx.root, "aks-home", "config", "secrets.env");
+    expect((await lstat(secretFile)).mode & 0o777).toBe(0o600);
+    expect(await readFile(secretFile, "utf8")).toContain(token);
+    const dbCheck = new DatabaseSync(join(ctx.root, "aks-home", "data", "aks.db"));
+    const accountRows = dbCheck.prepare("SELECT * FROM tracker_accounts").all();
+    expect(JSON.stringify(accountRows)).not.toContain(token);
+    expect(accountRows[0]).toMatchObject({ id: "local-jira", secret_ref: "AKS_TRACKER_LOCAL_JIRA" });
+    dbCheck.close();
+
+    const bound = await ctx.harness.behavior.callRpc("tracker_bind", {
+      trackerId: "local-jira",
+      project: "TRK",
+      externalProjectKey: "EXT",
+      direction: "both",
+      importPolicy: "backlog",
+      confirm: true,
+    }) as Record<string, any>;
+    expect(bound.ok).toBe(true);
+
+    const db = new DatabaseSync(join(ctx.root, "aks-home", "data", "aks.db"));
+    const binding = db.prepare("SELECT id FROM tracker_projects WHERE tracker_id = 'local-jira'").get() as { id: number };
+    const timestamp = Date.now();
+    db.prepare(`INSERT INTO tasks(id, project_id, number, description, status, tags, tdd_required, dor, created_at, updated_at, revision)
+      VALUES('TRK-1', 'p_trk', 1, 'Tracked plugin task', 'in_progress', '[]', 0, '{}', ?, ?, 1)`)
+      .run(timestamp, timestamp);
+    const snapshot = JSON.stringify({
+      version: 2,
+      remote_version: "v1",
+      base: {
+        local: { description: "Base text", status: "in_progress" },
+        remote: { description: "Base text", status: "In Progress" },
+      },
+    });
+    const linkInfo = db.prepare(`INSERT INTO task_tracker_links(
+        task_id, tracker_project_id, external_id, external_key, external_url, remote_version,
+        sync_snapshot, sync_state, last_synced_at, created_at, updated_at
+      ) VALUES('TRK-1', ?, '20001', 'EXT-123', 'https://jira.example.test/browse/EXT-123', 'v1', ?, 'linked', ?, ?, ?)`)
+      .run(binding.id, snapshot, timestamp, timestamp, timestamp);
+    const linkId = Number(linkInfo.lastInsertRowid);
+    db.prepare(`INSERT INTO tracker_outbox(
+        tracker_project_id, task_id, link_id, operation, dedupe_key, payload, status, attempts,
+        available_at, created_at, updated_at
+      ) VALUES(?, 'TRK-1', ?, 'update_fields', 'pending:TRK-1', '{"summary":"Tracked plugin task"}', 'pending', 0, ?, ?, ?)`)
+      .run(binding.id, linkId, timestamp, timestamp, timestamp);
+    db.prepare(`INSERT INTO tracker_outbox(
+        tracker_project_id, task_id, link_id, operation, dedupe_key, payload, status, attempts,
+        available_at, last_error, created_at, updated_at
+      ) VALUES(?, 'TRK-1', ?, 'comment', 'failed:TRK-1', '{"body":"note"}', 'failed', 1, ?, 'HTTP 500 from Jira', ?, ?)`)
+      .run(binding.id, linkId, timestamp, timestamp, timestamp);
+    const descConflict = db.prepare(`INSERT INTO tracker_conflicts(
+        link_id, field, type, base_value, local_value, remote_value, status, created_at
+      ) VALUES(?, 'description', 'diverged', 'Base text', 'Local edit', 'Remote edit', 'open', ?)`)
+      .run(linkId, timestamp);
+    const statusConflict = db.prepare(`INSERT INTO tracker_conflicts(
+        link_id, field, type, base_value, local_value, remote_value, status, created_at
+      ) VALUES(?, 'status', 'diverged', 'in_progress', 'in_progress', 'Done', 'open', ?)`)
+      .run(linkId, timestamp);
+    db.close();
+
+    const status = await ctx.harness.behavior.callRpc("tracker_status", { project: "TRK" }) as Record<string, any>;
+    expect(status.accounts).toHaveLength(1);
+    expect(status.bindings[0]).toMatchObject({
+      project: "TRK",
+      external_project_key: "EXT",
+      direction: "both",
+      import: "backlog",
+    });
+    expect(status.bindings[0].counts).toMatchObject({ pending: 1, failed: 1, conflicts: 2 });
+    expect(status.bindings[0].outbox).toMatchObject({ pending: 1, failed: 1 });
+    expect(status.links[0]).toMatchObject({
+      task_id: "TRK-1",
+      external_key: "EXT-123",
+      external_url: "https://jira.example.test/browse/EXT-123",
+      sync_state: "linked",
+    });
+    expect(status.tasks[0]).toMatchObject({ id: "TRK-1", status: "in_progress" });
+    expect(JSON.stringify(status)).not.toContain(token);
+
+    const conflicts = await ctx.harness.behavior.callRpc("tracker_conflicts", { project: "TRK" }) as Record<string, any>;
+    expect(conflicts.conflicts).toHaveLength(2);
+
+    const orchestratorConfig = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "orchestrator" }),
+    );
+    const orchestratorTools = orchestratorConfig.tools.map((tool) => tool.name);
+    expect(orchestratorTools).toEqual(expect.arrayContaining([
+      "aks_tracker_status", "aks_tracker_sync", "aks_tracker_resolve_conflict",
+    ]));
+    const verifierConfig = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "worker", aksRole: "verifier" }),
+    );
+    const verifierTools = verifierConfig.tools.map((tool) => tool.name);
+    expect(verifierTools).toContain("aks_tracker_status");
+    expect(verifierTools).not.toContain("aks_tracker_sync");
+    expect(verifierTools).not.toContain("aks_tracker_resolve_conflict");
+
+    const statusTool = await ctx.harness.behavior.callAgentTool(
+      "aks_tracker_status",
+      { project: "TRK" },
+      { projectId: "proj_trk", threadId: "thr_trk_orch" },
+    );
+    expect(String(statusTool)).toContain("EXT-123");
+    expect(String(statusTool)).toContain("pending 1");
+    expect(String(statusTool)).not.toContain(token);
+    const verifierStatus = await ctx.harness.behavior.callAgentTool(
+      "aks_tracker_status",
+      { project: "TRK" },
+      { projectId: "proj_trk", threadId: "thr_trk_ver" },
+    );
+    expect(String(verifierStatus)).toContain("EXT-123");
+
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_tracker_sync",
+      { project: "TRK", direction: "push" },
+      { projectId: "proj_trk", threadId: "thr_trk_impl" },
+    )).rejects.toThrow(/not available|not allowed/i);
+
+    const started = Date.now();
+    const syncText = await ctx.harness.behavior.callAgentTool(
+      "aks_tracker_sync",
+      { project: "TRK", direction: "push" },
+      { projectId: "proj_trk", threadId: "thr_trk_orch" },
+    );
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(String(syncText)).toMatch(/queued/i);
+    const rpcSync = await ctx.harness.behavior.callRpc("tracker_sync", {
+      project: "TRK",
+      direction: "push",
+    }) as Record<string, any>;
+    expect(rpcSync).toMatchObject({ ok: true, message: expect.any(String) });
+    expect(rpcSync.result).toMatchObject({ ok: true, queued: true, status: "queued" });
+    const jobsDb = new DatabaseSync(join(ctx.root, "aks-home", "data", "aks.db"));
+    const queuedJobs = jobsDb.prepare("SELECT status FROM jobs WHERE kind = 'aks-tracker-sync'").all() as Array<{ status: string }>;
+    jobsDb.close();
+    expect(queuedJobs.some((job) => job.status === "queued")).toBe(true);
+
+    const failedRpcResolve = await ctx.harness.behavior.callRpc("tracker_resolve", {
+      conflictId: Number(descConflict.lastInsertRowid),
+      choice: "local",
+      confirm: false,
+    }) as Record<string, any>;
+    expect(failedRpcResolve.ok).toBe(false);
+    expect(failedRpcResolve.message).toMatch(/confirm/i);
+
+    const resolvedRpc = await ctx.harness.behavior.callRpc("tracker_resolve", {
+      conflictId: Number(descConflict.lastInsertRowid),
+      choice: "local",
+      note: "keep local",
+      confirm: true,
+    }) as Record<string, any>;
+    expect(resolvedRpc.ok).toBe(true);
+    expect(resolvedRpc.result?.conflict).toMatchObject({ status: "resolved", resolution: "local" });
+
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_tracker_resolve_conflict",
+      {
+        conflictId: Number(statusConflict.lastInsertRowid),
+        resolution: "local",
+        note: "keep progress",
+        confirm: false,
+      },
+      { projectId: "proj_trk", threadId: "thr_trk_orch" },
+    )).rejects.toThrow(/confirm/i);
+    const resolvedTool = await ctx.harness.behavior.callAgentTool(
+      "aks_tracker_resolve_conflict",
+      {
+        conflictId: Number(statusConflict.lastInsertRowid),
+        resolution: "local",
+        note: "keep progress",
+        confirm: true,
+      },
+      { projectId: "proj_trk", threadId: "thr_trk_orch" },
+    );
+    expect(String(resolvedTool)).toMatch(/resolved|local/i);
+    const remaining = await ctx.harness.behavior.callRpc("tracker_conflicts", { project: "TRK" }) as Record<string, any>;
+    expect(remaining.conflicts).toHaveLength(0);
+
+    const testMissing = await ctx.harness.behavior.callRpc("tracker_test", { accountId: "missing" }) as Record<string, any>;
+    expect(testMissing.ok).toBe(false);
+    expect(testMissing.message).toMatch(/not found/i);
+
+    const numbering = await ctx.harness.behavior.callRpc("numbering_get", { project: "TRK" }) as Record<string, any>;
+    expect(numbering).toMatchObject({ project: "TRK", next_number: 2, max_task_number: 1 });
+    const numberingDenied = await ctx.harness.behavior.callRpc("numbering_set", {
+      project: "TRK",
+      start: 5001,
+      confirm: false,
+    }) as Record<string, any>;
+    expect(numberingDenied.ok).toBe(false);
+    const numberingSet = await ctx.harness.behavior.callRpc("numbering_set", {
+      project: "TRK",
+      start: 5001,
+      confirm: true,
+    }) as Record<string, any>;
+    expect(numberingSet.ok).toBe(true);
+    expect(numberingSet.result).toMatchObject({ project: "TRK", next_number: 5001 });
+  });
+});

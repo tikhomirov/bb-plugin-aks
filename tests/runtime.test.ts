@@ -1,4 +1,4 @@
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -132,6 +132,22 @@ describe("managed AKS on a clean machine", () => {
     }, "orchestrator");
     const started = await call("task_start", { description: "Storage task", kind: "docs" }, "orchestrator");
     expect(started.status).toBe("in_progress");
+  });
+  it("times out a hung runtime request and reports in-flight aborts", async () => {
+    const config = await fixture();
+    const scriptRoot = await mkdtemp(join(tmpdir(), "aks-hang-"));
+    dirs.push(scriptRoot);
+    const sleeper = join(scriptRoot, "sleep-forever.sh");
+    await writeFile(sleeper, "#!/bin/sh\nexec sleep 5\n");
+    await chmod(sleeper, 0o755);
+    await expect(runKnowledge({ ...config, node: sleeper, timeoutMs: 80 }, {
+      operation: "status",
+    })).rejects.toThrow(/timed out/i);
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 30);
+    await expect(runKnowledge({ ...config, node: sleeper, signal: controller.signal }, {
+      operation: "status",
+    })).rejects.toThrow(/aborted/i);
   });
   it("reports missing Node instead of silently opening another storage", async () => {
     const config = await fixture();

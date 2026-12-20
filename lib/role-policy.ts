@@ -11,6 +11,10 @@ export const MEMORY_READ_TOOLS = ["aks_recall", "aks_get", "aks_history"] as con
 export const MEMORY_CORE_TOOLS = [...MEMORY_READ_TOOLS, "aks_remember"] as const;
 export const ALL_MEMORY_TOOLS = [...MEMORY_CORE_TOOLS, "aks_skills"] as const;
 export const STRATEGY_TOOLS = ["aks_strategy", "aks_plan", "aks_cycle", "aks_decision"] as const;
+export const TRACKER_READ_TOOLS = ["aks_tracker_status"] as const;
+export const TRACKER_ORCHESTRATOR_TOOLS = [
+  "aks_tracker_status", "aks_tracker_sync", "aks_tracker_resolve_conflict",
+] as const;
 
 export const ORCHESTRATION_TOOLS = [
   "aks_spawn_worker", "aks_worker_wait", "aks_worker_output", "aks_worker_send", "aks_worker_list",
@@ -26,6 +30,7 @@ export const ORCHESTRATOR_TOOLS = [
   "aks_task_unblock", "aks_task_reopen", "aks_task_done", "aks_task_get",
   "aks_task_list", "aks_task_assign", "aks_tdd_status", "aks_retro",
   ...STRATEGY_TOOLS,
+  ...TRACKER_ORCHESTRATOR_TOOLS,
   ...ORCHESTRATION_TOOLS,
 ] as const;
 
@@ -35,25 +40,25 @@ export const OFF_TOOLS = [...ALL_MEMORY_TOOLS, "aks_mode_enter"] as const;
 
 export const WORKER_TOOL_SETS: Record<WorkerRole, string[]> = {
   planner: [
-    ...ALL_MEMORY_TOOLS, "aks_project_status", "aks_task_get", "aks_task_list",
+    ...ALL_MEMORY_TOOLS, ...TRACKER_READ_TOOLS, "aks_project_status", "aks_task_get", "aks_task_list",
     "aks_task_start", "aks_task_set_dor", "aks_task_assign",
     ...STRATEGY_TOOLS,
   ],
   "test-writer": [
-    ...ALL_MEMORY_TOOLS, "aks_project_status", "aks_task_get", "aks_task_list",
+    ...ALL_MEMORY_TOOLS, ...TRACKER_READ_TOOLS, "aks_project_status", "aks_task_get", "aks_task_list",
     "aks_tdd_status", "aks_task_run", "aks_task_record_test",
   ],
   implementer: [
-    ...ALL_MEMORY_TOOLS, "aks_project_status", "aks_task_get", "aks_tdd_status",
+    ...ALL_MEMORY_TOOLS, ...TRACKER_READ_TOOLS, "aks_project_status", "aks_task_get", "aks_tdd_status",
     "aks_task_run", "aks_task_record_test", "aks_task_metrics", "aks_task_check",
     "aks_task_report",
   ],
   verifier: [
-    ...MEMORY_READ_TOOLS, "aks_skills", "aks_project_status", "aks_task_get",
+    ...MEMORY_READ_TOOLS, "aks_skills", ...TRACKER_READ_TOOLS, "aks_project_status", "aks_task_get",
     "aks_task_list", "aks_tdd_status", "aks_task_verify",
   ],
   researcher: [
-    ...MEMORY_READ_TOOLS, "aks_skills", "aks_project_status",
+    ...MEMORY_READ_TOOLS, "aks_skills", ...TRACKER_READ_TOOLS, "aks_project_status",
   ],
 };
 

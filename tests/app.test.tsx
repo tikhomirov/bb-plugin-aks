@@ -1350,4 +1350,311 @@ describe("AKS Memory page", () => {
     await vi.waitFor(() => expect(projectAdopt).toHaveBeenCalledWith({ projectId: "proj_demo" }));
     slot.lifecycle.unmount();
   });
+
+  it("renders the integrations tab with accounts, bindings, links, conflicts, write-only token and numbering", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const token = "super-secret-write-only-token";
+    let conflicts = [
+      {
+        id: 7,
+        task_id: "BAK-1",
+        link_id: 10,
+        tracker_project_id: 1,
+        field: "description",
+        type: "diverged",
+        base_value: "Base text",
+        local_value: "Local edit",
+        remote_value: "Remote edit",
+        status: "open",
+        resolution: null,
+        resolved_by: null,
+        resolved_at: null,
+        note: null,
+        external_key: "PROJ-123",
+        external_url: "https://jira.example.test/browse/PROJ-123",
+        created_at: 1700000000000,
+      },
+    ];
+    const statusResult = () => ({
+      scope: "project",
+      project: { id: "p_bak", code: "BAK", name: "Bak" },
+      task: null,
+      accounts: [
+        {
+          id: "jira-main",
+          provider: "jira",
+          name: "Jira Main",
+          base_url: "https://jira.example.test",
+          auth_kind: "pat",
+          secret_ref: "JIRA_PAT",
+          status: "active",
+        },
+      ],
+      bindings: [
+        {
+          id: 1,
+          tracker_id: "jira-main",
+          account: "jira-main",
+          provider: "jira",
+          project_id: "p_bak",
+          project: "BAK",
+          external_project_id: "PROJ",
+          external_project_key: "PROJ",
+          external_key: "PROJ",
+          direction: "both",
+          import: "backlog",
+          last_sync_at: 1700000000000,
+          last_error: "Timeout while pushing",
+          counts: { pending: 2, failed: 1, conflicts: conflicts.length, running: 0, done: 3, dead: 0, links: 1 },
+          outbox: { pending: 2, running: 0, done: 3, failed: 1, dead: 0 },
+          conflicts: conflicts.length,
+        },
+      ],
+      counts: { links: 1, outbox: { pending: 2, running: 0, done: 3, failed: 1, dead: 0 }, conflicts: conflicts.length },
+      links: [
+        {
+          id: 10,
+          task_id: "BAK-1",
+          tracker_project_id: 1,
+          tracker_id: "jira-main",
+          provider: "jira",
+          external_id: "10001",
+          external_key: "PROJ-123",
+          external_url: "https://jira.example.test/browse/PROJ-123",
+          url: "https://jira.example.test/browse/PROJ-123",
+          sync_state: "linked",
+        },
+      ],
+      tasks: [
+        {
+          id: "BAK-1",
+          description: "Tracked task",
+          status: "in_progress",
+          links: [
+            {
+              task_id: "BAK-1",
+              tracker_project_id: 1,
+              external_key: "PROJ-123",
+              external_url: "https://jira.example.test/browse/PROJ-123",
+              sync_state: "linked",
+            },
+          ],
+        },
+      ],
+      outbox: [],
+    });
+    let numbering = { project: "BAK", next_number: 5001, last_issued: 5000, max_task_number: 5000 };
+    const trackerStatus = vi.fn(async () => statusResult());
+    const trackerConflicts = vi.fn(async () => ({ conflicts }));
+    const trackerTest = vi.fn(async () => ({
+      ok: true,
+      message: "Соединение установлено: Tracker Bot",
+      result: { ok: true, account: "jira-main", user: { displayName: "Tracker Bot" } },
+    }));
+    const trackerSync = vi.fn(async () => ({
+      ok: true,
+      message: "Синхронизация поставлена в очередь",
+      result: { ok: true, queued: true, status: "queued", jobId: 42, pending: 2 },
+    }));
+    const trackerResolve = vi.fn(async (input: { conflictId: number; choice: string }) => {
+      conflicts = [];
+      return { ok: true, message: `Конфликт #${input.conflictId} разрешён (${input.choice})`, result: {} };
+    });
+    const trackerAccountAdd = vi.fn(async () => ({
+      ok: true,
+      message: "Аккаунт добавлен",
+      result: { ok: true, account: { id: "new-jira", secret_ref: "AKS_TRACKER_NEW_JIRA" } },
+    }));
+    const trackerBind = vi.fn(async () => ({
+      ok: true,
+      message: "Проект привязан",
+      result: { binding: { id: 2, project: "BAK", external_project_key: "PROJ" }, warning: null },
+    }));
+    const numberingGet = vi.fn(async () => numbering);
+    const numberingSet = vi.fn(async (input: { start: number }) => {
+      numbering = { ...numbering, next_number: input.start };
+      return { ok: true, message: "Номер обновлён", result: numbering };
+    });
+
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: {
+          dashboard: () => base,
+          activation_refresh: () => base.activation,
+          tracker_status: trackerStatus,
+          tracker_conflicts: trackerConflicts,
+          tracker_test: trackerTest,
+          tracker_sync: trackerSync,
+          tracker_resolve: trackerResolve,
+          tracker_account_add: trackerAccountAdd,
+          tracker_bind: trackerBind,
+          numbering_get: numberingGet,
+          numbering_set: numberingSet,
+        },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    try {
+      await slot.findByText("AKS Memory");
+      fireEvent.click(slot.getByRole("tab", { name: /Интеграции/ }));
+      await slot.findByText("Jira Main");
+      expect(await slot.findByText(/BAK.*PROJ/)).toBeTruthy();
+      expect(slot.getByText("pending 2")).toBeTruthy();
+      expect(slot.getByText("failed 1")).toBeTruthy();
+      expect(slot.getByText("conflicts 1")).toBeTruthy();
+      expect(slot.getByText(/Timeout while pushing/)).toBeTruthy();
+      const external = slot.getByRole("link", { name: /PROJ-123/ });
+      expect(external.getAttribute("href")).toBe("https://jira.example.test/browse/PROJ-123");
+      await slot.findByText(/5001/);
+      expect(numberingGet).toHaveBeenCalledWith({ project: "BAK" });
+
+      fireEvent.click(slot.getByRole("button", { name: /Test connection/ }));
+      await vi.waitFor(() => expect(trackerTest).toHaveBeenCalledWith({ accountId: "jira-main" }));
+      await slot.findByText(/Соединение установлено/);
+
+      fireEvent.click(slot.getByRole("button", { name: /Sync now/ }));
+      await vi.waitFor(() => expect(trackerSync).toHaveBeenCalledWith({ project: "BAK", direction: "both" }));
+      await slot.findByText(/Синхронизация поставлена в очередь/);
+
+      fireEvent.change(slot.getByLabelText("Решение конфликта #7"), { target: { value: "remote" } });
+      fireEvent.change(slot.getByLabelText("Комментарий к конфликту #7"), { target: { value: "Беру Jira" } });
+      fireEvent.click(slot.getByRole("button", { name: /Resolve conflict #7/ }));
+      fireEvent.click(await slot.findByRole("button", { name: "Подтвердить" }));
+      await vi.waitFor(() => expect(trackerResolve).toHaveBeenCalledWith({
+        conflictId: 7,
+        choice: "remote",
+        note: "Беру Jira",
+        confirm: true,
+      }));
+
+      const tokenInput = slot.getByLabelText("Токен") as HTMLInputElement;
+      expect(tokenInput.type).toBe("password");
+      fireEvent.change(slot.getByLabelText("ID аккаунта"), { target: { value: "new-jira" } });
+      fireEvent.change(slot.getByLabelText("Название аккаунта"), { target: { value: "New Jira" } });
+      fireEvent.change(slot.getByLabelText("URL Jira"), { target: { value: "https://new.example.test" } });
+      fireEvent.change(tokenInput, { target: { value: token } });
+      await vi.waitFor(() => expect((slot.getByRole("button", { name: "Добавить аккаунт" }) as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(slot.getByRole("button", { name: "Добавить аккаунт" }));
+      await vi.waitFor(() => expect(trackerAccountAdd).toHaveBeenCalledWith(expect.objectContaining({
+        id: "new-jira",
+        name: "New Jira",
+        provider: "jira",
+        baseUrl: "https://new.example.test",
+        authKind: "pat",
+        token,
+        confirm: true,
+      })));
+      await vi.waitFor(() => expect((slot.getByLabelText("Токен") as HTMLInputElement).value).toBe(""));
+      expect(document.body.textContent ?? "").not.toContain(token);
+
+      fireEvent.change(slot.getByLabelText("Аккаунт для привязки"), { target: { value: "jira-main" } });
+      fireEvent.change(slot.getByLabelText("AKS проект для привязки"), { target: { value: "BAK" } });
+      fireEvent.change(slot.getByLabelText("Внешний ключ для привязки"), { target: { value: "PROJ" } });
+      fireEvent.change(slot.getByLabelText("Направление привязки"), { target: { value: "both" } });
+      fireEvent.change(slot.getByLabelText("Политика импорта"), { target: { value: "backlog" } });
+      await vi.waitFor(() => expect((slot.getByRole("button", { name: "Привязать проект" }) as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(slot.getByRole("button", { name: "Привязать проект" }));
+      await vi.waitFor(() => expect(trackerBind).toHaveBeenCalledWith({
+        trackerId: "jira-main",
+        project: "BAK",
+        externalProjectKey: "PROJ",
+        direction: "both",
+        importPolicy: "backlog",
+        confirm: true,
+      }));
+
+      fireEvent.change(slot.getByLabelText("Новый следующий номер"), { target: { value: "6000" } });
+      await vi.waitFor(() => expect((slot.getByRole("button", { name: "Сохранить номер" }) as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(slot.getByRole("button", { name: "Сохранить номер" }));
+      fireEvent.click(await slot.findByRole("button", { name: "Подтвердить номер" }));
+      await vi.waitFor(() => expect(numberingSet).toHaveBeenCalledWith({
+        project: "BAK",
+        start: 6000,
+        confirm: true,
+      }));
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("shows RPC timeout and abort errors on the integrations tab without freezing", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const statusPayload = {
+      scope: "all",
+      project: null,
+      task: null,
+      accounts: [],
+      bindings: [{
+        id: 1,
+        tracker_id: "jira-main",
+        provider: "jira",
+        project_id: "p_bak",
+        project: "BAK",
+        external_project_id: "PROJ",
+        external_project_key: "PROJ",
+        external_key: "PROJ",
+        direction: "push",
+        import: "off",
+        last_sync_at: null,
+        last_error: null,
+        counts: { pending: 1, failed: 0, conflicts: 0, running: 0, done: 0, dead: 0, links: 0 },
+        outbox: { pending: 1, running: 0, done: 0, failed: 0, dead: 0 },
+        conflicts: 0,
+      }],
+      counts: { links: 0, outbox: { pending: 1, running: 0, done: 0, failed: 0, dead: 0 }, conflicts: 0 },
+      links: [],
+      tasks: [],
+      outbox: [],
+    };
+    const trackerStatus = vi.fn()
+      .mockRejectedValueOnce(new Error("AKS operation timed out after 30 seconds"))
+      .mockResolvedValue(statusPayload);
+    const trackerConflicts = vi.fn(async () => ({ conflicts: [] }));
+    const trackerSync = vi.fn(async () => { throw new Error("AKS request was aborted"); });
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: {
+          dashboard: () => base,
+          activation_refresh: () => base.activation,
+          tracker_status: trackerStatus,
+          tracker_conflicts: trackerConflicts,
+          tracker_test: vi.fn(),
+          tracker_sync: trackerSync,
+          tracker_resolve: vi.fn(),
+          tracker_account_add: vi.fn(),
+          tracker_bind: vi.fn(),
+          numbering_get: vi.fn(async () => ({ project: "BAK", next_number: 1, last_issued: null, max_task_number: 0 })),
+          numbering_set: vi.fn(),
+        },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    try {
+      await slot.findByText("AKS Memory");
+      fireEvent.click(slot.getByRole("tab", { name: /Интеграции/ }));
+      const alert = await slot.findByRole("alert");
+      expect(alert.textContent).toMatch(/timed out/);
+      const retry = slot.getByRole("button", { name: "Повторить" }) as HTMLButtonElement;
+      expect(retry.disabled).toBe(false);
+      fireEvent.click(retry);
+      await slot.findByText(/BAK.*PROJ/);
+      expect(trackerStatus).toHaveBeenCalledTimes(2);
+
+      const syncButton = slot.getByRole("button", { name: /Sync now/ }) as HTMLButtonElement;
+      fireEvent.click(syncButton);
+      await vi.waitFor(() => expect(trackerSync).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(slot.getByRole("alert").textContent).toMatch(/aborted/));
+      await vi.waitFor(() => expect((slot.getByRole("button", { name: /Sync now/ }) as HTMLButtonElement).disabled).toBe(false));
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
 });
