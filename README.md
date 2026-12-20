@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/banner-bb-plugin.png" alt="AKS Memory for BB">
+  <img src="docs/images/banner-bb-plugin-v2.png" alt="AKS Memory for BB">
 </p>
 
 <p align="center">Memory, tasks, workers and skills for BB.</p>

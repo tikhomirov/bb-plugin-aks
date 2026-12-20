@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/banner-bb-plugin.ru.png" alt="AKS Memory для BB">
+  <img src="docs/images/banner-bb-plugin-v2.ru.png" alt="AKS Memory для BB">
 </p>
 
 <p align="center">Память, задачи, worker-треды и навыки для BB.</p>
