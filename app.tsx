@@ -1897,7 +1897,7 @@ function ContextTab({ data }: { data: DashboardData }) {
         <StatCard
           label="Всегда в контексте"
           value={`≈ ${formatNumber(context.alwaysOnTokens)} токенов`}
-          hint={`${formatNumber(context.skillSummaryTokens)} — описание навыка, ${formatNumber(context.toolInstructionsTokens)} — инструкции инструментов`}
+          hint={`${formatNumber(context.skillSummaryTokens)} — описание навыка, ${formatNumber(context.toolInstructionsTokens)} — все инструкции инструментов, максимум по режиму с учётом инструкций режима`}
           icon="Layers"
         />
         <StatCard

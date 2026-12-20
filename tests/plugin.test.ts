@@ -275,15 +275,26 @@ async function setup(options: {
   };
 }
 
-function agentConfigContext(pluginMetadata: Record<string, unknown> = {}) {
+function agentConfigContext(
+  pluginMetadata: Record<string, unknown> = {},
+  options: { providerId?: string; environmentPath?: string } = {},
+) {
   return {
     pluginMetadata,
     thread: { id: "thr_mode", title: null, parentThreadId: null, sourceThreadId: null },
     project: { id: "proj_mode", kind: "standard", name: "Mode", gitRemoteUrl: null },
-    environment: null,
+    environment: options.environmentPath
+      ? {
+        id: "env_mode",
+        name: "Mode env",
+        path: options.environmentPath,
+        branchName: null,
+        workspaceProvisionType: null,
+      }
+      : null,
     host: null,
     provider: {
-      id: "claude",
+      id: options.providerId ?? "claude",
       model: "sonnet",
       capabilities: { supportsNativeUserQuestion: false },
     },
@@ -2028,6 +2039,107 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
 
 
 describe("AKS modes, roles and BB thread orchestration", () => {
+  it("adds AKS instruction blocks once and skips core when the agent already has AKS rules", async () => {
+    const ctx = await setup();
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+
+    const noFiles = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "orchestrator" }, { providerId: "provider_default" }),
+    );
+    const text = String(noFiles.instructions ?? "");
+    expect(text.match(/<!-- aks:block:core:v1:start -->/g)).toHaveLength(1);
+    expect(text.match(/<!-- aks:block:mode:orchestrator:v1:start -->/g)).toHaveLength(1);
+
+    const again = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "orchestrator" }, { providerId: "provider_default" }),
+    );
+    expect(again.instructions).toBe(text);
+
+    await mkdir(join(ctx.bbHome, ".bb"), { recursive: true });
+    await writeFile(
+      join(ctx.bbHome, ".bb", "AGENTS.md"),
+      "<!-- aks:managed:start -->\n# AKS: memory and work\n- rule\n<!-- aks:managed:end -->\n",
+    );
+    const bbRules = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "orchestrator" }, { providerId: "provider_default" }),
+    );
+    expect(bbRules.instructions).not.toContain("<!-- aks:block:core:v1:start -->");
+    expect(bbRules.instructions).toContain("<!-- aks:block:mode:orchestrator:v1:start -->");
+    await rm(join(ctx.bbHome, ".bb", "AGENTS.md"));
+
+    await mkdir(join(ctx.bbHome, ".claude"), { recursive: true });
+    await writeFile(
+      join(ctx.bbHome, ".claude", "CLAUDE.md"),
+      "<!-- aks:managed:start -->\n# AKS: memory and work\n- rule\n<!-- aks:managed:end -->\n",
+    );
+    const claude = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "orchestrator" }, { providerId: "claude" }),
+    );
+    expect(claude.instructions).not.toContain("<!-- aks:block:core:v1:start -->");
+    expect(claude.instructions).toContain("<!-- aks:block:mode:orchestrator:v1:start -->");
+
+    const manifestRules = join(ctx.bbHome, "custom-agent-rules.md");
+    await mkdir(join(ctx.bbHome, ".config", "aks", "agents"), { recursive: true });
+    await writeFile(manifestRules, "# AKS: memory and work\n- installed for custom agent\n");
+    await writeFile(
+      join(ctx.bbHome, ".config", "aks", "agents", "custom.json"),
+      JSON.stringify({ name: "custom", rules: manifestRules }),
+    );
+    const customProvider = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "strategist" }, { providerId: "custom-agent" }),
+    );
+    expect(customProvider.instructions).not.toContain("<!-- aks:block:core:v1:start -->");
+    expect(customProvider.instructions).toContain("<!-- aks:block:mode:strategist:v1:start -->");
+
+    // A substring match must not steal "pi" from an unrelated provider id.
+    await mkdir(join(ctx.bbHome, ".pi"), { recursive: true });
+    await writeFile(join(ctx.bbHome, ".pi", "AGENTS.md"), "# AKS: memory and work\n");
+    const anthropic = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "orchestrator" }, { providerId: "anthropic" }),
+    );
+    expect(anthropic.instructions).toContain("<!-- aks:block:core:v1:start -->");
+
+    const workspace = join(ctx.root, "workspace_mode");
+    await mkdir(join(workspace, ".bb"), { recursive: true });
+    await writeFile(
+      join(workspace, ".bb", "AGENTS.md"),
+      "<!-- aks:block:core:v1:start -->\nCore\n<!-- aks:block:core:v1:end -->\n",
+    );
+    const workspaceCore = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "worker", aksRole: "verifier" }, {
+        providerId: "provider_default",
+        environmentPath: workspace,
+      }),
+    );
+    expect(workspaceCore.instructions).not.toContain("<!-- aks:block:core:v1:start -->");
+    expect(workspaceCore.instructions).toContain("<!-- aks:block:mode:worker:verifier:v1:start -->");
+    expect(workspaceCore.instructions).not.toContain("<!-- aks:block:mode:orchestrator:v1:start -->");
+  });
+
+  it("keeps per-tool instructions unique and reports their actual volume", async () => {
+    const ctx = await setup();
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    const tools = ctx.harness.inspection.registrations.agentTools;
+    const withInstructions = tools.filter((tool) => Boolean(tool.instructions));
+    const texts = withInstructions.map((tool) => String(tool.instructions));
+    expect(new Set(texts).size).toBe(texts.length);
+    expect(withInstructions.length).toBeLessThanOrEqual(12);
+    const totalChars = texts.reduce((sum, value) => sum + value.length, 0);
+    expect(totalChars).toBeLessThan(8000);
+
+    const data = await ctx.harness.behavior.callRpc("dashboard", null) as Record<string, any>;
+    expect(data.context.toolInstructionsChars).toBe(totalChars);
+    expect(data.context.toolInstructionsTokens).toBe(Math.ceil(totalChars / 4));
+
+    const orchestrator = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "orchestrator" }, { providerId: "provider_default" }),
+    );
+    const selectedTexts = orchestrator.tools
+      .filter((tool) => Boolean(tool.instructions))
+      .map((tool) => String(tool.instructions));
+    expect(new Set(selectedTexts).size).toBe(selectedTexts.length);
+  });
+
   it("filters tools and instructions per mode/role and switches mode by RPC and message hook", async () => {
     const ctx = await setup();
     expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);

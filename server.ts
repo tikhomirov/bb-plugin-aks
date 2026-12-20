@@ -1,10 +1,14 @@
 // bb-plugin-aks — AKS as BB's single durable memory system.
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import {
   defineRpcContract,
   type BbPluginApi,
+  type PluginAgentConfigurationContext,
   type PluginAgentToolContext,
   type PluginAgentToolRegistrationBase,
   type PluginAgentToolResult,
@@ -24,7 +28,8 @@ import {
   WORKER_POLICIES,
   WORKER_ROLES,
   WORKER_TOOL_SETS,
-  instructionsForState,
+  coreInstructionBlock,
+  modeInstructionBlock,
   isWorkerRole,
   normalizeModeRole,
   parseThreadMetadata,
@@ -35,6 +40,7 @@ import {
   type ThreadModeState,
   type WorkerRole,
 } from "./lib/role-policy";
+import { renderMissingInstructionBlocks } from "./lib/instruction-blocks";
 
 export { WORKER_ROLES, parseThreadMetadata, resolveCanonicalTaskId };
 export type { AksMode, WorkerRole };
@@ -55,16 +61,15 @@ const MEMORY_TYPES = [
 const MAX_TOOL_TEXT = 24_000;
 const PLUGIN_SKILL_NAME = "aks-memory";
 const TOOL_INSTRUCTIONS = {
-  recall: "AKS is this BB installation's single durable memory. Use aks_recall before asking the user to repeat a known project decision, rule, or preference; use aks_remember for confirmed durable facts, decisions, rules, feedback, and preferences. Do not duplicate memory in another store. Scope project is the default; global requires explicit scope=\"global\".",
-  remember: "Store only durable knowledge the user confirmed or a verified project decision. Keep one fact per memory with a stable key. Replace an existing memory only with its current expectedRevision; read it with aks_get first.",
-  history: "Use aks_history for past discussions outside current context. BB results are filtered to the current project, and the response notes when BB search returned a partial page.",
-  skills: "Use aks_skills to inspect active AKS skills shared by agents before inventing a new procedure. After a repeatable multi-step procedure not covered by an active skill, create a draft with action=\"draft\"; drafts are inactive until a person promotes them. Online search results are suggestions only — ask the user before installing external skills or sources.",
-  tdd: "Use aks_tdd_status to inspect failing_test_exists, tests_pass, mutation_score, coverage, test_types, checks_passed, repair_attempts, artifact_id and verifier state for an AKS task before claiming it is ready. Evidence must come from real command runs recorded with aks_task_run (RED expect=fail with reason, GREEN expect=pass on the current artifact); claims without runs do not satisfy gates. Use aks_task_done only after TDD, DoD, report, verifier and any required human review gates pass; it rejects incomplete work and is idempotent with operationId and expectedRevision.",
-  lifecycle: "Full AKS task cycle in BB: the orchestrator never performs requested actions itself or asks the user to leave Plan mode; it turns every «сделай/исправь/добавь» request into AKS tasks and delegates execution to BB worker threads spawned with aks_spawn_worker, operating on ready information, worker reports and evidence. aks_project_status first to confirm path, code, quality gates and warnings. The orchestrator starts the task with aks_task_start and fills DoR with aks_task_set_dor; code changes happen only in worker threads in a working copy. Workers record real RED/GREEN command runs with aks_task_run (kind test|check, expect pass|fail), report metrics with aks_task_metrics, create and fill Reports/<ID>.md via aks_task_report, and an independent verifier calls aks_task_verify on the same artifact. The orchestrator accepts the result and closes with aks_task_done only when all gates pass. Use aks_task_repair on failed attempts, aks_task_unblock or aks_task_reopen only with an explicit reason, aks_task_get/aks_task_list to inspect, and aks_retro for project quality trends. Prefer these tools over raw shell aks commands.",
-  verify: "Use aks_task_verify with role verifier only for independent verification on the current artifact; never claim human approval from an agent. The verifier must be a different thread/agent from the assignee and from every executor of this attempt. Set fail=true with a note when evidence is missing, stale or from another revision, otherwise pass after tests, coverage, mutation, test types, static checks and report are ready. Do not verify your own unfinished work as a substitute for a separate verifier thread when one is required.",
-  project: "Use aks_project_status to inspect the current project binding: path, code, quality.yml presence, enabled gates and duplicate warnings. A pathless project must be bound to its BB source path (or initialized with aks project init --code ABC) before gated task operations and reports can succeed. Use project binding RPC/CLI to rebind duplicate bb_* projects to the canonical AKS project instead of creating new duplicates.",
-  strategy: "Use aks_strategy for product direction (vision, value, differentiation, goals, metrics, guardrails), aks_plan to turn a strategy into an executable plan with scope, assumptions, risks and rollback, aks_cycle to run hypothesis-driven development cycles with baseline/evaluation/verdict and the stop rule, and aks_decision to record options and resolve blocking decisions. Check aks_cycle action=status before starting another cycle; stop when it recommends stop or guardrails regress. Blocking decisions block task start/unblock until resolved. Strategist mode owns direction, and the planner role owns planning; implementation evidence stays with code worker roles.",
-  tracker: "Use aks_tracker_status to inspect tracker integration accounts (without secrets), bindings with direction/import policy and pending/failed/conflict counters, open conflicts and external issue keys/URLs for the current project; it is read-only and available to read roles. Use aks_tracker_sync only to enqueue an asynchronous background sync: it performs no HTTP inside the call and returns queued status, while the AKS timer/worker delivers the outbox and pull later. Resolve a tracker conflict with aks_tracker_resolve_conflict only from orchestrator/strategist mode and only after the human explicitly chooses local, remote or merge and confirms with confirm=true; gated tasks cannot be closed from the tracker.",
+  recall: "AKS is this installation's single durable memory. Use aks_recall before asking the user to repeat a known project decision, rule, or preference; never duplicate memory in another store. Scope defaults to project; global needs explicit scope=\"global\".",
+  remember: "Store only confirmed durable knowledge; keep one fact per memory with a stable key. For replacement call aks_get first and pass the current expectedRevision with replace: true.",
+  history: "Search past discussions outside current context; BB results are filtered to the current project and the response notes partial pages.",
+  skills: "Inspect active skills before inventing a procedure. Drafts stay inactive until a person promotes them; global skills are managed by the human. Online results are suggestions only — ask the user before installing anything.",
+  tdd: "Evidence must come from real aks_task_run runs (RED expect=fail with reason, GREEN expect=pass on the current artifact); claims without runs do not satisfy gates. aks_task_done requires all TDD, DoD, report, verifier and required human review gates; it is idempotent with operationId and expectedRevision.",
+  verify: "Independent verifier only, on the current artifact and a different thread from the assignee and every executor. Set fail=true with a note when evidence is missing, stale or from another revision; never claim human approval.",
+  project: "Inspect the current project binding: path, code, quality.yml, gates and duplicates. Fix a pathless or duplicate binding before gated task operations.",
+  strategy: "Product direction and planning: aks_strategy (vision, value, goals, metrics, guardrails), aks_plan, aks_cycle and aks_decision. Check aks_cycle action=status before another cycle and stop when it recommends stop or guardrails regress; blocking decisions block task start/unblock.",
+  tracker: "Use aks_tracker_status to inspect accounts (no secrets), bindings, counters, conflicts, recent sync jobs and external links. aks_tracker_sync only enqueues a job: queued does not mean synced; check aks_tracker_status for the outcome. Resolve conflicts only after the human chooses local/remote/merge and confirms with confirm=true; gated tasks cannot be closed from the tracker.",
 } as const;
 
 export const activationStatusSchema = z.object({
@@ -1442,6 +1447,89 @@ function skillSummaryFromText(text: string): string {
   return `${name} ${description}`.trim();
 }
 
+const MAX_INSTRUCTION_FILE_CHARS = 200_000;
+
+function readInstructionFile(filePath: string): string | null {
+  try {
+    const text = readFileSync(filePath, "utf8");
+    if (!text.trim()) return null;
+    return text.length > MAX_INSTRUCTION_FILE_CHARS ? text.slice(0, MAX_INSTRUCTION_FILE_CHARS) : text;
+  } catch {
+    return null;
+  }
+}
+
+function providerIdMatches(id: string, agentName: string): boolean {
+  if (!id || !agentName) return false;
+  const tokens = (value: string) => value.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const idTokens = tokens(id);
+  const nameTokens = tokens(agentName);
+  if (id === agentName) return true;
+  return idTokens.some((token) => nameTokens.includes(token));
+}
+
+function providerInstructionPaths(home: string, providerId: string): string[] {
+  const id = providerId.trim().toLowerCase();
+  if (!id) return [];
+  const paths: string[] = [];
+  const known: Array<[string, string]> = [
+    ["opencode", join(home, ".config", "opencode", "AGENTS.md")],
+    ["claude", join(home, ".claude", "CLAUDE.md")],
+    ["codex", join(home, ".codex", "AGENTS.md")],
+    ["hermes", join(home, ".hermes", "AGENTS.md")],
+    ["pi", join(home, ".pi", "AGENTS.md")],
+  ];
+  for (const [name, file] of known) {
+    if (providerIdMatches(id, name)) paths.push(file);
+  }
+  // AKS agent manifests point at the real rules file for each configured agent.
+  const agentsDir = join(home, ".config", "aks", "agents");
+  try {
+    for (const entry of readdirSync(agentsDir)) {
+      if (!entry.endsWith(".json")) continue;
+      try {
+        const manifest = JSON.parse(readFileSync(join(agentsDir, entry), "utf8")) as {
+          name?: unknown;
+          rules?: unknown;
+        };
+        const name = typeof manifest.name === "string" ? manifest.name.trim() : "";
+        const rules = typeof manifest.rules === "string" ? manifest.rules.trim() : "";
+        if (!name || !rules) continue;
+        if (providerIdMatches(id, name)) paths.push(rules);
+      } catch { /* ignore malformed manifest */ }
+    }
+  } catch { /* no AKS manifests */ }
+  return paths;
+}
+
+function collectExistingInstructionTexts(
+  context: PluginAgentConfigurationContext,
+  extraDataDir: string | null,
+): string[] {
+  const home = process.env.AKS_BB_HOME?.trim()
+    || process.env.AKS_USER_HOME?.trim()
+    || homedir();
+  const candidates = new Set<string>();
+  // Instructions BB itself injects into the thread.
+  if (extraDataDir) candidates.add(join(extraDataDir, "AGENTS.md"));
+  candidates.add(join(home, ".bb", "AGENTS.md"));
+  const workspace = context.environment?.path?.trim();
+  if (workspace) {
+    candidates.add(join(workspace, ".bb", "AGENTS.md"));
+    candidates.add(join(workspace, "AGENTS.md"));
+  }
+  // Rules loaded natively by the provider agent.
+  for (const file of providerInstructionPaths(home, String(context.provider?.id ?? ""))) {
+    candidates.add(file);
+  }
+  const texts: string[] = [];
+  for (const file of candidates) {
+    const text = readInstructionFile(file);
+    if (text) texts.push(text);
+  }
+  return texts;
+}
+
 export default async function plugin(bb: BbPluginApi) {
   bb.log.info("loaded");
 
@@ -2643,6 +2731,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   const registeredToolNames: string[] = [];
+  const registeredToolInstructions = new Map<string, string>();
 
   async function contextStats(
     recallMaxTokens: number,
@@ -2650,7 +2739,7 @@ export default async function plugin(bb: BbPluginApi) {
   ): Promise<DashboardData["context"]> {
     const skillText = await readSkillText();
     const summary = skillSummaryFromText(skillText);
-    const toolInstructionsChars = Object.values(TOOL_INSTRUCTIONS)
+    const toolInstructionsChars = [...registeredToolInstructions.values()]
       .reduce((sum, value) => sum + value.length, 0);
     const skillSummaryTokens = Math.ceil(summary.length / 4);
     const toolInstructionsTokens = Math.ceil(toolInstructionsChars / 4);
@@ -2665,7 +2754,15 @@ export default async function plugin(bb: BbPluginApi) {
     ];
     const modes = Object.fromEntries(modeStates.map(({ key, state }) => {
       const tools = toolsForState(state);
-      const chars = instructionsForState(state).length;
+      const toolChars = tools.reduce(
+        (sum, name) => sum + (registeredToolInstructions.get(name)?.length ?? 0),
+        0,
+      );
+      const blockChars = renderMissingInstructionBlocks([], [
+        coreInstructionBlock(),
+        modeInstructionBlock(state),
+      ]).length;
+      const chars = blockChars + toolChars;
       return [key, {
         tools,
         toolCount: tools.length,
@@ -2673,6 +2770,7 @@ export default async function plugin(bb: BbPluginApi) {
         instructionsTokens: Math.ceil(chars / 4),
       }];
     }));
+    const maxModeTokens = Math.max(0, ...Object.values(modes).map((mode) => mode.instructionsTokens));
     return {
       skillName: PLUGIN_SKILL_NAME,
       skillChars: skillText.length,
@@ -2683,7 +2781,7 @@ export default async function plugin(bb: BbPluginApi) {
       toolNames: [...registeredToolNames],
       toolInstructionsChars,
       toolInstructionsTokens,
-      alwaysOnTokens: skillSummaryTokens + toolInstructionsTokens,
+      alwaysOnTokens: skillSummaryTokens + maxModeTokens,
       recallMaxTokens,
       historyMaxTokens,
       modes,
@@ -3641,6 +3739,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
   ): void {
     registeredToolNames.push(definition.name);
+    if (definition.instructions) registeredToolInstructions.set(definition.name, definition.instructions);
     bb.agents.registerTool(definition);
   }
 
@@ -3716,7 +3815,6 @@ export default async function plugin(bb: BbPluginApi) {
       return formatMemory(result);
     },
   });
-
   registerAgentTool({
     name: "aks_history",
     description: "Search historical discussions for the current project across AKS external history and BB conversations. Returns source details and thread links when available.",
@@ -3960,7 +4058,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_tracker_sync",
     description: "Enqueue a background tracker sync (push/pull/both) for the current project. Performs no HTTP inside the call and returns immediately with queued status; the AKS timer/worker drains the outbox later. Orchestrator/strategist only.",
-    instructions: TOOL_INSTRUCTIONS.tracker,
     presentation: {
       label: { pending: "Queueing tracker sync", completed: "Queued tracker sync" },
     },
@@ -3988,7 +4085,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_tracker_resolve_conflict",
     description: "Resolve one tracker sync conflict by choosing local, remote or merge. Orchestrator/strategist only and requires explicit confirm=true after the human decision; gated remote_closed conflicts cannot be closed from the tracker and must be resolved locally or via aks_task_done.",
-    instructions: TOOL_INSTRUCTIONS.tracker,
     presentation: {
       label: { pending: "Resolving tracker conflict", completed: "Resolved tracker conflict" },
     },
@@ -4025,7 +4121,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_tdd_status",
     description: "Show TDD/DoD status for an AKS task: failing_test_exists, tests_pass, mutation_score, repair_attempts, coverage, verifier and issues.",
-    instructions: TOOL_INSTRUCTIONS.tdd,
     presentation: {
       label: { pending: "Reading AKS TDD status", completed: "Read AKS TDD status" },
     },
@@ -4258,7 +4353,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_task_start",
     description: "Start or create an AKS task. Applies DoR/TDD gates from .ai/quality.yml; returns a clear blocked error with the task ID and missing fields until DoR and a failing test are recorded. Idempotent with operationId and guarded by expectedRevision.",
-    instructions: TOOL_INSTRUCTIONS.lifecycle,
     presentation: {
       label: { pending: "Starting AKS task", completed: "Started AKS task" },
     },
@@ -4305,7 +4399,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_task_set_dor",
     description: "Fill one Definition of Ready field for a blocked or planned AKS task (for example acceptance_criteria, test_plan, dependencies, constraints).",
-    instructions: TOOL_INSTRUCTIONS.lifecycle,
     presentation: {
       label: { pending: "Updating AKS DoR", completed: "Updated AKS DoR" },
     },
@@ -4330,7 +4423,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_task_record_test",
     description: "Legacy test-status claim for an AKS task. Claims do not satisfy TDD gates in the hardened core; use aks_task_run to execute the real RED/GREEN command and record evidence.",
-    instructions: TOOL_INSTRUCTIONS.lifecycle,
     presentation: {
       label: { pending: "Recording AKS test", completed: "Recorded AKS test" },
     },
@@ -4362,7 +4454,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_task_run",
     description: "Run a real test or check command for an AKS task and record the execution as evidence (exit code, artifact snapshot, output file). RED runs use expect=\"fail\" with a reason that must appear in the failure output; GREEN/check runs use expect=\"pass\". Only valid runs on the current artifact satisfy gates; claims recorded without a run do not.",
-    instructions: TOOL_INSTRUCTIONS.tdd,
     presentation: {
       label: { pending: "Running AKS evidence command", completed: "Recorded AKS evidence run" },
     },
@@ -4404,7 +4495,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_task_check",
     description: "Legacy static analysis check claim for an AKS task. Claims do not satisfy gates in the hardened core; use aks_task_run kind=\"check\" with the real command.",
-    instructions: TOOL_INSTRUCTIONS.lifecycle,
     presentation: {
       label: { pending: "Recording AKS check", completed: "Recorded AKS check" },
     },
@@ -4437,7 +4527,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_task_repair",
     description: "Record a failed repair attempt for an AKS task. Reaching the limit blocks and escalates the task to a human with a repair report.",
-    instructions: TOOL_INSTRUCTIONS.lifecycle,
     presentation: {
       label: { pending: "Recording AKS repair", completed: "Recorded AKS repair" },
     },
@@ -4466,7 +4555,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_task_metrics",
     description: "Record coverage and/or mutation score metrics for an AKS task (calls task_coverage and/or task_mutation).",
-    instructions: TOOL_INSTRUCTIONS.lifecycle,
     presentation: {
       label: { pending: "Recording AKS metrics", completed: "Recorded AKS metrics" },
     },
@@ -4556,7 +4644,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_task_unblock",
     description: "Unblock a blocked AKS task when its DoR/TDD blockers are resolved or an explicit human reason is recorded.",
-    instructions: TOOL_INSTRUCTIONS.lifecycle,
     presentation: {
       label: { pending: "Unblocking AKS task", completed: "Unblocked AKS task" },
     },
@@ -4580,7 +4667,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_task_reopen",
     description: "Reopen a closed AKS task for rework with an optional note.",
-    instructions: TOOL_INSTRUCTIONS.lifecycle,
     presentation: {
       label: { pending: "Reopening AKS task", completed: "Reopened AKS task" },
     },
@@ -4608,7 +4694,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_task_report",
     description: "Create or check the Reports/<ID>.md report file for an AKS task. Fill it with RED/GREEN evidence and results before closing.",
-    instructions: TOOL_INSTRUCTIONS.lifecycle,
     presentation: {
       label: { pending: "Creating AKS report", completed: "Created AKS report" },
     },
@@ -4636,7 +4721,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_task_get",
     description: "Read one AKS task with tags, DoR, TDD status, metrics, verification and recent events.",
-    instructions: TOOL_INSTRUCTIONS.lifecycle,
     presentation: {
       label: { pending: "Reading AKS task", completed: "Read AKS task" },
     },
@@ -4653,7 +4737,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_task_list",
     description: "List AKS tasks in the current project, optionally filtered by status.",
-    instructions: TOOL_INSTRUCTIONS.lifecycle,
     presentation: {
       label: { pending: "Listing AKS tasks", completed: "Listed AKS tasks" },
     },
@@ -4670,7 +4753,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_retro",
     description: "Show a quality retrospective for the current AKS project: TDD adherence, average score, rework, blocked reasons and improvements.",
-    instructions: TOOL_INSTRUCTIONS.lifecycle,
     presentation: {
       label: { pending: "Building AKS retro", completed: "Built AKS retro" },
     },
@@ -4731,7 +4813,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_plan",
     description: "Create, list or read an AKS plan linked to a strategy: goal, scope, assumptions, risks and rollback plan.",
-    instructions: TOOL_INSTRUCTIONS.strategy,
     presentation: {
       label: { pending: "Working with AKS plan", completed: "Updated AKS plan" },
     },
@@ -4775,7 +4856,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_cycle",
     description: "Start, close, list, read or check stop-rule status of AKS development cycles with hypothesis, baseline, evaluation, verdict, metrics delta and guardrail violations.",
-    instructions: TOOL_INSTRUCTIONS.strategy,
     presentation: {
       label: { pending: "Working with AKS cycle", completed: "Updated AKS cycle" },
     },
@@ -4843,7 +4923,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_decision",
     description: "Create, list, resolve or reopen AKS decisions with options, rationale and blocking flag. Open blocking decisions block task start and unblock until resolved.",
-    instructions: TOOL_INSTRUCTIONS.strategy,
     presentation: {
       label: { pending: "Working with AKS decision", completed: "Updated AKS decision" },
     },
@@ -4913,7 +4992,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_project_reconcile",
     description: "Repair AKS project conflicts for the current project: choose the canonical project, move memories/tasks from duplicate or transient git-worktree records, rebind the BB project and archive empty duplicates. Safe dry-run is available.",
-    instructions: TOOL_INSTRUCTIONS.project,
     presentation: {
       label: { pending: "Reconciling AKS project", completed: "Reconciled AKS project" },
     },
@@ -4942,7 +5020,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_task_assign",
     description: "Assign an AKS task to a role (orchestrator|strategist|planner|test-writer|implementer|verifier|human) and/or an assignee thread/agent id. Used by the orchestrator before spawning or when switching roles.",
-    instructions: TOOL_INSTRUCTIONS.lifecycle,
     presentation: {
       label: { pending: "Assigning AKS task", completed: "Assigned AKS task" },
     },
@@ -4972,7 +5049,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_project_skills_sync",
     description: "Synchronize project skills with <project>/.agents/skills and <project>/.bb/skills (BB catalog): remove old symlinks to global skills, register real project skill directories, drop missing entries.",
-    instructions: TOOL_INSTRUCTIONS.skills,
     presentation: {
       label: { pending: "Syncing project skills", completed: "Synced project skills" },
     },
@@ -5000,7 +5076,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerAgentTool({
     name: "aks_project_adopt",
     description: "Adopt AKS in the current project: create or upgrade .ai/quality.yml, AGENTS.md and project docs, link project skills, and analyse prompt history for missing skills. Use when aks_project_status reports a missing quality.yml or an unadopted project.",
-    instructions: TOOL_INSTRUCTIONS.project,
     presentation: {
       label: { pending: "Adopting AKS in project", completed: "Adopted AKS in project" },
     },
@@ -5523,10 +5598,18 @@ export default async function plugin(bb: BbPluginApi) {
   // --- Dynamic per-thread tools and instructions by AKS mode/role. ---
   bb.agents.configure((context) => {
     const state = parseThreadMetadata((context.pluginMetadata ?? {}) as Record<string, unknown>);
+    let dataDir: string | null = null;
+    try {
+      dataDir = bb.server.experimental_dataDir || null;
+    } catch { /* bind-gated before the server is listening */ }
+    const existing = collectExistingInstructionTexts(context, dataDir);
     return {
       tools: toolsForState(state),
       skills: [PLUGIN_SKILL_NAME],
-      instructions: instructionsForState(state),
+      instructions: renderMissingInstructionBlocks(existing, [
+        coreInstructionBlock(),
+        modeInstructionBlock(state),
+      ]),
     };
   });
 
@@ -5604,10 +5687,6 @@ export default async function plugin(bb: BbPluginApi) {
     ];
     const enabledGates = ["tdd", "dor", "dod"].filter((gate) => Boolean(snapshot.gates[gate]));
     if (enabledGates.length) lines.push(`Quality gates: ${enabledGates.join(", ")}`);
-    lines.push(
-      "AKS is the durable knowledge and task system for this project.",
-      "The tools available in this thread depend on its AKS mode and role; never assume orchestrator permissions.",
-    );
     return lines.join("\n");
   }
 

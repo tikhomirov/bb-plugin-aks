@@ -1,6 +1,11 @@
 // Single source of truth for AKS thread modes, roles, tool sets and
 // instructions. Both `bb.agents.configure` and host-side checks derive from
 // this table, so a thread never receives conflicting role instructions.
+import {
+  AKS_CORE_BLOCK_ID,
+  wrapInstructionBlock,
+  type InstructionBlock,
+} from "./instruction-blocks";
 
 export const WORKER_ROLES = ["planner", "test-writer", "implementer", "verifier", "researcher"] as const;
 export type WorkerRole = (typeof WORKER_ROLES)[number];
@@ -230,7 +235,25 @@ export function toolsForState(state: Pick<ThreadModeState, "mode" | "role">): st
   return [...policyForState(state).tools];
 }
 
-export function instructionsForState(state: ThreadModeState): string {
+export const AKS_CORE_INSTRUCTIONS = [
+  "AKS is the single durable memory and task system for this BB installation. Prefer AKS tools (aks_*) over raw shell aks commands when a tool exists; do not create another memory store.",
+  "Do not invent past knowledge: an empty recall or search means not found. Save only confirmed durable facts, one per stable key, project scope by default; global requires explicit scope=\"global\". Do not save secrets, tokens or passwords.",
+  "Live code and human instructions win over memory; never silently rewrite rules. Use project and global skills through aks_skills; global skills are managed by the human.",
+].join("\n");
+
+export function coreInstructionBlock(): InstructionBlock {
+  return { id: AKS_CORE_BLOCK_ID, body: AKS_CORE_INSTRUCTIONS, legacyCore: true };
+}
+
+export function modeInstructionBlockId(state: ThreadModeState): string {
+  if (state.mode === "off") return "mode:off:v1";
+  if (state.mode === "strategist") return "mode:strategist:v1";
+  if (state.mode === "orchestrator") return "mode:orchestrator:v1";
+  const role = (isWorkerRole(state.role) ? state.role : DEFAULT_WORKER_ROLE) as WorkerRole;
+  return `mode:worker:${role}:v1`;
+}
+
+function instructionsBodyForState(state: ThreadModeState): string {
   if (state.mode === "off") {
     return [
       "AKS mode: off. This is an ordinary BB thread and you are NOT the AKS orchestrator.",
@@ -302,4 +325,15 @@ export function instructionsForState(state: ThreadModeState): string {
     ],
   };
   return [...common, ...duties[role]].join("\n");
+}
+
+export function modeInstructionBlock(state: ThreadModeState): InstructionBlock {
+  return {
+    id: modeInstructionBlockId(state),
+    body: instructionsBodyForState(state),
+  };
+}
+
+export function instructionsForState(state: ThreadModeState): string {
+  return wrapInstructionBlock(modeInstructionBlockId(state), instructionsBodyForState(state));
 }
