@@ -1036,12 +1036,12 @@ describe("AKS Memory page", () => {
     popupSlot.lifecycle.unmount();
   });
 
-  it("adds /plan for read-only modes and removes it when switching to a write-capable mode", async () => {
+  it("does not auto-insert /plan for read-only modes and removes leftover /plan when switching to a write-capable mode", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const popup = loaded.composerCustomizations[0]!.experimental_popups![0]!;
     const baseState = {
       threadId: "thr_plan_ui",
-      mode: "off",
+      mode: "strategist",
       role: null,
       taskId: null,
       project: null,
@@ -1066,8 +1066,17 @@ describe("AKS Memory page", () => {
         projectId: "proj_demo",
         environmentId: null,
       },
-      text: "Привет",
-      mentions: [],
+      text: "/plan Привет",
+      mentions: [{
+        from: 0,
+        to: 5,
+        kind: "command" as const,
+        trigger: "/" as const,
+        name: "plan",
+        source: "command" as const,
+        origin: "builtin" as const,
+        argumentHint: null,
+      }],
     };
     const slot = renderSlot({ component: popup.component }, {}, {
       context: { projectId: "proj_demo", threadId: "thr_plan_ui" },
@@ -1076,11 +1085,7 @@ describe("AKS Memory page", () => {
     });
     try {
       await slot.findByRole("button", { name: "strategist" });
-      fireEvent.click(slot.getByRole("button", { name: "strategist" }));
-      await vi.waitFor(() => expect(slot.composer.draft.text).toMatch(/^\/plan /));
-      expect(slot.composer.draft.mentions.some((mention: any) => (
-        mention.kind === "command" && mention.name === "plan"
-      ))).toBe(true);
+      expect(slot.composer.draft.text).toBe("/plan Привет");
 
       fireEvent.click(slot.getByRole("button", { name: "worker" }));
       await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
@@ -1093,12 +1098,25 @@ describe("AKS Memory page", () => {
         mention.kind === "command" && mention.name === "plan"
       ))).toBe(false);
 
+      fireEvent.click(slot.getByRole("button", { name: "strategist" }));
+      await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
+        threadId: "thr_plan_ui",
+        mode: "strategist",
+      }));
+      expect(slot.composer.draft.text).toBe("Привет");
+      expect(slot.composer.draft.mentions.some((mention: any) => (
+        mention.kind === "command" && mention.name === "plan"
+      ))).toBe(false);
+      await slot.findByText(/Режим read-only: включите Plan в composer/);
+
       fireEvent.click(slot.getByRole("button", { name: /^Роль worker/ }));
       fireEvent.click(slot.getByRole("menuitemradio", { name: "planner" }));
-      await vi.waitFor(() => expect(slot.composer.draft.text).toMatch(/^\/plan /));
-
-      fireEvent.click(slot.getByRole("button", { name: "off" }));
-      await vi.waitFor(() => expect(slot.composer.draft.text).toBe("Привет"));
+      await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
+        threadId: "thr_plan_ui",
+        mode: "worker",
+        role: "planner",
+      }));
+      expect(slot.composer.draft.text).toBe("Привет");
     } finally {
       slot.lifecycle.unmount();
     }

@@ -2025,13 +2025,7 @@ export default async function plugin(bb: BbPluginApi) {
     return /(?:^|\s)\/aks(?:\s|$)|используй\s+aks\b/iu.test(cleaned);
   }
 
-  /**
-   * Enforce real code read-only mode before a read-only role/mode turn can run.
-   * Providers without a provider-enforced read-only plan mode fail closed
-   * instead of pretending tool-list hiding blocks editor/shell.
-   */
-  async function enforceReadOnlyProvider(
-    threadId: string,
+  async function readOnlyProviderKind(
     providerId: string | undefined,
     roleLabel: string,
   ): Promise<"plan-command" | "opencode-session"> {
@@ -2041,6 +2035,21 @@ export default async function plugin(bb: BbPluginApi) {
         `AKS ${roleLabel} is read-only for code, but provider ${providerId ?? "unknown"} exposes no read-only plan mode. Choose a plan-capable provider on the host (for example Claude Code) and retry.`,
       );
     }
+    return mode;
+  }
+
+  /**
+   * Enter provider-enforced read-only plan mode when the user explicitly
+   * switches the thread into a read-only AKS mode. Dispatch never calls this:
+   * it only verifies the current Plan state so a manual Build choice is never
+   * silently overwritten.
+   */
+  async function enforceReadOnlyProvider(
+    threadId: string,
+    providerId: string | undefined,
+    roleLabel: string,
+  ): Promise<"plan-command" | "opencode-session"> {
+    const mode = await readOnlyProviderKind(providerId, roleLabel);
     if (mode === "opencode-session") {
       const threads = bb.sdk.threads as unknown as { update?: (args: Record<string, unknown>) => Promise<unknown> };
       if (typeof threads.update !== "function") {
@@ -2057,6 +2066,25 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
     return mode;
+  }
+
+  async function isProviderPlanMode(threadId: string): Promise<boolean> {
+    const threads = bb.sdk.threads as unknown as {
+      experimental_headState?: (args: { threadId: string }) => Promise<unknown>;
+    };
+    if (typeof threads.experimental_headState !== "function") return false;
+    try {
+      const head = asRecord(await threads.experimental_headState({ threadId }));
+      const options = Array.isArray(head.sessionOptions) ? head.sessionOptions : [];
+      const modeOption = options
+        .map((entry) => asRecord(entry))
+        .find((entry) => entry.id === "mode");
+      if (!modeOption) return false;
+      return modeOption.value === "plan" || modeOption.pendingValue === "plan";
+    } catch (error) {
+      bb.log.warn(`AKS could not read provider plan mode for thread ${threadId}: ${messageOf(error)}`);
+      return false;
+    }
   }
 
   async function resetReadOnlyProvider(threadId: string): Promise<void> {
@@ -5228,7 +5256,7 @@ export default async function plugin(bb: BbPluginApi) {
 
       if (explicitAks) {
         if (state.mode !== "orchestrator") {
-          const readOnlyMode = await enforceReadOnlyProvider(threadId, providerId, "orchestrator");
+          const readOnlyMode = await readOnlyProviderKind(providerId, "orchestrator");
           await updateThreadMetadata(threadId, {
             set: { aksMode: "orchestrator", aksReadOnlyMode: readOnlyMode },
             ...(meta.aksRole !== undefined ? { remove: ["aksRole"] } : {}),
@@ -5286,12 +5314,14 @@ export default async function plugin(bb: BbPluginApi) {
       const activePolicy = policyForState(state);
       if (activePolicy.readOnlyCode) {
         const roleLabel = state.mode === "worker" ? `worker role ${state.role}` : state.mode;
-        const readOnlyMode = await enforceReadOnlyProvider(threadId, providerId, roleLabel);
-        if (readOnlyMode === "plan-command" && !hasPlanCommandMention(blocks)) {
-          return {
-            action: "reject",
-            message: `AKS ${roleLabel} is read-only: editor and shell writes are blocked by provider plan mode. Send the request in plan mode — use the composer's /plan command (the AKS panel inserts it automatically) or start the message with /plan.`,
-          };
+        const readOnlyMode = await readOnlyProviderKind(providerId, roleLabel);
+        const planOffMessage = `AKS ${roleLabel} is read-only. Plan mode is off — enable Plan in the composer or switch to a write-capable worker role or off. AKS does not turn Plan on automatically.`;
+        if (readOnlyMode === "plan-command") {
+          if (!hasPlanCommandMention(blocks)) {
+            return { action: "reject", message: planOffMessage };
+          }
+        } else if (!(await isProviderPlanMode(threadId))) {
+          return { action: "reject", message: planOffMessage };
         }
       }
       return { action: "proceed" };

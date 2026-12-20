@@ -35,6 +35,7 @@ async function setup(options: {
     output?: (args: any) => unknown;
     send?: (args: any) => unknown;
     update?: (args: any) => unknown;
+    experimental_headState?: (args: any) => unknown;
     spawn?: (args: any) => unknown;
     defaultExecutionOptions?: (args: any) => unknown;
     childSummary?: (args: any) => unknown;
@@ -166,6 +167,10 @@ async function setup(options: {
         update: async (args: any) => {
           if (options.threads?.update) return options.threads.update(args);
           return { ok: true, ...args };
+        },
+        experimental_headState: async (args: any) => {
+          if (options.threads?.experimental_headState) return options.threads.experimental_headState(args);
+          return { sessionOptions: [] };
         },
         experimental_listPluginMetadata: async ({ threadIds }: { threadIds: string[] }) => ({
           threads: threadIds.map((threadId) => ({
@@ -2299,6 +2304,54 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(ctx.threadMetadata.get("thr_plan_sync")?.aksReadOnlyMode).toBeUndefined();
     updates = ctx.harness.inspection.sdk.callsTo("threads.update").map((call) => call[0]);
     expect(updates).toContainEqual({ threadId: "thr_plan_sync", sessionOptions: { mode: "build" } });
+  });
+
+  it("does not force provider plan mode on dispatch and rejects read-only turns when Plan is off", async () => {
+    let planMode = "build";
+    const ctx = await setup({
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => ({
+          id: threadId,
+          projectId: "proj_plan_guard",
+          environmentId: null,
+          providerId: "acp-opencode",
+          title: `Thread ${threadId}`,
+          status: "idle",
+          parentThreadId: null,
+        }),
+        experimental_headState: async () => ({
+          sessionOptions: [{
+            id: "mode",
+            type: "select",
+            value: planMode,
+            pendingValue: null,
+            values: [
+              { id: "build", label: "Build", description: null, group: null },
+              { id: "plan", label: "Plan", description: null, group: null },
+            ],
+          }],
+        }),
+      },
+    });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    ctx.setThreadMode("thr_plan_guard", "strategist");
+    const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
+    expect(hook).toBeTruthy();
+    const dispatch = () => hook!({
+      initiator: "user",
+      input: { text: "привет", blocks: [] },
+      project: { id: "proj_plan_guard", kind: "standard", name: "Guard", gitRemoteUrl: null },
+      thread: { id: "thr_plan_guard", projectId: "proj_plan_guard", providerId: "acp-opencode" },
+    } as never) as Promise<Record<string, any>>;
+
+    const rejected = await dispatch();
+    expect(rejected.action).toBe("reject");
+    expect(String(rejected.message)).toMatch(/read-only.*Plan mode is off/i);
+    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
+
+    planMode = "plan";
+    expect(await dispatch()).toEqual({ action: "proceed" });
+    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
   });
 
   it("binds pending mode only through a trusted plugin submission, never FIFO by creation time", async () => {

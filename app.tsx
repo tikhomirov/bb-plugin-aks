@@ -3381,15 +3381,9 @@ type PlanAwareComposer = {
   onSubmitted?: (listener: () => void) => () => void;
 };
 
-function hasPlanMention(draft: { mentions?: ReadonlyArray<Record<string, unknown>> } | undefined): boolean {
-  return Boolean(draft?.mentions?.some((mention) => (
-    mention.kind === "command" && mention.name === "plan"
-  )));
-}
-
-// Read-only AKS modes and roles must run in provider-enforced plan mode. The
-// provider recognizes the builtin /plan command mention; add it at the start
-// of the draft when missing and remove it when switching to a write-capable mode.
+// Read-only AKS modes and roles require provider-enforced plan mode, but the
+// user chooses Plan/Build explicitly. AKS only cleans up a leftover /plan
+// mention when switching to a write-capable mode; it never inserts /plan itself.
 function removePlanMention(composer: unknown): void {
   const api = composer as unknown as PlanAwareComposer;
   const draft = api?.draft;
@@ -3413,35 +3407,6 @@ function removePlanMention(composer: unknown): void {
       };
     });
   api.replace({ text, mentions });
-}
-
-function ensurePlanMention(composer: unknown): void {
-  const api = composer as unknown as PlanAwareComposer;
-  const draft = api?.draft;
-  if (!draft || typeof api.replace !== "function" || hasPlanMention(draft)) return;
-  const prefix = "/plan ";
-  const mentions = [
-    {
-      from: 0,
-      to: 5,
-      label: "plan",
-      kind: "command",
-      trigger: "/",
-      name: "plan",
-      source: "command",
-      origin: "builtin",
-      argumentHint: null,
-    },
-    ...(draft.mentions ?? []).map((mention) => ({
-      ...mention,
-      from: Number(mention.from ?? 0) + prefix.length,
-      to: Number(mention.to ?? 0) + prefix.length,
-    })),
-  ];
-  api.replace({
-    text: draft.text ? `${prefix}${draft.text}` : prefix,
-    mentions,
-  });
 }
 
 function errorMessage(cause: unknown): string {
@@ -3501,16 +3466,7 @@ function useAksComposerMode(): { mode: string; role: string | null } {
 
   const needsPlan = modeNeedsPlan(mode, role);
   useEffect(() => {
-    if (needsPlan) ensurePlanMention(composer);
-    else removePlanMention(composer);
-    const api = composer as unknown as PlanAwareComposer;
-    if (typeof api.onSubmitted === "function") {
-      return api.onSubmitted(() => {
-        if (needsPlan) ensurePlanMention(composer);
-        else removePlanMention(composer);
-      });
-    }
-    return undefined;
+    if (!needsPlan) removePlanMention(composer);
   }, [composer, needsPlan]);
 
   useRealtime("aks-thread-state", () => {
@@ -3695,9 +3651,9 @@ function AksPanel() {
         setState(result.state);
         const effectiveRole = mode === "worker" ? (workerRole ?? currentRole) : null;
         const needsPlan = modeNeedsPlan(mode, effectiveRole);
-        if (needsPlan) ensurePlanMention(composer);
-        else removePlanMention(composer);
-        setNotice(modeNotice(mode, workerRole ? workerRole : currentRole));
+        if (!needsPlan) removePlanMention(composer);
+        const readOnlyHint = needsPlan ? " Режим read-only: включите Plan в composer." : "";
+        setNotice(`${modeNotice(mode, workerRole ? workerRole : currentRole)}${readOnlyHint}`);
       } catch (cause) {
         setError(errorMessage(cause));
       } finally {
