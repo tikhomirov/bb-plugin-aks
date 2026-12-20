@@ -2306,7 +2306,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(updates).toContainEqual({ threadId: "thr_plan_sync", sessionOptions: { mode: "build" } });
   });
 
-  it("does not force provider plan mode on dispatch and rejects read-only turns when Plan is off", async () => {
+  it("enters provider plan mode on dispatch for read-only modes when Plan is off", async () => {
     let planMode = "build";
     const ctx = await setup({
       threads: {
@@ -2319,6 +2319,10 @@ describe("AKS modes, roles and BB thread orchestration", () => {
           status: "idle",
           parentThreadId: null,
         }),
+        update: async (args: Record<string, any>) => {
+          if (args.sessionOptions?.mode) planMode = String(args.sessionOptions.mode);
+          return { ok: true, ...args };
+        },
         experimental_headState: async () => ({
           sessionOptions: [{
             id: "mode",
@@ -2344,14 +2348,14 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       thread: { id: "thr_plan_guard", projectId: "proj_plan_guard", providerId: "acp-opencode" },
     } as never) as Promise<Record<string, any>>;
 
-    const rejected = await dispatch();
-    expect(rejected.action).toBe("reject");
-    expect(String(rejected.message)).toMatch(/read-only.*Plan mode is off/i);
-    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
-
-    planMode = "plan";
     expect(await dispatch()).toEqual({ action: "proceed" });
-    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
+    expect(planMode).toBe("plan");
+    const updates = ctx.harness.inspection.sdk.callsTo("threads.update").map((call) => call[0]);
+    expect(updates).toEqual([{ threadId: "thr_plan_guard", sessionOptions: { mode: "plan" } }]);
+
+    // Already in Plan mode: the next dispatch does not update the session again.
+    expect(await dispatch()).toEqual({ action: "proceed" });
+    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(1);
   });
 
   it("binds pending mode only through a trusted plugin submission, never FIFO by creation time", async () => {

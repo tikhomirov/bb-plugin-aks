@@ -35,11 +35,14 @@ AKS is opt-in per BB thread:
   project/task/skills/retro and worker orchestration tools. The orchestrator
   is read-only for code: its turns must run in provider-enforced plan mode
   (enable Plan in the composer or use `/plan`, or an OpenCode plan session),
-  and providers without read-only plan mode fail closed. AKS never turns Plan
-  on automatically when a message is sent: if Plan is off, dispatch rejects
-  with a hint to enable Plan or switch to a write-capable role/`off`; switching
-  to a write-capable mode removes a leftover `/plan` mention and resets an
-  OpenCode plan session. It never edits files, runs write shell commands or records test evidence; code
+  and providers without read-only plan mode fail closed. For OpenCode
+  sessions AKS switches the session to plan automatically before dispatch
+  when Plan is off, so replies and cross-thread/bulk sends keep working
+  without a Plan toggle; for slash-command providers AKS never inserts
+  `/plan` into the draft — if Plan is off, dispatch rejects with a hint to
+  enable Plan or switch to a write-capable role/`off`. Switching to a
+  write-capable mode removes a leftover `/plan` mention and resets an OpenCode
+  plan session. It never edits files, runs write shell commands or records test evidence; code
   changes and real RED/GREEN evidence runs (`aks_task_run`) happen only in
   workers.
 - **worker**: a child BB thread created by the orchestrator via

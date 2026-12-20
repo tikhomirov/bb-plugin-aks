@@ -5773,13 +5773,16 @@ export default async function plugin(bb: BbPluginApi) {
       if (activePolicy.readOnlyCode) {
         const roleLabel = state.mode === "worker" ? `worker role ${state.role}` : state.mode;
         const readOnlyMode = await readOnlyProviderKind(providerId, roleLabel);
-        const planOffMessage = `AKS ${roleLabel} is read-only. Plan mode is off — enable Plan in the composer or switch to a write-capable worker role or off. AKS does not turn Plan on automatically.`;
+        const planOffMessage = `AKS ${roleLabel} is read-only. Plan mode is off — enable Plan in the composer (or send with /plan) or switch to a write-capable worker role or off.`;
         if (readOnlyMode === "plan-command") {
           if (!hasPlanCommandMention(blocks)) {
             return { action: "reject", message: planOffMessage };
           }
         } else if (!(await isProviderPlanMode(threadId))) {
-          return { action: "reject", message: planOffMessage };
+          // Providers with a session-level Plan mode (OpenCode) can enter it
+          // before the turn starts; this keeps replies and cross-thread/bulk
+          // sends working on mobile and plugin composers without a Plan toggle.
+          await enforceReadOnlyProvider(threadId, providerId, roleLabel);
         }
       }
       return { action: "proceed" };
