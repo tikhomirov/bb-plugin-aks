@@ -2477,6 +2477,53 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(1);
   });
 
+  it.each([true, false])(
+    "stages required Plan on a cold OpenCode dispatch only when BB supports it: %s",
+    async (supportsInitialPlan) => {
+      const threadId = "thr_initial_plan";
+      const projectId = "proj_initial_plan";
+      const ctx = await setup({
+        threads: {
+          get: async () => ({
+            id: threadId, projectId, providerId: "acp-opencode",
+            environmentId: null, status: "pending", parentThreadId: null,
+          }),
+          update: async (args: Record<string, unknown>) => {
+            if (args.sessionOptions) {
+              throw new Error("OpenCode has not reported any session options");
+            }
+            if (!supportsInitialPlan) throw new Error("Initial Plan is unsupported");
+            return { id: threadId };
+          },
+          experimental_headState: async () => ({ sessionOptions: [] }),
+        },
+      });
+      expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+      const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
+      const decision = await hook!({
+        initiator: "user",
+        input: { text: "/aks implement a synthetic task", blocks: [] },
+        project: { id: projectId, kind: "standard", name: "Initial Plan", gitRemoteUrl: null },
+        thread: { id: threadId, projectId, providerId: "acp-opencode" },
+      } as never);
+      expect(decision?.action).toBe(supportsInitialPlan ? "proceed" : "reject");
+      expect(ctx.harness.inspection.sdk.callsTo("threads.update").map((call) => call[0])).toEqual([
+        { threadId, sessionOptions: { mode: "plan" } },
+        { threadId, initialOpenCodePlan: true },
+      ]);
+
+      if (supportsInitialPlan) {
+        const switched = await ctx.harness.behavior.callRpc("aks_thread_mode", {
+          threadId, mode: "off",
+        });
+        expect(switched.ok).toBe(true);
+        expect(ctx.harness.inspection.sdk.callsTo("threads.update").map((call) => call[0])).toContainEqual(
+          { threadId, initialOpenCodePlan: false },
+        );
+      }
+    },
+  );
+
   it("binds pending mode only through a trusted plugin submission, never FIFO by creation time", async () => {
     const ctx = await setup();
     expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);

@@ -2394,11 +2394,13 @@ export default async function plugin(bb: BbPluginApi) {
     return mode;
   }
 
+  function providerOptionsNotReported(error: unknown): boolean {
+    return /has not reported any session options/i.test(messageOf(error));
+  }
+
   /**
-   * Enter provider-enforced read-only plan mode when the user explicitly
-   * switches the thread into a read-only AKS mode. Dispatch never calls this:
-   * it only verifies the current Plan state so a manual Build choice is never
-   * silently overwritten.
+   * Set a live session's Plan option, or require Plan on the first cold start.
+   * BB's ACP bridge must confirm the staged requirement before it prompts.
    */
   async function enforceReadOnlyProvider(
     threadId: string,
@@ -2416,6 +2418,18 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         await threads.update({ threadId, sessionOptions: { mode: "plan" } });
       } catch (error) {
+        if (providerOptionsNotReported(error)) {
+          try {
+            // A cold thread has no native session options to patch yet. This
+            // request stages a requirement, not a claim that Plan is active.
+            await threads.update({ threadId, initialOpenCodePlan: true });
+            return mode;
+          } catch (initialError) {
+            throw new Error(
+              `AKS ${roleLabel} could not require read-only Plan on the first OpenCode session for thread ${threadId}: ${messageOf(initialError)}`,
+            );
+          }
+        }
         throw new Error(
           `AKS ${roleLabel} could not enter provider read-only plan mode for thread ${threadId}: ${messageOf(error)}`,
         );
@@ -2449,6 +2463,15 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       await threads.update({ threadId, sessionOptions: { mode: "build" } });
     } catch (error) {
+      if (providerOptionsNotReported(error)) {
+        try {
+          await threads.update({ threadId, initialOpenCodePlan: false });
+          return;
+        } catch (initialError) {
+          bb.log.warn(`AKS could not clear initial Plan for thread ${threadId}: ${messageOf(initialError)}`);
+          return;
+        }
+      }
       bb.log.warn(`AKS could not leave provider plan mode for thread ${threadId}: ${messageOf(error)}`);
     }
   }
