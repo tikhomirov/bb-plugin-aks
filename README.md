@@ -15,7 +15,7 @@ Use AKS project memory, task tracking and worker threads from inside [BB](https:
 
 | What you install | BB | Plugin SDK | Node.js on the memory host |
 | --- | --- | --- | --- |
-| [Published v0.4.0](https://github.com/tikhomirov/bb-plugin-aks/releases/tag/v0.4.0) | 0.52+ | **0.6.313+** | 22+ |
+| [Published v0.4.0](https://github.com/tikhomirov/bb-plugin-aks/releases/tag/v0.4.0) | 0.52+ | **0.6.313+** | 22.13+ |
 | Development checkout (`main`) | 0.52+ | 0.6.255+ | 22.13+ |
 
 The SDK floor comes from the manifest for the version you install: [v0.4.0](https://github.com/tikhomirov/bb-plugin-aks/blob/v0.4.0/package.json#L27-L32) or [main](package.json#L27-L32). Use a BB build that provides the required SDK; you do not need to install an SDK separately on the memory host.

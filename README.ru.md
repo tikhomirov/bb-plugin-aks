@@ -15,7 +15,7 @@
 
 | Что устанавливаете | BB | Plugin SDK | Node.js на узле памяти |
 | --- | --- | --- | --- |
-| [Релиз v0.4.0](https://github.com/tikhomirov/bb-plugin-aks/releases/tag/v0.4.0) | 0.52+ | **0.6.313+** | 22+ |
+| [Релиз v0.4.0](https://github.com/tikhomirov/bb-plugin-aks/releases/tag/v0.4.0) | 0.52+ | **0.6.313+** | 22.13+ |
 | Версия в разработке (`main`) | 0.52+ | 0.6.255+ | 22.13+ |
 
 Минимальная версия SDK берётся из манифеста выбранной версии: [v0.4.0](https://github.com/tikhomirov/bb-plugin-aks/blob/v0.4.0/package.json#L27-L32) или [main](package.json#L27-L32). Нужна сборка BB с подходящим SDK; отдельно устанавливать SDK на узел памяти не надо.
