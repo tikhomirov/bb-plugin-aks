@@ -1,8 +1,19 @@
 // @vitest-environment jsdom
+import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, within } from "@testing-library/react";
+import { fireEvent, render, within } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import { SearchableSelect } from "../components/searchable-select";
 import app from "../app";
+
+function chooseSearchable(input: HTMLElement, optionLabel: string, query?: string) {
+  if (input.getAttribute("aria-expanded") !== "true") fireEvent.focus(input);
+  if (query !== undefined) fireEvent.change(input, { target: { value: query } });
+  const listboxId = input.getAttribute("aria-controls");
+  const listbox = listboxId ? document.getElementById(listboxId) : null;
+  if (!listbox) throw new Error("SearchableSelect listbox is not open");
+  fireEvent.click(within(listbox).getByRole("option", { name: optionLabel }));
+}
 
 function installSubmissionDataApi() {
   const calls: unknown[] = [];
@@ -310,7 +321,7 @@ describe("AKS Memory page", () => {
     });
     try {
       const selector = await slot.findByRole("combobox", { name: "Область настроек моделей" });
-      fireEvent.change(selector, { target: { value: "proj_demo" } });
+      chooseSearchable(selector, "Demo", "dem");
       await vi.waitFor(() => expect(getScope).toHaveBeenCalledWith({ projectId: "proj_demo" }));
       await slot.findByText(/Наследуется: fixture-global/);
       fireEvent.click(slot.getByRole("button", { name: "Выбрать модель для режима orchestrator" }));
@@ -1051,7 +1062,12 @@ describe("AKS Memory page", () => {
     await vi.waitFor(() => expect(slot.queryByText("First task")).toBeNull());
     expect(slot.getByText("Second task")).toBeTruthy();
 
-    fireEvent.change(slot.getByLabelText("Фильтр по проекту"), { target: { value: "p_other" } });
+    const taskProjectFilter = slot.getByRole("combobox", { name: "Фильтр по проекту" });
+    fireEvent.focus(taskProjectFilter);
+    fireEvent.change(taskProjectFilter, { target: { value: "oth" } });
+    const taskProjectList = document.getElementById(taskProjectFilter.getAttribute("aria-controls")!)!;
+    expect(within(taskProjectList).getAllByRole("option").map((option) => option.textContent)).toEqual(["Other"]);
+    fireEvent.click(within(taskProjectList).getByRole("option", { name: "Other" }));
     expect(slot.getByText("Second task")).toBeTruthy();
 
     fireEvent.change(slot.getByPlaceholderText("Поиск по задачам"), { target: { value: "nothing" } });
@@ -1117,9 +1133,11 @@ describe("AKS Memory page", () => {
       name: "project-check",
       action: "promote",
     }));
-    fireEvent.change(slot.getByLabelText("Проект для синхронизации проектных навыков"), {
-      target: { value: "proj_demo" },
-    });
+    chooseSearchable(
+      slot.getByRole("combobox", { name: "Проект для синхронизации проектных навыков" }),
+      "Demo",
+      "dem",
+    );
     const projectSyncButton = slot.getByRole("button", { name: "Синхронизировать проектные" }) as HTMLButtonElement;
     await vi.waitFor(() => expect(projectSyncButton.disabled).toBe(false));
     fireEvent.click(projectSyncButton);
@@ -2306,7 +2324,14 @@ describe("AKS Memory page", () => {
       await vi.waitFor(() => expect((slot.getByLabelText("Токен") as HTMLInputElement).value).toBe(""));
       expect(document.body.textContent ?? "").not.toContain(token);
 
-      fireEvent.change(slot.getByLabelText("Аккаунт для привязки"), { target: { value: "jira-main" } });
+      const bindAccount = slot.getByRole("combobox", { name: "Аккаунт для привязки" });
+      fireEvent.focus(bindAccount);
+      fireEvent.change(bindAccount, { target: { value: "missing" } });
+      const bindAccountList = document.getElementById(bindAccount.getAttribute("aria-controls")!)!;
+      expect(within(bindAccountList).getByText("Ничего не найдено")).toBeTruthy();
+      fireEvent.change(bindAccount, { target: { value: "jira" } });
+      expect(within(bindAccountList).getAllByRole("option").map((option) => option.textContent)).toEqual(["jira-main"]);
+      fireEvent.click(within(bindAccountList).getByRole("option", { name: "jira-main" }));
       fireEvent.change(slot.getByLabelText("AKS проект для привязки"), { target: { value: "BAK" } });
       fireEvent.change(slot.getByLabelText("Внешний ключ для привязки"), { target: { value: "PROJ" } });
       fireEvent.change(slot.getByLabelText("Направление привязки"), { target: { value: "both" } });
@@ -2440,6 +2465,15 @@ it("previews module changes without profiles, shows dependency badges and suppor
   try {
     fireEvent.click(await slot.findByRole("tab", { name: "Модули" }));
     await slot.findByText("2 из 2 включено · MCP 1");
+    const scopeSelect = slot.getByRole("combobox", { name: "Область настроек" }) as HTMLInputElement;
+    expect(scopeSelect.value).toBe("Глобальные настройки");
+    fireEvent.focus(scopeSelect);
+    fireEvent.change(scopeSelect, { target: { value: "other" } });
+    const scopeListbox = document.getElementById(scopeSelect.getAttribute("aria-controls")!)!;
+    expect(within(scopeListbox).getByText("Ничего не найдено")).toBeTruthy();
+    fireEvent.keyDown(scopeSelect, { key: "Escape" });
+    expect(scopeSelect.getAttribute("aria-expanded")).toBe("false");
+    expect(scopeSelect.value).toBe("Глобальные настройки");
     expect(slot.queryByRole("button", { name: "Minimal" })).toBeNull();
     expect(slot.queryByText(/Профиль ·/)).toBeNull();
     expect(slot.queryByRole("button", { name: "Сбросить всё" })).toBeNull();
@@ -2600,14 +2634,14 @@ it("switches tasks between list and kanban while keeping filters and empty state
     expect(slot.getByText("Second task")).toBeTruthy();
     expect(slot.getAllByText("Нет задач в этом статусе")).toHaveLength(4);
 
-    fireEvent.change(slot.getByLabelText("Фильтр по проекту"), { target: { value: "p_other" } });
+    chooseSearchable(slot.getByRole("combobox", { name: "Фильтр по проекту" }), "Other", "oth");
     expect(slot.getByText("Second task")).toBeTruthy();
 
     fireEvent.change(slot.getByPlaceholderText("Поиск по задачам"), { target: { value: "nothing" } });
     await slot.findByText("Задачи не найдены.");
     fireEvent.change(slot.getByPlaceholderText("Поиск по задачам"), { target: { value: "" } });
     fireEvent.change(slot.getByLabelText("Фильтр по статусу"), { target: { value: "all" } });
-    fireEvent.change(slot.getByLabelText("Фильтр по проекту"), { target: { value: "all" } });
+    chooseSearchable(slot.getByRole("combobox", { name: "Фильтр по проекту" }), "Все проекты");
     fireEvent.click(slot.getByRole("button", { name: "Список" }));
     expect(listButton.getAttribute("aria-pressed")).toBe("true");
     expect(slot.queryByRole("heading", { name: "в работе" })).toBeNull();
@@ -2686,13 +2720,23 @@ it("shows memory as a table with columns, filters, sorting and saved views", asy
     expect(rowIds()).toEqual(["2"]);
     fireEvent.change(slot.getByLabelText("Фильтр памяти по статусу"), { target: { value: "all" } });
 
-    fireEvent.change(slot.getByLabelText("Фильтр памяти по проекту"), { target: { value: "p_other" } });
+    const memoryProjectFilter = slot.getByRole("combobox", { name: "Фильтр памяти по проекту" });
+    fireEvent.focus(memoryProjectFilter);
+    fireEvent.change(memoryProjectFilter, { target: { value: "oth" } });
+    const memoryProjectList = document.getElementById(memoryProjectFilter.getAttribute("aria-controls")!)!;
+    expect(within(memoryProjectList).getAllByRole("option").map((option) => option.textContent)).toEqual(["Other"]);
+    fireEvent.click(within(memoryProjectList).getByRole("option", { name: "Other" }));
     expect(rowIds()).toEqual(["2"]);
-    fireEvent.change(slot.getByLabelText("Фильтр памяти по проекту"), { target: { value: "all" } });
+    chooseSearchable(slot.getByRole("combobox", { name: "Фильтр памяти по проекту" }), "Все проекты");
 
-    fireEvent.change(slot.getByLabelText("Фильтр памяти по типу"), { target: { value: "fact" } });
+    const memoryTypeFilter = slot.getByRole("combobox", { name: "Фильтр памяти по типу" });
+    fireEvent.focus(memoryTypeFilter);
+    fireEvent.change(memoryTypeFilter, { target: { value: "fa" } });
+    const memoryTypeList = document.getElementById(memoryTypeFilter.getAttribute("aria-controls")!)!;
+    expect(within(memoryTypeList).getAllByRole("option").map((option) => option.textContent)).toEqual(["fact"]);
+    fireEvent.click(within(memoryTypeList).getByRole("option", { name: "fact" }));
     expect(rowIds()).toEqual(["1", "3"]);
-    fireEvent.change(slot.getByLabelText("Фильтр памяти по типу"), { target: { value: "all" } });
+    chooseSearchable(slot.getByRole("combobox", { name: "Фильтр памяти по типу" }), "Все типы");
 
     fireEvent.change(slot.getByPlaceholderText("Поиск по памяти"), { target: { value: "orphan" } });
     expect(rowIds()).toEqual(["3"]);
@@ -2707,7 +2751,7 @@ it("shows memory as a table with columns, filters, sorting and saved views", asy
 
     promptSpy.mockReturnValueOnce("Активные Demo");
     fireEvent.change(slot.getByLabelText("Фильтр памяти по статусу"), { target: { value: "active" } });
-    fireEvent.change(slot.getByLabelText("Фильтр памяти по проекту"), { target: { value: "p_demo" } });
+    chooseSearchable(slot.getByRole("combobox", { name: "Фильтр памяти по проекту" }), "Demo", "dem");
     fireEvent.click(slot.getByLabelText("Проект"));
     fireEvent.click(slot.getByLabelText("Тип"));
     fireEvent.click(slot.getByRole("button", { name: "Сначала новые" }));
@@ -2725,7 +2769,7 @@ it("shows memory as a table with columns, filters, sorting and saved views", asy
     });
 
     fireEvent.change(slot.getByLabelText("Фильтр памяти по статусу"), { target: { value: "all" } });
-    fireEvent.change(slot.getByLabelText("Фильтр памяти по проекту"), { target: { value: "all" } });
+    chooseSearchable(slot.getByRole("combobox", { name: "Фильтр памяти по проекту" }), "Все проекты");
     fireEvent.click(slot.getByLabelText("Проект"));
     fireEvent.click(slot.getByLabelText("Тип"));
     fireEvent.click(slot.getByRole("button", { name: "Сначала старые" }));
@@ -2733,7 +2777,8 @@ it("shows memory as a table with columns, filters, sorting and saved views", asy
 
     fireEvent.click(slot.getByRole("button", { name: "Активные Demo" }));
     expect((slot.getByLabelText("Фильтр памяти по статусу") as HTMLSelectElement).value).toBe("active");
-    expect((slot.getByLabelText("Фильтр памяти по проекту") as HTMLSelectElement).value).toBe("p_demo");
+    expect((slot.getByRole("combobox", { name: "Фильтр памяти по проекту" }) as HTMLInputElement).value).toBe("Demo");
+    expect((slot.getByRole("combobox", { name: "Фильтр памяти по типу" }) as HTMLInputElement).value).toBe("Все типы");
     expect(slot.getByRole("button", { name: "Сначала старые" })).toBeTruthy();
     expect(headers()).toEqual(["ID", "Запись", "Статус", "Область", "Обновлено"]);
     expect(rowIds()).toEqual(["1"]);
@@ -2750,4 +2795,98 @@ it("shows memory as a table with columns, filters, sorting and saved views", asy
     window.localStorage.clear();
     slot.lifecycle.unmount();
   }
+});
+
+function SearchableSelectHarness() {
+  const [value, setValue] = useState("alpha");
+  return (
+    <SearchableSelect
+      ariaLabel="Проект"
+      value={value}
+      onChange={setValue}
+      placeholder="Поиск проекта"
+      options={[
+        { value: "alpha", label: "Alpha Project" },
+        { value: "beta", label: "Beta Project" },
+        { value: "gamma", label: "Gamma" },
+      ]}
+    />
+  );
+}
+
+describe("SearchableSelect", () => {
+  it("filters case-insensitively, shows empty text and selects with mouse", () => {
+    const view = render(<SearchableSelectHarness />);
+    try {
+      const input = view.getByRole("combobox", { name: "Проект" }) as HTMLInputElement;
+      expect(input.value).toBe("Alpha Project");
+      expect(input.getAttribute("aria-expanded")).toBe("false");
+
+      fireEvent.focus(input);
+      expect(input.getAttribute("aria-expanded")).toBe("true");
+      const listbox = document.getElementById(input.getAttribute("aria-controls")!)!;
+      expect(within(listbox).getAllByRole("option")).toHaveLength(3);
+      expect(within(listbox).getByRole("option", { name: "Alpha Project" }).getAttribute("aria-selected")).toBe("true");
+
+      fireEvent.change(input, { target: { value: "BETA" } });
+      expect(within(listbox).getAllByRole("option").map((option) => option.textContent)).toEqual(["Beta Project"]);
+
+      fireEvent.change(input, { target: { value: "missing" } });
+      expect(within(listbox).queryByRole("option")).toBeNull();
+      expect(within(listbox).getByText("Ничего не найдено")).toBeTruthy();
+
+      fireEvent.change(input, { target: { value: "gam" } });
+      fireEvent.click(within(listbox).getByRole("option", { name: "Gamma" }));
+      expect(input.value).toBe("Gamma");
+      expect(input.getAttribute("aria-expanded")).toBe("false");
+      expect(view.queryByRole("listbox")).toBeNull();
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("supports keyboard navigation, Enter, Escape, blur and outside click without changing value", () => {
+    const view = render(<SearchableSelectHarness />);
+    try {
+      const input = view.getByRole("combobox", { name: "Проект" }) as HTMLInputElement;
+
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      expect(input.getAttribute("aria-expanded")).toBe("true");
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      let activeId = input.getAttribute("aria-activedescendant")!;
+      expect(document.getElementById(activeId)?.textContent).toBe("Beta Project");
+      fireEvent.keyDown(input, { key: "ArrowUp" });
+      activeId = input.getAttribute("aria-activedescendant")!;
+      expect(document.getElementById(activeId)?.textContent).toBe("Alpha Project");
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(input.value).toBe("Beta Project");
+      expect(input.getAttribute("aria-expanded")).toBe("false");
+
+      fireEvent.focus(input);
+      fireEvent.change(input, { target: { value: "gam" } });
+      expect(input.getAttribute("aria-activedescendant")).toBeTruthy();
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(input.value).toBe("Gamma");
+      expect(input.getAttribute("aria-expanded")).toBe("false");
+
+      fireEvent.click(input);
+      expect(input.getAttribute("aria-expanded")).toBe("true");
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(input.getAttribute("aria-expanded")).toBe("false");
+      expect(input.value).toBe("Gamma");
+
+      fireEvent.focus(input);
+      fireEvent.mouseDown(document.body);
+      expect(input.getAttribute("aria-expanded")).toBe("false");
+      expect(input.value).toBe("Gamma");
+
+      fireEvent.focus(input);
+      fireEvent.blur(input);
+      expect(input.getAttribute("aria-expanded")).toBe("false");
+      expect(input.value).toBe("Gamma");
+    } finally {
+      view.unmount();
+    }
+  });
 });

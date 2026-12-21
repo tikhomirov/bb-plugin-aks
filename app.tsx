@@ -34,6 +34,7 @@ import { cn } from "@/lib/utils";
 import { DEFAULT_WORKER_ROLE, requiresPlanMode } from "./lib/role-policy";
 
 import { Navigation, tabFromSearch, tabMeta, type TabId } from "./components/navigation";
+import { SearchableSelect } from "./components/searchable-select";
 
 type AksThreadMode = "off" | "strategist" | "orchestrator" | "worker";
 
@@ -825,19 +826,20 @@ function ProjectsTab({
                 ) : null}
                 {showBinding ? (
                   <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <select
-                      aria-label={`Привязать ${project.name} к AKS-проекту`}
+                    <SearchableSelect
+                      ariaLabel={`Привязать ${project.name} к AKS-проекту`}
                       value={target}
-                      onChange={(event) => setBindingTargets((current) => ({ ...current, [project.id]: event.target.value }))}
-                      className="h-8 rounded-md border border-border bg-background px-2 text-xs"
-                    >
-                      <option value="">Выберите AKS-проект…</option>
-                      {candidates.map((item) => (
-                        <option key={item.id} value={item.id}>
-                          {item.code ? `${item.code} · ` : ""}{item.name} ({item.id})
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(next) => setBindingTargets((current) => ({ ...current, [project.id]: next }))}
+                      placeholder="Выберите AKS-проект…"
+                      className="w-[240px] max-w-full"
+                      options={[
+                        { value: "", label: "Выберите AKS-проект…" },
+                        ...candidates.map((item) => ({
+                          value: item.id,
+                          label: `${item.code ? `${item.code} · ` : ""}${item.name} (${item.id})`,
+                        })),
+                      ]}
+                    />
                     <Button
                       variant="outline"
                       size="sm"
@@ -935,17 +937,17 @@ function TasksTab({
             <option key={key} value={key}>{TASK_STATUS_LABEL[key]}</option>
           ))}
         </select>
-        <select
+        <SearchableSelect
+          ariaLabel="Фильтр по проекту"
           value={projectFilter}
-          onChange={(event) => setProjectFilter(event.target.value)}
-          aria-label="Фильтр по проекту"
-          className="h-9 max-w-[240px] rounded-md border border-input bg-background px-2 text-sm"
-        >
-          <option value="all">Все проекты</option>
-          {projectsWithTasks.map(([id, name]) => (
-            <option key={id} value={id}>{name}</option>
-          ))}
-        </select>
+          onChange={setProjectFilter}
+          placeholder="Поиск проекта"
+          className="w-[220px] max-w-full"
+          options={[
+            { value: "all", label: "Все проекты" },
+            ...projectsWithTasks.map(([id, name]) => ({ value: id, label: name })),
+          ]}
+        />
         <div className="inline-flex rounded-lg border border-border p-0.5" role="group" aria-label="Представление задач">
           <Button
             type="button"
@@ -1259,18 +1261,17 @@ function StrategyTab({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
-        <select
-          aria-label="Проект стратегии"
+        <SearchableSelect
+          ariaLabel="Проект стратегии"
           value={projectId}
-          onChange={(event) => setProjectId(event.target.value)}
-          className="h-9 max-w-[260px] rounded-md border border-input bg-background px-2 text-sm"
-        >
-          {projects.map((project) => (
-            <option key={project.id} value={project.bbProjectId ?? ""}>
-              {project.name}{project.code ? ` (${project.code})` : ""}
-            </option>
-          ))}
-        </select>
+          onChange={setProjectId}
+          placeholder="Поиск проекта"
+          className="w-[260px] max-w-full"
+          options={projects.map((project) => ({
+            value: project.bbProjectId ?? "",
+            label: `${project.name}${project.code ? ` (${project.code})` : ""}`,
+          }))}
+        />
         <Button variant="outline" size="sm" onClick={() => void reload()} disabled={loading || busy !== null}>
           <Icon name={loading ? "Spinner" : "RefreshCw"} className={cn("mr-1.5 size-4", loading && "animate-spin")} aria-hidden />
           Обновить
@@ -1402,20 +1403,18 @@ function StrategyTab({
         {planOpen ? (
           <div className="mb-4 space-y-3 rounded-lg border border-border/70 bg-background/40 p-3">
             <div className="grid gap-3 md:grid-cols-2">
-              <label className="text-xs font-medium">
-                Стратегия
-                <select
-                  aria-label="Стратегия плана"
-                  value={planForm.strategyId}
-                  onChange={(event) => setPlanForm({ ...planForm, strategyId: event.target.value })}
-                  className="mt-1 h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
-                >
-                  <option value="">Без стратегии</option>
-                  {strategies.map((strategy) => (
-                    <option key={strategy.id} value={String(strategy.id)}>#{strategy.id} {strategy.title}</option>
-                  ))}
-                </select>
-              </label>
+              <SearchableSelect
+                label="Стратегия"
+                ariaLabel="Стратегия плана"
+                value={planForm.strategyId}
+                onChange={(next) => setPlanForm({ ...planForm, strategyId: next })}
+                placeholder="Поиск стратегии"
+                className="w-full"
+                options={[
+                  { value: "", label: "Без стратегии" },
+                  ...strategies.map((strategy) => ({ value: String(strategy.id), label: `#${strategy.id} ${strategy.title}` })),
+                ]}
+              />
               <label className="text-xs font-medium">
                 Название
                 <Input className="mt-1" aria-label="Название плана" value={planForm.title} onChange={(event) => setPlanForm({ ...planForm, title: event.target.value })} placeholder="MVP плана" />
@@ -1519,34 +1518,30 @@ function StrategyTab({
                   <option value="strategy">strategy</option>
                 </select>
               </label>
-              <label className="text-xs font-medium">
-                План
-                <select
-                  aria-label="План цикла"
-                  value={cycleForm.planId}
-                  onChange={(event) => setCycleForm({ ...cycleForm, planId: event.target.value })}
-                  className="mt-1 h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
-                >
-                  <option value="">Без плана</option>
-                  {plans.map((plan) => (
-                    <option key={plan.id} value={String(plan.id)}>#{plan.id} {plan.title}</option>
-                  ))}
-                </select>
-              </label>
-              <label className="text-xs font-medium">
-                Стратегия
-                <select
-                  aria-label="Стратегия цикла"
-                  value={cycleForm.strategyId}
-                  onChange={(event) => setCycleForm({ ...cycleForm, strategyId: event.target.value })}
-                  className="mt-1 h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
-                >
-                  <option value="">Без стратегии</option>
-                  {strategies.map((strategy) => (
-                    <option key={strategy.id} value={String(strategy.id)}>#{strategy.id} {strategy.title}</option>
-                  ))}
-                </select>
-              </label>
+              <SearchableSelect
+                label="План"
+                ariaLabel="План цикла"
+                value={cycleForm.planId}
+                onChange={(next) => setCycleForm({ ...cycleForm, planId: next })}
+                placeholder="Поиск плана"
+                className="w-full"
+                options={[
+                  { value: "", label: "Без плана" },
+                  ...plans.map((plan) => ({ value: String(plan.id), label: `#${plan.id} ${plan.title}` })),
+                ]}
+              />
+              <SearchableSelect
+                label="Стратегия"
+                ariaLabel="Стратегия цикла"
+                value={cycleForm.strategyId}
+                onChange={(next) => setCycleForm({ ...cycleForm, strategyId: next })}
+                placeholder="Поиск стратегии"
+                className="w-full"
+                options={[
+                  { value: "", label: "Без стратегии" },
+                  ...strategies.map((strategy) => ({ value: String(strategy.id), label: `#${strategy.id} ${strategy.title}` })),
+                ]}
+              />
               <label className="text-xs font-medium">
                 Задача
                 <Input className="mt-1" aria-label="Задача цикла" value={cycleForm.taskId} onChange={(event) => setCycleForm({ ...cycleForm, taskId: event.target.value })} placeholder="ABC-1" />
@@ -1710,19 +1705,18 @@ function StrategyTab({
                   <div className="mt-2">
                     {resolvingDecisionId === decision.memory_id ? (
                       <div className="flex flex-wrap items-end gap-2 rounded-lg border border-border/70 bg-background/50 p-3">
-                        <label className="text-xs font-medium">
-                          Вариант
-                          <select
-                            aria-label={`Выбор решения m_${decision.memory_id}`}
-                            value={resolveForm.choice}
-                            onChange={(event) => setResolveForm({ ...resolveForm, choice: event.target.value })}
-                            className="mt-1 block h-9 rounded-md border border-input bg-background px-2 text-sm"
-                          >
-                            {decision.options.map((option) => (
-                              <option key={option.idx} value={String(option.idx)}>{option.idx}. {option.label}</option>
-                            ))}
-                          </select>
-                        </label>
+                        <SearchableSelect
+                          label="Вариант"
+                          ariaLabel={`Выбор решения m_${decision.memory_id}`}
+                          value={resolveForm.choice}
+                          onChange={(next) => setResolveForm({ ...resolveForm, choice: next })}
+                          placeholder="Поиск варианта"
+                          className="w-[220px] max-w-full"
+                          options={decision.options.map((option) => ({
+                            value: String(option.idx),
+                            label: `${option.idx}. ${option.label}`,
+                          }))}
+                        />
                         <label className="min-w-[220px] flex-1 text-xs font-medium">
                           Обоснование
                           <Input className="mt-1" aria-label={`Обоснование решения m_${decision.memory_id}`} value={resolveForm.rationale} onChange={(event) => setResolveForm({ ...resolveForm, rationale: event.target.value })} placeholder="Почему выбран этот вариант" />
@@ -2023,28 +2017,28 @@ function MemoryTab({ data }: { data: DashboardData }) {
             <option key={key} value={key}>{MEMORY_STATUS_LABEL[key]}</option>
           ))}
         </select>
-        <select
+        <SearchableSelect
+          ariaLabel="Фильтр памяти по проекту"
           value={projectFilter}
-          onChange={(event) => setProjectFilter(event.target.value)}
-          aria-label="Фильтр памяти по проекту"
-          className="h-9 max-w-[220px] rounded-md border border-input bg-background px-2 text-sm"
-        >
-          <option value="all">Все проекты</option>
-          {projectOptions.map(([id, name]) => (
-            <option key={id} value={id}>{name}</option>
-          ))}
-        </select>
-        <select
+          onChange={setProjectFilter}
+          placeholder="Поиск проекта"
+          className="w-[220px] max-w-full"
+          options={[
+            { value: "all", label: "Все проекты" },
+            ...projectOptions.map(([id, name]) => ({ value: id, label: name })),
+          ]}
+        />
+        <SearchableSelect
+          ariaLabel="Фильтр памяти по типу"
           value={typeFilter}
-          onChange={(event) => setTypeFilter(event.target.value)}
-          aria-label="Фильтр памяти по типу"
-          className="h-9 max-w-[180px] rounded-md border border-input bg-background px-2 text-sm"
-        >
-          <option value="all">Все типы</option>
-          {typeOptions.map((type) => (
-            <option key={type} value={type}>{type}</option>
-          ))}
-        </select>
+          onChange={setTypeFilter}
+          placeholder="Поиск типа"
+          className="w-[180px] max-w-full"
+          options={[
+            { value: "all", label: "Все типы" },
+            ...typeOptions.map((type) => ({ value: type, label: type })),
+          ]}
+        />
         <Button
           type="button"
           variant="outline"
@@ -2268,17 +2262,17 @@ function SkillsTab({
           <Icon name={busy === "sync" ? "Spinner" : "RotateCcw"} className={cn("mr-1.5 size-4", busy === "sync" && "animate-spin")} aria-hidden />
           Синхронизировать источники
         </Button>
-        <select
-          aria-label="Проект для синхронизации проектных навыков"
+        <SearchableSelect
+          ariaLabel="Проект для синхронизации проектных навыков"
           value={projectTarget}
-          onChange={(event) => setProjectTarget(event.target.value)}
-          className="h-8 max-w-[220px] rounded-md border border-input bg-background px-2 text-xs"
-        >
-          <option value="">Проект…</option>
-          {projectTargets.map((project) => (
-            <option key={project.id} value={project.bbProjectId ?? ""}>{project.name}</option>
-          ))}
-        </select>
+          onChange={setProjectTarget}
+          placeholder="Проект…"
+          className="w-[220px] max-w-full"
+          options={[
+            { value: "", label: "Проект…" },
+            ...projectTargets.map((project) => ({ value: project.bbProjectId ?? "", label: project.name })),
+          ]}
+        />
         <Button variant="outline" size="sm" onClick={syncProjectSkills} disabled={busy !== null || !projectTarget}>
           <Icon name={busy === "project-sync" ? "Spinner" : "RotateCcw"} className={cn("mr-1.5 size-4", busy === "project-sync" && "animate-spin")} aria-hidden />
           Синхронизировать проектные
@@ -4032,19 +4026,15 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
             hint="Привязка AKS-проекта к внешнему трекеру; операция требует подтверждения."
           >
             <div className="grid gap-2 md:grid-cols-2">
-              <label className="text-xs text-muted-foreground">
-                Аккаунт
-                <select
-                  aria-label="Аккаунт для привязки"
-                  className="mt-0.5 block h-8 w-full rounded-md border border-input bg-transparent px-2 text-xs text-foreground"
-                  value={bindForm.trackerId}
-                  onChange={(event) => setBindForm({ ...bindForm, trackerId: event.target.value })}
-                >
-                  {accounts.map((account) => (
-                    <option key={account.id} value={account.id}>{account.id}</option>
-                  ))}
-                </select>
-              </label>
+              <SearchableSelect
+                label="Аккаунт"
+                ariaLabel="Аккаунт для привязки"
+                value={bindForm.trackerId}
+                onChange={(next) => setBindForm({ ...bindForm, trackerId: next })}
+                placeholder="Поиск аккаунта"
+                className="w-full"
+                options={accounts.map((account) => ({ value: account.id, label: account.id }))}
+              />
               <Input
                 aria-label="AKS проект для привязки"
                 placeholder="BAK"
@@ -4563,14 +4553,13 @@ function ModesTab({
         <p className="text-xs leading-relaxed text-muted-foreground">
           Режимы задают роль агента и доступные инструменты: strategist выбирает направление и стратегию, orchestrator ведёт задачи AKS и делегирует worker-диалогам, worker выполняет конкретную роль. Модель по умолчанию применяется при выборе режима в новом диалоге и для дочерних worker-диалогов; если она не задана, действуют настройки проекта или раздела и BB.
         </p>
-        <label className="flex flex-wrap items-center gap-2 text-xs">
-          Область настроек моделей
-          <select
-            className="rounded border border-border bg-background px-2 py-1"
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span>Область настроек моделей</span>
+          <SearchableSelect
+            ariaLabel="Область настроек моделей"
             value={projectScope}
             disabled={saving}
-            onChange={(event) => {
-              const scope = event.currentTarget.value;
+            onChange={(scope) => {
               setProjectScope(scope);
               setLoadedScope("");
               setScopeLoading(Boolean(scope));
@@ -4579,13 +4568,17 @@ function ModesTab({
               setError(null);
               setMessage(null);
             }}
-          >
-            <option value="">Глобально</option>
-            {data.projects.filter((project) => project.bbProjectId).map((project) => (
-              <option key={project.id} value={project.bbProjectId ?? ""}>{project.name}</option>
-            ))}
-          </select>
-        </label>
+            placeholder="Поиск проекта"
+            className="w-[200px] max-w-full"
+            options={[
+              { value: "", label: "Глобально" },
+              ...data.projects.filter((project) => project.bbProjectId).map((project) => ({
+                value: project.bbProjectId ?? "",
+                label: project.name,
+              })),
+            ]}
+          />
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           {scopeLoading ? <span role="status" className="text-xs text-muted-foreground">Загрузка настроек проекта…</span> : null}
           {saving ? <span className="text-xs text-muted-foreground">Сохранение…</span> : null}

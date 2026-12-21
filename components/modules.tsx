@@ -4,17 +4,24 @@ import { useEffect, useState } from "react";
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import type { DashboardData, ModuleStatus, rpcContract } from "../server";
 import { Button } from "./ui/button";
+import { SearchableSelect } from "./searchable-select";
 
 const sources: Record<string, string> = { legacy: "По умолчанию", global: "Глобально", project: "Проект" };
 
 export function ModulesTab({ projects, onChanged }: { projects: DashboardData["projects"]; onChanged?: () => void }) {
   const [project, select] = useState("");
   return <div className="space-y-4">
-    <select aria-label="Область настроек" value={project} onChange={event => select(event.target.value)}
-      className="w-full rounded-md border border-border bg-card p-2 text-sm">
-      <option value="">Глобальные настройки</option>
-      {projects.map(item => <option key={item.id} value={item.id}>{item.name} · {item.id}</option>)}
-    </select>
+    <SearchableSelect
+      ariaLabel="Область настроек"
+      value={project}
+      onChange={select}
+      placeholder="Поиск области"
+      className="w-full"
+      options={[
+        { value: "", label: "Глобальные настройки" },
+        ...projects.map(item => ({ value: item.id, label: `${item.name} · ${item.id}` })),
+      ]}
+    />
     <Profile key={project} project={project || undefined} onChanged={onChanged} />
   </div>;
 }
