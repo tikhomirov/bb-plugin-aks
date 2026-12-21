@@ -4311,3 +4311,41 @@ it("shares module configuration between bb aks CLI and the panel", async () => {
   expect((await api.resolveAgentConfiguration(agentConfigContext({ aksMode: "orchestrator" }))).tools.length).toBeGreaterThan(3);
   expect((await api.runCli(["modules", "reset"])).exitCode).not.toBe(0);
 });
+
+it("removes module tools and instructions from agent configuration when a module is disabled", async () => {
+  const ctx = await setup();
+  const api = ctx.harness.behavior;
+  const mode = agentConfigContext({ aksMode: "orchestrator" });
+  const full = await api.resolveAgentConfiguration(mode);
+  const fullTools = full.tools.map(tool => tool.name);
+  expect(fullTools).toEqual(expect.arrayContaining([
+    "aks_recall", "aks_skills", "aks_spawn_worker", "aks_tracker_status",
+  ]));
+  expect(full.instructions).toContain("aks_spawn_worker");
+  expect(full.instructions).toContain("aks_skills");
+
+  await api.callRpc("modules", { args: ["disable", "skills"], preview: false });
+  const noSkills = await api.resolveAgentConfiguration(mode);
+  expect(noSkills.tools.map(tool => tool.name)).not.toContain("aks_skills");
+  expect(noSkills.instructions).not.toContain("aks_skills");
+  expect(noSkills.skills ?? []).not.toContain("aks-memory");
+
+  await api.callRpc("modules", { args: ["disable", "orchestrator"], preview: false });
+  const noOrchestrator = await api.resolveAgentConfiguration(mode);
+  expect(noOrchestrator.tools.map(tool => tool.name)).not.toContain("aks_spawn_worker");
+  expect(noOrchestrator.instructions).not.toContain("aks_spawn_worker");
+
+  await api.callRpc("modules", { args: ["disable", "integrations"], preview: false });
+  const noIntegrations = await api.resolveAgentConfiguration(mode);
+  expect(noIntegrations.tools.map(tool => tool.name).some(name => name.includes("tracker"))).toBe(false);
+  expect(noIntegrations.instructions).not.toContain("aks_tracker_status");
+
+  await api.callRpc("modules", { args: ["disable", "memory"], preview: false });
+  const noMemory = await api.resolveAgentConfiguration(mode);
+  expect(noMemory.tools.map(tool => tool.name)).not.toContain("aks_recall");
+  expect(noMemory.tools.map(tool => tool.name)).not.toContain("aks_spawn_worker");
+
+  await api.callRpc("modules", { args: ["reset"], preview: false });
+  const restored = await api.resolveAgentConfiguration(mode);
+  expect(restored.tools.map(tool => tool.name)).toEqual(fullTools);
+});
