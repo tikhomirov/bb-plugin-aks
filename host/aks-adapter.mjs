@@ -2680,19 +2680,23 @@ try {
     const db = dbFor(request.home);
     result = reconcileProjects(db, store, request);
   } else if (request.operation === 'graph') {
+    requireModule(request, request.aksProjectId);
     const input = request.input ?? {};
     result = typeof store.graph === 'function'
       ? store.graph(input)
       : { nodes: [], edges: [], stats: {}, meta: { generated_at: Date.now(), truncated: false } };
   } else if (request.operation === 'semantic_status') {
+    requireModule(request, request.aksProjectId);
     result = typeof store.semanticStatus === 'function'
       ? store.semanticStatus()
       : { enabled: false, provider: 'command', cmd: '', model: '', dimensions: 0, minScore: 0.25, embeddings: 0 };
   } else if (request.operation === 'semantic_update') {
+    requireModule(request, request.aksProjectId);
     result = typeof store.semanticUpdate === 'function'
       ? store.semanticUpdate(request.input ?? {})
       : (() => { throw new Error('AKS core does not support semantic settings; update the vendored core'); })();
   } else if (request.operation === 'semantic_reindex') {
+    requireModule(request, request.aksProjectId);
     result = typeof store.semanticReindex === 'function'
       ? store.semanticReindex(request.input ?? {})
       : (() => { throw new Error('AKS core does not support semantic reindex; update the vendored core'); })();

@@ -228,6 +228,22 @@ it("previews profiles, enforces module dependencies and restores inherited acces
   expect((await modules([])).tools).toHaveLength(14);
 });
 
+it("enforces module state for graph and semantic operations without blocking the dashboard", async () => {
+  const config = await fixture();
+  const modules = (args: string[], preview = false) => runKnowledge(config, { operation: "modules", input: { args, preview } });
+  await modules(["disable", "analytics"]);
+  await expect(runKnowledge(config, { operation: "graph", input: {} })).rejects.toThrow(/Module disabled: analytics/);
+  await expect(runKnowledge(config, { operation: "dashboard", input: {} })).resolves.toBeTruthy();
+  await modules(["enable", "analytics"]);
+  await expect(runKnowledge(config, { operation: "graph", input: {} })).resolves.toBeTruthy();
+  await modules(["disable", "models"]);
+  await expect(runKnowledge(config, { operation: "semantic_status", input: {} })).rejects.toThrow(/Module disabled: models/);
+  await expect(runKnowledge(config, { operation: "semantic_update", input: { enabled: false } }))
+    .rejects.toThrow(/Module disabled: models/);
+  await modules(["enable", "models"]);
+  await expect(runKnowledge(config, { operation: "semantic_status", input: {} })).resolves.toBeTruthy();
+});
+
 it("Skills module toggle detaches and restores managed agent links in the bundled runtime", async () => {
   const config = await fixture();
   const userHome = await mkdtemp(join(tmpdir(), "aks-runtime-user-home-"));
