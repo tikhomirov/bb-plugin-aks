@@ -1,108 +1,88 @@
 <p align="center">
-  <img src="docs/images/banner-bb-plugin.png" alt="AKS Memory for BB">
+  <img src="docs/images/banner-bb-plugin-v2.png" alt="AKS Memory for BB">
 </p>
 
-<p align="center">Memory, tasks, workers and skills for BB.</p>
+# AKS Memory for BB
 
-<p align="center">
-  <a href="README.md">English</a> | <a href="README.ru.md">Русский</a>
-</p>
+> [!NOTE]
+> **Beta · Active development.** Features and interfaces may change.
 
-<p align="center">
-  <a href="https://getbb.app"><img alt="BB >=0.52" src="https://img.shields.io/badge/BB-%3E%3D0.52-blue.svg"></a>
-  <a href="https://getbb.app"><img alt="Plugin SDK >=0.6.255" src="https://img.shields.io/badge/Plugin%20SDK-%3E%3D0.6.255-green.svg"></a>
-  <a href="LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/License-MIT-yellow.svg"></a>
-  <a href="https://github.com/tikhomirov/bb-plugin-aks/releases"><img alt="Release" src="https://img.shields.io/github/v/release/tikhomirov/bb-plugin-aks?color=orange"></a>
-</p>
+Use AKS project memory, task tracking and worker threads from inside [BB](https://getbb.app). The plugin includes the AKS runtime; no separate installation of the standalone CLI is required. If you use OpenCode, Claude Code, Codex or Pi outside BB, start with the [standalone AKS CLI](https://github.com/tikhomirov/aks).
+
+[English](README.md) · [Русский](README.ru.md) · [Releases](https://github.com/tikhomirov/bb-plugin-aks/releases)
+
+## Install the published release
+
+| What you install | BB | Plugin SDK | Node.js on the memory host |
+| --- | --- | --- | --- |
+| [Published v0.4.0](https://github.com/tikhomirov/bb-plugin-aks/releases/tag/v0.4.0) | 0.52+ | **0.6.313+** | 22.13+ |
+| Development checkout (`main`) | 0.52+ | 0.6.255+ | 22.13+ |
+
+The SDK floor comes from the manifest for the version you install: [v0.4.0](https://github.com/tikhomirov/bb-plugin-aks/blob/v0.4.0/package.json#L27-L32) or [main](package.json#L27-L32). Use a BB build that provides the required SDK; you do not need to install an SDK separately on the memory host.
+
+```sh
+bb plugin install git:github.com/tikhomirov/bb-plugin-aks@v0.4.0
+bb plugin reload aks
+bb aks status --json
+```
+
+Look for `"ready": true` and `coreApiVersion`. If readiness fails, check the selected memory host and its Node.js version before continuing.
+
+> [!IMPORTANT]
+> Try this first in a disposable BB environment or test profile. After AKS is ready, the default `autoDisableConflicts=true` may disable other memory plugins without deleting their data. `autoHealProjects=true` may reconcile duplicate project bindings. To avoid changing your existing setup on first activation, use a separate BB environment; changing settings after activation cannot undo earlier changes. If you disable `autoDisableConflicts`, a conflicting plugin left enabled can prevent AKS from reaching the ready state. BB Tasks mirroring is opt-in. Tracker credentials are not needed for this quick start.
+
+## Quick start: confirm project memory works
+
+1. Open **AKS Memory** in the BB sidebar. In **Settings**, check which host owns the memory store. Keep the default unless you need another connected host.
+2. Open a disposable project and use **Adopt AKS in project** in the AKS panel. Use that project's **BB project ID**, not its three-letter AKS task prefix.
+3. From a terminal outside a BB thread, set `project_id` to that ID, then run:
+
+```sh
+project_id='REPLACE_WITH_YOUR_BB_PROJECT_ID'
+bb aks remember "Demo decision: keep preview exports as CSV" \
+  --key readme.demo.export-format --scope project --project "$project_id"
+bb aks recall "preview exports CSV" --scope project --project "$project_id"
+```
+
+You should see the CSV decision in the second result. Repeat the recall with the ID of a different disposable project: it should not return the same project-scoped fact. A BB thread can override the CLI project argument with its own project context; the external terminal avoids that ambiguity.
 
 [![AKS Memory overview](docs/images/overview.webp)](docs/images/overview.webp)
 
-## Install
+## What is available?
 
-```sh
-bb plugin install git:github.com/tikhomirov/bb-plugin-aks@v0.4.0 --yes
-bb plugin reload aks
-bb aks status
-```
-
-From a local checkout:
-
-```sh
-npm install
-npm run build
-bb plugin install . --yes
-```
-
-Requires BB 0.52+, Plugin SDK 0.6.255+ and Node.js 22+ on the memory host.
+- **Published v0.4.0:** local scoped memory, searchable history, project skills, tasks with reports and verification, and BB worker delegation. Start with memory; you don't need a worker or a tracker connection for it.
+- **Development checkout (`main`):** newer strategy and cycle flows, a planning worker role, and Jira configuration and queueing. A queued job is not proof of delivery. The Confluence account option is not a working Confluence integration in the current bundled runtime. Neither tracker is documented as part of v0.4.0. Standalone AKS and the plugin's bundled runtime can have different capabilities.
+- **Skills and dashboard on `main`:** the **Skills router** toggle at the top of the Skills tab hides the full catalog, exposes only the generated `skill-router` router and browses fixed categories through `aks_skills`; turning it off restores the links immediately. The dashboard also has Graph and Thread modes tabs, and background-worker tracker sync runs queued jobs on the same host with the result shown in the **Integrations** tab.
 
 ## Version boundary
 
 The vendored AKS core in this plugin is `tikhomirov/aks@8e671740742f24dc200ed1b2e161d47cf7338691` (see `source` in `vendor/aks-core.json`); BB exposes only Jira tracker sync. GitHub Issues and Confluence sync are standalone AKS CLI features and are not included in the BB plugin.
 
-## Quick start
-
-1. Open **AKS Memory** in the BB sidebar.
-2. Pick the memory host and optional `AKS_HOME` in **Settings** (or `bb plugin config aks set memoryHostId <id>` / `aksHome <path>`).
-3. In a project thread, open the AKS panel and click **Adopt AKS in project**.
-4. Choose a thread mode in the composer panel. New threads start as `off`; `/aks` or «используй AKS» switches to orchestrator.
-
-## What you get
-
-- **Memory** — on-demand SQLite memory with `global` / `domain` / `project` / `task` / `agent` scopes, FTS5 history, knowledge graph and optional semantic search.
-- **Tasks and quality** — Jira-style `ABC-N` tasks, `.ai/quality.yml` criteria, DoR / TDD / DoD gates, real `aks_task_run` evidence, reports, scores and independent verification.
-- **BB workers** — the orchestrator and strategist delegate work to child BB threads (`planner`, `test-writer`, `implementer`, `verifier`, `researcher`) through `aks_spawn_worker`. They operate on memory, task data and worker reports, never ask to leave Plan mode and never do the work themselves. Spawn attempts are durable, wait for `task_assign`, collapse parallel retries and recover unknown outcomes without duplicates.
-- **Strategy and cycles** — strategies, plans, hypothesis-driven development cycles with a stop rule and blocking decisions.
-- **Skills** — global skills are human-managed; project skills are real files in `.agents/skills`; drafts stay inactive until promoted. The **Skills router** toggle at the top of the Skills tab hides the full catalog, exposes only the generated `skill-router` router and browses fixed categories through `aks_skills`; turning it off restores the links immediately.
-- **Tracker integrations** — Jira/Confluence accounts with write-only tokens stored on the memory host, background-worker tracker sync (queued jobs are executed on the same host and their result is shown in the **Integrations** tab), conflict resolution and project numbering.
-- **BB-native dashboard** — Overview, Projects, Tasks, Prompts, Memory, Graph, Skills, Context, Strategy, Integrations, Thread modes and Settings, plus project binding reconciliation, live context and an optional BB Tasks mirror.
-- **Read-only Plan mode** — read-only modes and roles require provider-enforced Plan. OpenCode enters Plan automatically on dispatch when needed; slash-command providers ask you to enable Plan or switch mode.
-
-## Modes
-
-| Mode | What it does |
+| Mode | Purpose |
 | --- | --- |
-| `off` | Normal BB agent with AKS memory tools only; creates no tasks or gates. |
-| `strategist` | Defines product direction: value, strategy, plans, cycles, metrics and decisions; can delegate worker threads; read-only for code. |
-| `orchestrator` | Runs concrete AKS tasks end to end: DoR, roles, worker threads, evidence checks and gate-based closure; read-only for code. |
-| `worker` | Child BB thread role: `planner`, `test-writer`, `implementer`, `verifier` or `researcher` (default `implementer`). |
+| `off` | Normal BB thread with AKS memory tools. |
+| `orchestrator` | Runs the AKS task workflow and delegates implementation to workers. |
+| `worker` | Executes the assigned role, such as implementer, test-writer, verifier or researcher. |
+| `strategist` | Development mode on `main` for strategy, plans and decisions. |
 
-## Tools and CLI
+Read-only roles depend on a provider that can enforce Plan mode. Support for choosing a mode before the first message also depends on the BB build. Check the actual mode shown on the thread before relying on delegation.
 
-Common tools: `aks_recall`, `aks_remember`, `aks_history`, `aks_skills`, `aks_task_*`, `aks_project_*`, `aks_strategy`, `aks_plan`, `aks_cycle`, `aks_decision`, `aks_tracker_*`, `aks_spawn_worker`, `aks_worker_*`.
+## Data and settings
+
+`memoryHostId` selects the connected host that owns SQLite; `aksHome` overrides the storage directory on that host. `aks.db` and `history.db` are local to it. Don't mount the same SQLite database on multiple servers. Semantic search is optional. The default provider and model for each thread mode are configured in **AKS Memory → Settings → Default models for thread modes**: the picker uses BB's shared provider/model catalog and applies when selecting the mode in a new thread and when spawning child worker threads. Memory data stays in local `aks.db` / `history.db`; tracker tokens are write-only in `secrets.env` (mode `0600`) on the memory host. Local storage does not prevent an external model or integration from receiving whatever context you choose to send it.
+
+See [plugin overview](PLUGIN_OVERVIEW.md), the [agent protocol](skills/aks-memory/SKILL.md) and `bb aks --help`.
+
+## Build from a checkout
 
 ```sh
-bb aks status
-bb aks recall "release decisions"
-bb aks task list
-bb aks skills project list
-bb aks project reconcile --dry-run
-```
-
-Full tool list and protocol: [`skills/aks-memory/SKILL.md`](skills/aks-memory/SKILL.md). Agent overview: [`PLUGIN_OVERVIEW.md`](PLUGIN_OVERVIEW.md). CLI help: `bb aks --help`.
-
-## Configuration
-
-| Setting | Meaning |
-| --- | --- |
-| `memoryHostId` | Host owning the AKS runtime and SQLite store; empty uses BB's primary host. |
-| `aksHome` | Absolute AKS storage path on that host; empty uses standard AKS storage. |
-| `autoDisableConflicts` | Disable conflicting memory plugins after AKS is ready (default `true`). |
-| `extraConflictingPlugins` | Extra conflicting plugin IDs, comma-separated. |
-| `autoHealProjects` | Reconcile duplicate/worktree projects and rebind BB projects (default `true`). |
-| `mirrorBbTasks` | Opt-in one-way mirror of AKS tasks into the BB Tasks tracker. |
-
-Semantic search is optional and configured in **AKS Memory → Settings → Semantic search**. The default provider and model for each thread mode are configured in **AKS Memory → Settings → Default models for thread modes**: the picker uses BB's shared provider/model catalog and applies when selecting the mode in a new thread and when spawning child worker threads. Memory data stays in local `aks.db` / `history.db`; tracker tokens are write-only in `secrets.env` (mode `0600`) on the memory host.
-
-## Development
-
-```sh
-npm install
+git clone --branch main https://github.com/tikhomirov/bb-plugin-aks.git
+cd bb-plugin-aks
+npm ci
 npm test
 npm run typecheck
 npm run build
-bb plugin doctor
+bb plugin install .
 ```
 
-## License
-
-MIT. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+License: [MIT](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md).
