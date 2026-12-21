@@ -299,12 +299,12 @@ function StatCard({
   icon?: string;
 }) {
   return (
-    <div className="rounded-xl border border-border/80 bg-card/60 p-4 shadow-sm">
+    <div className="min-w-0 rounded-lg bg-muted/40 p-3">
       <div className="flex items-center justify-between gap-3">
-        <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{label}</span>
+        <span className="text-xs font-medium text-muted-foreground">{label}</span>
         {icon ? <Icon name={icon} className="size-4 text-muted-foreground" aria-hidden /> : null}
       </div>
-      <div className="mt-2 text-2xl font-semibold tracking-tight">{value}</div>
+      <div className="mt-1 text-xl font-semibold tracking-tight tabular-nums">{value}</div>
       {hint ? <div className="mt-1 text-xs text-muted-foreground">{hint}</div> : null}
     </div>
   );
@@ -324,15 +324,15 @@ function SectionCard({
   className?: string;
 }) {
   return (
-    <section className={cn("rounded-xl border border-border/80 bg-card/50", className)}>
-      <header className="flex flex-wrap items-start justify-between gap-3 border-b border-border/60 px-4 py-3">
+    <section className={cn("min-w-0 border-t border-border", className)}>
+      <header className="flex flex-wrap items-start justify-between gap-2 py-3">
         <div>
           <h3 className="text-sm font-semibold">{title}</h3>
           {hint ? <p className="mt-0.5 text-xs text-muted-foreground">{hint}</p> : null}
         </div>
         {actions}
       </header>
-      <div className="p-4">{children}</div>
+      <div className="pb-2">{children}</div>
     </section>
   );
 }
@@ -344,7 +344,7 @@ function RepoLink({ project }: { project: DashboardData["projects"][number] }) {
       href={project.repoUrl}
       target="_blank"
       rel="noreferrer"
-      className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/70 bg-background/50 px-2 py-1 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+      className="inline-flex max-w-full items-center gap-1.5 text-xs text-primary hover:underline"
       title={project.repoUrl}
     >
       <Icon name={project.repoLabel === "GitHub" ? "GithubLogo" : "Globe"} className="size-3.5 shrink-0" aria-hidden />
@@ -452,52 +452,50 @@ function OverviewTab({
   const recentTasks = data.tasks.slice(0, 6);
   const recentMemories = data.memories.slice(0, 6);
   const topPrompts = data.prompts.items.slice(0, 4);
-  const tasksDone = data.counts.tasksByStatus.done ?? 0;
   const tasksProgress = (data.counts.tasksByStatus.in_progress ?? 0) + (data.counts.tasksByStatus.blocked ?? 0);
 
   return (
     <div className="space-y-4">
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2 @[620px]/aks:grid-cols-4">
         <StatCard
           label="База данных"
           value={formatBytes(data.storage.totalBytes)}
-          hint={`aks.db ${formatBytes(data.storage.memoryDbBytes)} · history ${formatBytes(data.storage.historyDbBytes)}`}
+          hint={`История · ${formatBytes(data.storage.historyDbBytes)}`}
           icon="ChartColumn"
         />
         <StatCard
           label="Проекты"
           value={formatNumber(data.counts.projectsActive)}
-          hint={`активных из ${formatNumber(data.counts.projects)} · с кодом ${data.counts.projectsCoded}`}
+          hint={`из ${formatNumber(data.counts.projects)} проектов`}
           icon="Folder"
         />
         <StatCard
           label="Память"
           value={formatNumber(data.counts.memories)}
-          hint={`активно ${data.counts.memoriesActive} · предложено ${data.counts.memoriesProposed}`}
+          hint={`Активных · ${formatNumber(data.counts.memoriesActive)}`}
           icon="Brain"
         />
         <StatCard
           label="Задачи"
           value={formatNumber(data.counts.tasks)}
-          hint={`готово ${tasksDone} · в работе ${tasksProgress}`}
+          hint={`В работе · ${tasksProgress}`}
           icon="ListTodo"
         />
       </div>
 
-      <div className="grid gap-4 xl:grid-cols-2">
+      <div className="grid gap-4 @[1060px]/aks:grid-cols-2">
         <SectionCard
           title="Состояние подключения"
-          hint="Единая система памяти для этой установки BB"
           actions={<Button variant="ghost" size="sm" onClick={() => onOpenTab("settings")}>Настроить</Button>}
         >
-          <dl className="grid grid-cols-[140px_minmax(0,1fr)] gap-x-3 gap-y-2 text-sm">
+          <dl className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-x-3 gap-y-2 text-sm">
             <dt className="text-muted-foreground">Состояние</dt>
             <dd><Badge tone={data.activation.ready ? "success" : "danger"}>{data.activation.ready ? "AKS готов" : data.activation.state}</Badge></dd>
             <dt className="text-muted-foreground">Узел памяти</dt>
             <dd className="truncate font-mono text-xs">{data.activation.hostId || "не выбран"}</dd>
             <dt className="text-muted-foreground">Core API</dt>
             <dd>{data.activation.coreApiVersion ?? "—"}</dd>
-            <dt className="text-muted-foreground">Отключённые конфликты</dt>
+            <dt className="text-muted-foreground">Конфликты</dt>
             <dd className="flex flex-wrap gap-1">
               {data.activation.conflictsDisabled.length
                 ? data.activation.conflictsDisabled.map((id) => <Badge key={id} tone="warn">{id}</Badge>)
@@ -505,20 +503,19 @@ function OverviewTab({
             </dd>
             <dt className="text-muted-foreground">История</dt>
             <dd>{formatNumber(data.history.turns)} реплик · {formatNumber(data.history.sessions)} сессий</dd>
-            <dt className="text-muted-foreground">Язык / retention</dt>
+            <dt className="text-muted-foreground">Хранение</dt>
             <dd>{data.config.language} · {data.config.retentionDays} дней</dd>
           </dl>
         </SectionCard>
 
         <SectionCard
           title="Активные проекты"
-          hint="Проекты с кодом, памятью или задачами"
           actions={<Button variant="ghost" size="sm" onClick={() => onOpenTab("projects")}>Все проекты</Button>}
         >
           {activeProjects.length === 0 ? <EmptyState>Пока нет активных проектов.</EmptyState> : (
             <ul className="space-y-1.5">
               {activeProjects.map((project) => (
-                <li key={project.id} className="flex items-start gap-2 rounded-lg border border-border/60 bg-background/30 px-3 py-2 text-sm">
+                <li key={project.id} className="flex items-start gap-2 border-b border-border/60 py-2 text-sm last:border-0">
                   <Icon name="Folder" className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -527,8 +524,8 @@ function OverviewTab({
                     </div>
                     <div className="truncate font-mono text-[11px] text-muted-foreground">{project.path ?? project.id}</div>
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                      <Badge tone="neutral">память {project.memoryCount}</Badge>
-                      <Badge tone="neutral">задачи {project.taskCount}</Badge>
+                      <span className="text-xs text-muted-foreground">Записей {project.memoryCount}</span>
+                      <span className="text-xs text-muted-foreground">· Задач {project.taskCount}</span>
                       <RepoLink project={project} />
                     </div>
                   </div>
@@ -4189,7 +4186,7 @@ function ModesTab({
           {error ? <span role="alert" className="text-xs text-destructive">{error}</span> : null}
         </div>
       </div>
-      <div className="overflow-hidden rounded-xl border border-border/80 bg-card/50">
+      <div className="overflow-hidden min-w-0 border-t border-border">
         {THREAD_MODE_HELP.map((mode, index) => {
           const open = openMode === mode.id;
           const detailsId = `aks-mode-details-${mode.id}`;
@@ -4327,41 +4324,30 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
   const ready = active?.ready === true;
 
   return (
-    <div className="h-full min-h-0 flex-1 overflow-y-auto">
+    <div className="@container/aks h-full min-h-0 flex-1 overflow-y-auto">
       <div className={cn(
-        "mx-auto box-border w-full px-4 pb-10 pt-5 md:px-6",
+        "mx-auto box-border w-full px-3 pb-8 pt-3 md:px-5",
         tab === "cloud" ? "max-w-none" : "max-w-6xl",
       )}>
-        <header className="flex flex-wrap items-start justify-between gap-4">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <h1 className="text-2xl font-semibold tracking-tight">AKS Memory</h1>
-              {data ? (
-                <Badge tone={ready ? "success" : "danger"}>
-                  {ready ? "готово" : active?.state === "error" ? "ошибка" : "проверка"}
-                </Badge>
-              ) : null}
-            </div>
-            <p className="mt-1 max-w-3xl text-sm text-muted-foreground">
-              Единая долговременная память для агентов BB: один узел, статистика, настройки и быстрый обзор состояния.
-            </p>
-            {data ? (
-              <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-                <span>База: <strong className="font-medium text-foreground">{formatBytes(data.storage.totalBytes)}</strong></span>
-                <span>Проекты: <strong className="font-medium text-foreground">{data.counts.projectsActive}</strong> / {data.counts.projects}</span>
-                <span>Память: <strong className="font-medium text-foreground">{data.counts.memories}</strong></span>
-                <span>Задачи: <strong className="font-medium text-foreground">{data.counts.tasks}</strong></span>
-              </div>
-            ) : null}
+        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+          <div className="flex items-center gap-2.5">
+            <span className="grid size-8 place-items-center rounded-lg bg-primary/10 text-primary">
+              <Icon name="Brain" className="size-5" aria-hidden />
+            </span>
+            <h1 className="text-base font-semibold tracking-tight">AKS Memory</h1>
+            {data && <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+              <span className={cn("size-1.5 rounded-full", ready ? "bg-emerald-500" : "bg-amber-500")} />
+              {ready ? "готово" : active?.state === "error" ? "ошибка" : "проверка"}
+            </span>}
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" onClick={recheck} disabled={refreshing}>
-              <Icon name={refreshing ? "Spinner" : "RotateCcw"} className={cn("mr-1.5 size-4", refreshing && "animate-spin")} aria-hidden />
-              {refreshing ? "Проверка…" : "Проверить AKS"}
+            <Button variant="ghost" size="sm" className="px-2" onClick={recheck} disabled={refreshing}>
+              <Icon name={refreshing ? "Spinner" : "Check"} className={cn("size-4", refreshing && "animate-spin")} aria-hidden />
+              <span className="sr-only @[480px]/aks:not-sr-only">{refreshing ? "Проверка…" : "Проверить AKS"}</span>
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => void load()} disabled={refreshing}>
-              <Icon name="ChartColumn" className="mr-1.5 size-4" aria-hidden />
-              Обновить
+            <Button variant="ghost" size="sm" className="px-2" onClick={() => void load()} disabled={refreshing}>
+              <Icon name="RotateCcw" className="size-4" aria-hidden />
+              <span className="sr-only @[480px]/aks:not-sr-only">Обновить</span>
             </Button>
           </div>
         </header>
@@ -4388,23 +4374,22 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
             Загрузка статистики AKS…
           </div>
         ) : !data ? null : (
-          <div className="mt-5 grid gap-5 lg:grid-cols-[220px_minmax(0,1fr)]">
+          <div className="mt-4 grid grid-cols-[minmax(0,1fr)] gap-4 @[840px]/aks:grid-cols-[184px_minmax(0,1fr)] @[840px]/aks:gap-6">
             <Navigation tab={tab} setTab={setTab} badgeFor={badgeFor} />
 
             <main
               id={`aks-panel-${tab}`}
               role="tabpanel"
               aria-label={tabMeta(tab).label}
-              className="min-w-0 rounded-xl border border-border/80 bg-card/30 p-4 shadow-sm md:p-5"
+              className="min-w-0 [overflow-wrap:anywhere]"
             >
-              <div className="mb-4">
+              <div className="hidden mb-4 @[840px]/aks:block">
                 <h2 className="text-lg font-semibold tracking-tight">{tabMeta(tab).label}</h2>
-                <p className="mt-0.5 text-xs text-muted-foreground">
-                  {tab === "overview" && "Ключевые показатели, состояние подключения и последние данные"}
+                <p className="mt-0.5 text-xs text-muted-foreground empty:hidden">
                   {tab === "projects" && "Проекты AKS с памятью, задачами и ссылками на репозитории"}
-                  {tab === "tasks" && "Задачи AKS по проектам, статусам и оценкам качества"}
-                  {tab === "strategy" && "Стратегии, планы, циклы разработки и решения проекта: режим strategist, роль planner и stop-rule"}
-                  {tab === "integrations" && "Трекеры Jira: аккаунты без секретов, привязки, outbox, конфликты, ссылки и нумерация"}
+                  {tab === "tasks" && "Статус и качество по проектам"}
+                  {tab === "strategy" && "Планы, циклы разработки и решения проекта"}
+                  {tab === "integrations" && "Подключения Jira и синхронизация задач"}
                   {tab === "prompts" && "Промпты из истории BB: частота, размер, проекты и время"}
                   {tab === "memory" && "Последние записи долговременной памяти"}
                   {tab === "cloud" && "Живой граф памяти, задач, решений и стратегий: связи, фильтры по проектам и показатели"}
@@ -5128,8 +5113,8 @@ function AksPanel() {
   const qualityTarget = projectFileTarget(project?.hostId, quality?.qualityFile);
 
   return (
-    <div className="w-full min-w-0 space-y-3 p-3 text-sm sm:p-4">
-      <header className="flex items-start justify-between gap-3 sm:items-center">
+    <div className="@container/composer w-full min-w-0 space-y-3 p-3 text-sm">
+      <header className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <Icon name="Brain" className="size-4 text-muted-foreground" aria-hidden />
@@ -5169,9 +5154,9 @@ function AksPanel() {
         </div>
       ) : null}
 
-      <div className="grid min-w-0 items-stretch gap-3 md:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
-      <section className="flex min-w-0 flex-col rounded-lg border border-border/70 bg-background/40 p-3" aria-label="Режим AKS">
-        <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+      <div className="grid min-w-0 items-stretch gap-3 @md/composer:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
+      <section className="flex min-w-0 flex-col border-t border-border pt-3" aria-label="Режим AKS">
+        <span className="text-xs font-medium text-muted-foreground">
           {threadId ? "Режим диалога" : "Режим нового диалога"}
         </span>
         {!threadId && !pendingModeSupported ? (
@@ -5184,13 +5169,13 @@ function AksPanel() {
           </div>
         ) : (
         <>
-            <div className="mt-2 grid grid-cols-2 gap-1" role="group" aria-label="Выбор режима AKS">
+            <div className="mt-2 grid grid-cols-2 gap-1 rounded-lg bg-muted/60 p-1" role="group" aria-label="Выбор режима AKS">
               <Button
                 type="button"
                 size="sm"
-                variant={currentMode === "off" ? "default" : "outline"}
+                variant={currentMode === "off" ? "default" : "ghost"}
                 aria-pressed={currentMode === "off"}
-                className="min-w-0 px-2"
+                className="h-9 min-w-0 text-xs px-2"
                 disabled={busy || loading}
                 onClick={() => applyMode("off")}
               >
@@ -5201,9 +5186,9 @@ function AksPanel() {
                   key={mode}
                   type="button"
                   size="sm"
-                  variant={currentMode === mode ? "default" : "outline"}
+                  variant={currentMode === mode ? "default" : "ghost"}
                   aria-pressed={currentMode === mode}
-                  className="min-w-0 px-1"
+                  className="h-9 min-w-0 text-xs px-1"
                   disabled={busy || loading}
                   onClick={() => applyMode(mode)}
                 >
@@ -5214,9 +5199,9 @@ function AksPanel() {
                 <Button
                   type="button"
                   size="sm"
-                  variant={currentMode === "worker" ? "default" : "outline"}
+                  variant={currentMode === "worker" ? "default" : "ghost"}
                   aria-pressed={currentMode === "worker"}
-                  className="min-w-0 flex-1 rounded-r-none px-2"
+                  className="h-9 min-w-0 flex-1 rounded-r-none px-1 text-xs"
                   disabled={busy || loading}
                   onClick={() => applyMode("worker")}
                 >
@@ -5225,12 +5210,12 @@ function AksPanel() {
                 <Button
                   type="button"
                   size="sm"
-                  variant={currentMode === "worker" ? "default" : "outline"}
+                  variant={currentMode === "worker" ? "default" : "ghost"}
                   aria-label={`Роль worker${currentRole ? `: ${currentRole}` : ""}`}
                   aria-haspopup="menu"
                   aria-expanded={workerMenuOpen}
                   className={cn(
-                    "w-7 shrink-0 rounded-l-none px-0",
+                    "h-9 w-7 shrink-0 rounded-l-none px-0",
                     currentMode === "worker"
                       ? "border-l border-l-background/25"
                       : "border-l-0",
@@ -5287,7 +5272,7 @@ function AksPanel() {
             <button
               type="button"
               onClick={() => navigate.toPluginPanel("status", { experimental_search: "tab=modes" })}
-              className="mt-auto self-start pt-1 inline-flex text-xs font-medium text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:underline"
+              className="mt-auto self-start pt-2 inline-flex text-xs font-medium text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:underline"
             >
               Справка по режимам в настройках
             </button>
@@ -5296,12 +5281,12 @@ function AksPanel() {
       </section>
 
       <section
-        className="flex min-w-0 flex-col rounded-lg border border-border/70 bg-background/40 p-3"
+        className="flex min-w-0 flex-col border-t border-border pt-3"
         aria-label="Проект"
         aria-busy={projectLoading || undefined}
       >
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Проект</span>
+          <span className="text-xs font-medium text-muted-foreground">Проект</span>
           {project ? (
             <>
               <span className="min-w-0 truncate font-medium">{project.name}</span>
@@ -5353,15 +5338,15 @@ function AksPanel() {
               </div>
             )}
             <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-              <span>Гейты:</span>
+              <span>Проверки</span>
               <HoverTip label={GATE_TOOLTIPS.tdd}>
-                <Badge tone={gates.tdd ? "success" : "warn"}>TDD {gates.tdd ? "вкл" : "нет"}</Badge>
+                <Badge className="border-transparent bg-transparent px-0.5" tone={gates.tdd ? "success" : "warn"}>TDD {gates.tdd ? "вкл" : "нет"}</Badge>
               </HoverTip>
               <HoverTip label={GATE_TOOLTIPS.dor}>
-                <Badge tone={gates.dor ? "success" : "warn"}>DoR {gates.dor ? "вкл" : "нет"}</Badge>
+                <Badge className="border-transparent bg-transparent px-0.5" tone={gates.dor ? "success" : "warn"}>DoR {gates.dor ? "вкл" : "нет"}</Badge>
               </HoverTip>
               <HoverTip label={GATE_TOOLTIPS.dod}>
-                <Badge tone={gates.dod ? "success" : "warn"}>DoD {gates.dod ? "вкл" : "нет"}</Badge>
+                <Badge className="border-transparent bg-transparent px-0.5" tone={gates.dod ? "success" : "warn"}>DoD {gates.dod ? "вкл" : "нет"}</Badge>
               </HoverTip>
             </div>
             {!gatesReady ? (

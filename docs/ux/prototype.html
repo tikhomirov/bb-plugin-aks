@@ -1,0 +1,42 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AKS · Прототип</title>
+<style>
+*{box-sizing:border-box}body{color-scheme:light dark;margin:auto;max-width:1060px;background:light-dark(#fff,#18191e);color:light-dark(#202332,#ececf1);font:14px/1.5 system-ui;--line:light-dark(#e4e6ed,#383943);--muted:light-dark(#636779,#b0b3c2);--accent:light-dark(#5948bc,#bdadff)}header,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--line);padding:14px 0}header{margin:0 20px}article{display:grid;grid-template-columns:210px minmax(0,1fr);gap:30px;padding:20px}h1{font-size:20px;margin:0 0 16px}button,select,input{font:inherit;color:inherit;background:transparent;border:1px solid var(--line);padding:7px 10px;border-radius:8px;max-width:100%;accent-color:var(--accent)}button,summary{cursor:pointer}button:hover,button[aria-current=true]{background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent)}nav button{display:block;width:100%;text-align:left;border:0}small,summary{color:var(--muted)}details{padding:10px 0}progress{width:100%;accent-color:var(--accent)}#mobile{display:none}label{cursor:pointer}input[type=checkbox]{width:18px;height:18px}option{background:Canvas;color:CanvasText}@media(max-width:680px){article{display:block;padding:14px}nav{display:none}#mobile{display:block;width:100%;margin-bottom:20px}}
+</style>
+<header><b>AKS · Демо</b><select id="scope" aria-label="Область"><option>Глобально</option><option>Проект Atlas</option></select></header>
+<article><nav></nav><section><select id="mobile" aria-label="Раздел"></select><main></main></section></article>
+<script>
+const pages=['Обзор','Модули','Память','Навыки','Модели и роли','Автономность','Контекст','Активная задача','Статистика','Интеграции','Диагностика'];
+const modules=['Память','Навыки','Контекст','Задачи','Проверки','Модели','Оркестратор','Стратегия','Циклы','Аналитика','История','Интеграции'];
+const profiles={Minimal:1,Assistant:3,Developer:5,Team:7,Autonomous:10,Custom:0};
+const globalValues={profile:'Developer'},project={},main=document.querySelector('main'),nav=document.querySelector('nav');
+let page=0,failed=false,paused=false;
+function local(){return scope.selectedIndex?project:globalValues}
+function get(key){return local()[key]??globalValues[key]}
+function set(key,value){local()[key]=value;draw()}
+function row(label,value){return '<div class="row"><span>'+label+'</span>'+value+'</div>'}
+function field(key,label,value){return '<label class="row">'+label+'<input id="setting"></label>'}
+function draw(){
+nav.innerHTML=pages.map((p,i)=>'<button aria-current="'+(page===i)+'" onclick="page='+i+';draw()">'+p+'</button>').join('');
+mobile.selectedIndex=page;
+let html='<h1>'+pages[page]+'</h1>';
+const settings={2:['Лимит записей',20],3:['Категория','Разработка'],4:['Модель стратега','По умолчанию'],5:['Лимит циклов',4],6:['Бюджет токенов',4000],9:['Проект Jira','ATLAS']};
+if(page===0)html+=row('Узел памяти',failed?'Нет связи':'Подключён')+row('Активные проекты','12')+row('Задачи в работе','3')+'<button onclick="page=7;draw()">Открыть задачу</button>';
+if(page===1){
+html+=row('Профиль','<select id="preset" aria-label="Профиль">'+Object.keys(profiles).map(p=>'<option>'+p+'</option>').join('')+'</select>');
+const enabled=modules.map((m,i)=>get(m)??i<profiles[get('profile')]);
+modules.forEach((m,i)=>{const deps=({3:[0],4:[3],6:[3,5],7:[3],8:[6,7]})[i]||[];
+const active=j=>enabled[j]&&(({3:[0],4:[3],6:[3,5],7:[3],8:[6,7]})[j]||[]).every(active);
+const note=enabled[i]&&!active(i)?'Приостановлен. Требуется '+deps.filter(j=>!active(j)).map(j=>modules[j]).join(', '):enabled[i]?'Включён':'Отключён';
+html+=row(m+'<br><small>'+note+'</small>','<input type="checkbox" aria-label="'+m+'" onchange="set(modules['+i+'],this.checked)" '+(enabled[i]?'checked':'')+'>')});
+}
+if(settings[page])html+=field(page,...settings[page]);
+if(page===7)html+=row('ATLAS-42 · Проверка импорта',paused?'Пауза':'Цикл 2 из 4')+'<progress max="4" value="2"></progress><button onclick="paused=!paused;draw()">'+(paused?'Продолжить':'Приостановить')+'</button><details><summary>Журнал</summary>Импортировано 48 записей. Проверка дубликатов.</details>';
+if(page===8)html+=row('Входные токены','12 480')+row('Выходные токены','3 206')+row('Выполнено задач','18 из 24');
+if(page===10)html+=row('Подключение',failed?'Ошибка соединения':'Доступно')+'<button onclick="failed=!failed;draw()">'+(failed?'Восстановить':'Показать ошибку')+'</button>';
+if(scope.selectedIndex)html+='<p><small>'+(Object.keys(project).length?'Есть изменения проекта':'Наследуется глобально')+'</small></p><button onclick="Object.keys(project).forEach(k=>delete project[k]);draw()">Наследовать всё</button>';
+main.innerHTML=html;
+if(page===1){preset.value=get('profile');preset.onchange=()=>{modules.forEach((m,i)=>local()[m]=i<profiles[preset.value]);set('profile',preset.value)}}
+if(settings[page]){setting.value=get(page)??settings[page][1];setting.onchange=()=>set(page,setting.value)}
+}
+mobile.innerHTML=pages.map(p=>'<option>'+p+'</option>').join('');mobile.onchange=()=>{page=mobile.selectedIndex;draw()};scope.onchange=draw;draw()
+</script></html>

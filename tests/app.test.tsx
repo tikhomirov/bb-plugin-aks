@@ -1234,7 +1234,7 @@ describe("AKS Memory page", () => {
     const modeGroup = popupSlot.getByRole("group", { name: "Выбор режима AKS" });
     expect(modeGroup.className).toContain("grid-cols-2");
     expect(modeGroup.className).not.toContain("grid-cols-4");
-    expect(modeSection.parentElement?.className).toContain("md:grid-cols-");
+    expect(modeSection.parentElement?.className).toContain("@md/composer:grid-cols-");
     expect(modeSection.parentElement?.parentElement?.className).toContain("w-full");
     expect(modeSection.parentElement?.parentElement?.className).not.toContain("460px");
 
@@ -2279,4 +2279,14 @@ it("previews a module profile before applying it globally", async () => {
   fireEvent.click(slot.getByRole("button", { name: "Применить" }));
   await slot.findByText(/Профиль · Minimal/);
   expect(modules.mock.calls[2]?.[0]).toMatchObject({ preview: false });
+  const search = slot.getByRole("searchbox", { name: "Поиск модулей" });
+  fireEvent.change(search, { target: { value: "unknown-module" } });
+  expect(slot.queryByRole("switch", { name: "Память" })).toBeNull();
+  fireEvent.click(slot.getByRole("button", { name: "Очистить поиск" }));
+  fireEvent.click(slot.getByRole("switch", { name: "Память" }));
+  fireEvent.click(await slot.findByRole("button", { name: "Отмена" }));
+  expect(modules.mock.calls[3]?.[0]).toMatchObject({ args: ["disable", "memory"], preview: true });
+  expect(modules).toHaveBeenCalledTimes(4);
+  fireEvent.keyDown(slot.getByRole("tab", { name: "Модули" }), { key: "Home" });
+  expect(slot.getByRole("tab", { name: "Обзор" }).getAttribute("aria-selected")).toBe("true");
 });

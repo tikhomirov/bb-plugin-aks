@@ -55,8 +55,8 @@ export function Navigation({ tab, setTab, badgeFor }: {
   badgeFor: (tab: TabId) => string | number | null;
 }) {
   return (
-    <nav aria-label="Разделы AKS">
-      <select aria-label="Перейти в раздел" className="w-full rounded-lg border border-border bg-card p-2 text-sm lg:hidden"
+    <nav className="min-w-0 @[840px]/aks:border-r @[840px]/aks:border-border @[840px]/aks:pr-3" aria-label="Разделы AKS">
+      <select aria-label="Перейти в раздел" className="w-full rounded-lg border border-border bg-card p-2 text-sm @[840px]/aks:hidden"
         value={tab} onChange={(event) => {
           const next = TABS.find(({ id }) => id === event.target.value);
           if (next) setTab(next.id);
@@ -67,10 +67,10 @@ export function Navigation({ tab, setTab, badgeFor }: {
           </optgroup>
         ))}
       </select>
-      <aside className="hidden lg:block h-fit rounded-xl border border-border/80 bg-card/40 p-2 lg:sticky lg:top-4">
+      <aside className="hidden @[840px]/aks:block h-fit @[840px]/aks:sticky @[840px]/aks:top-4">
         {groups.map((group) => (
-          <div key={group.label} className="mb-2 last:mb-0">
-            <div className="px-2.5 pb-1 pt-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+          <div key={group.label} className="mb-4 last:mb-0">
+            <div className={group.label === "Обзор" ? "sr-only" : "px-2.5 pb-1 pt-1.5 text-[11px] font-medium tracking-wide text-muted-foreground"}>
               {group.label}
             </div>
             <div role="tablist" aria-label={group.label} className="space-y-0.5">
@@ -86,17 +86,28 @@ export function Navigation({ tab, setTab, badgeFor }: {
                     aria-selected={selected}
                     aria-controls={`aks-panel-${id}`}
                     onClick={() => setTab(id)}
+                    onKeyDown={event => {
+                      const keys = ["ArrowDown", "ArrowRight", "ArrowUp", "ArrowLeft", "Home", "End"];
+                      if (!keys.includes(event.key)) return;
+                      event.preventDefault();
+                      const tabs = Array.from(event.currentTarget.closest("nav")!.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+                      const delta = keys.indexOf(event.key) < 2 ? 1 : -1;
+                      const index = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
+                        : (tabs.indexOf(event.currentTarget) + delta + tabs.length) % tabs.length;
+                      tabs[index]?.focus();
+                      tabs[index]?.click();
+                    }}
                     className={cn(
-                      "flex w-full items-center gap-2 rounded-lg border px-2.5 py-2 text-left text-sm transition-colors",
+                      "flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px] transition-colors focus-visible:ring-2 focus-visible:ring-ring",
                       selected
-                        ? "border-primary/50 bg-accent text-foreground shadow-sm"
-                        : "border-transparent text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+                        ? "bg-primary/10 font-medium text-primary"
+                        : "text-foreground hover:bg-state-hover",
                     )}
                   >
                     <Icon name={meta.icon} className="size-4 shrink-0" aria-hidden />
                     <span className="min-w-0 flex-1 truncate">{meta.label}</span>
                     {badge !== null ? (
-                      <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
+                      <span className="text-muted-foreground text-[11px] tabular-nums text-muted-foreground">
                         {badge}
                       </span>
                     ) : null}
