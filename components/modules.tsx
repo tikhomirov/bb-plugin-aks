@@ -7,7 +7,7 @@ import { Button } from "./ui/button";
 
 const sources: Record<string, string> = { legacy: "По умолчанию", global: "Глобально", project: "Проект" };
 
-export function ModulesTab({ projects }: { projects: DashboardData["projects"] }) {
+export function ModulesTab({ projects, onChanged }: { projects: DashboardData["projects"]; onChanged?: () => void }) {
   const [project, select] = useState("");
   return <div className="space-y-4">
     <select aria-label="Область настроек" value={project} onChange={event => select(event.target.value)}
@@ -15,11 +15,11 @@ export function ModulesTab({ projects }: { projects: DashboardData["projects"] }
       <option value="">Глобальные настройки</option>
       {projects.map(item => <option key={item.id} value={item.id}>{item.name} · {item.id}</option>)}
     </select>
-    <Profile key={project} project={project || undefined} />
+    <Profile key={project} project={project || undefined} onChanged={onChanged} />
   </div>;
 }
 
-function Profile({ project }: { project?: string }) {
+function Profile({ project, onChanged }: { project?: string; onChanged?: () => void }) {
   const rpc = useRpc<typeof rpcContract>();
   const [current, setCurrent] = useState<ModuleStatus>();
   const [draft, setDraft] = useState<{ args: string[]; status: ModuleStatus }>();
@@ -43,7 +43,11 @@ function Profile({ project }: { project?: string }) {
         setDraft({ args, status });
         requestAnimationFrame(() => document.getElementById("aks-confirm-modules")?.focus());
       }
-      else { setCurrent(status); setDraft(undefined); }
+      else {
+        setCurrent(status);
+        setDraft(undefined);
+        onChanged?.();
+      }
     } catch (reason) { setError(String(reason)); }
     finally { setBusy(false); }
   }
@@ -56,11 +60,11 @@ function Profile({ project }: { project?: string }) {
   const active = entries.filter(([, item]) => item.active).length;
   return <div className="space-y-4 text-sm" aria-busy={busy}>
     {error && <p role="alert" className="text-destructive">{error}</p>}
-    {!view && !error && <p>Загрузка профиля…</p>}
+    {!view && !error && <p>Загрузка модулей…</p>}
     {view && <>
       <section className="space-y-3 rounded-lg bg-muted/40 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="font-semibold">{draft ? "Предпросмотр" : "Профиль"} · {view.profile}</h3>
+          <h3 className="font-semibold">{draft ? "Предпросмотр" : "Модули"}</h3>
           <span className="text-xs tabular-nums text-muted-foreground">{active} из {entries.length} включено · MCP {view.tools.length}</span>
         </div>
         {draft ? <>
@@ -75,19 +79,9 @@ function Profile({ project }: { project?: string }) {
             <Button id="aks-confirm-modules" size="sm" disabled={busy} onClick={() => change(draft.args, false)}>Применить</Button>
             <Button size="sm" variant="ghost" disabled={busy} onClick={() => { setError(""); setDraft(undefined); }}>Отмена</Button>
           </div>
-        </> : <>
-          <div className="flex flex-wrap gap-1">
-            {["Minimal", "Assistant", "Developer", "Team", "Autonomous", "Custom"].map(name =>
-              <Button key={name} size="sm" disabled={busy} aria-pressed={view.profile === name}
-                className="h-8 px-2.5 text-xs" variant={view.profile === name ? "default" : "ghost"}
-                onClick={() => change(["profile", name])}>{name}</Button>)}
-          </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="text-muted-foreground">Выберите профиль для просмотра изменений.</span>
-            <button type="button" className="cursor-pointer text-primary hover:underline" disabled={busy}
-              onClick={() => change(["reset"])}>{project ? "Наследовать всё" : "Сбросить всё"}</button>
-          </div>
-        </>}
+        </> : <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="text-muted-foreground">Переключайте модули: изменения сначала показываются в предпросмотре.</span>
+        </div>}
       </section>
       {!draft && <label className="flex items-center gap-2 rounded-md border border-input px-3 focus-within:ring-2 focus-within:ring-ring">
         <Icon name="Search" className="size-4 shrink-0 text-muted-foreground" aria-hidden />
@@ -104,9 +98,18 @@ function Profile({ project }: { project?: string }) {
               <summary className="group flex cursor-pointer list-none items-start gap-2 rounded-md focus-visible:ring-2 focus-visible:ring-ring">
                 <Icon name="ChevronRight" className="mt-1 size-3.5 shrink-0 text-muted-foreground group-open:rotate-90" aria-hidden />
                 <span className="min-w-0">
-                  <span className="flex flex-wrap items-center gap-x-2">
+                  <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
                     <span className="font-medium">{state.name}</span>
                     {state.source !== "legacy" && <span className="text-[11px] text-muted-foreground">{sources[state.source]}</span>}
+                    {state.dependencies.map(dep => (
+                      <span
+                        key={dep}
+                        data-aks-module-dependency={dep}
+                        className="inline-flex items-center rounded-full border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                      >
+                        {labels[dep] ?? dep}
+                      </span>
+                    ))}
                   </span>
                   <span className="block text-xs leading-5 text-muted-foreground">{state.description}</span>
                   {state.blockedBy.length > 0 && <span className="block text-xs text-amber-700 dark:text-amber-300">
@@ -116,7 +119,6 @@ function Profile({ project }: { project?: string }) {
               </summary>
               <div className="ml-5 mt-2 space-y-1 text-xs text-muted-foreground">
                 <p>{sources[state.source]} · {state.active ? "Включён" : state.enabled ? "Приостановлен" : "Отключён"}</p>
-                <p>{state.dependencies.length ? "Зависимости · " + state.dependencies.map(dep => labels[dep] ?? dep).join(", ") : "Нет обязательных зависимостей"}</p>
                 {!draft && <Button variant="link" size="sm" className="px-0 text-xs" disabled={busy}
                   onClick={() => change(["reset", id])}>Сбросить настройку</Button>}
               </div>

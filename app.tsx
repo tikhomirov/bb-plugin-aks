@@ -15,6 +15,7 @@ import {
 import type {
   DashboardData,
   GraphData,
+  ModuleStatus,
   PendingThreadModeState,
   PlanningState,
   PluginSettingsValues,
@@ -4374,6 +4375,22 @@ function ModesTab({
   );
 }
 
+const TAB_MODULES: Partial<Record<TabId, string>> = {
+  skills: "skills",
+  memory: "memory",
+  tasks: "tasks",
+  strategy: "strategy",
+  integrations: "integrations",
+  context: "context",
+};
+
+function hiddenTabsFromModules(status: ModuleStatus | null): TabId[] {
+  if (!status) return [];
+  return (Object.entries(TAB_MODULES) as Array<[TabId, string]>)
+    .filter(([, moduleId]) => status.modules[moduleId]?.active === false)
+    .map(([tabId]) => tabId);
+}
+
 function AKSApp({ experimental_search }: { subPath?: string; experimental_search?: string } = {}) {
   const rpc = useRpc<typeof rpcContract>();
   const [tab, setTab] = useState<TabId>(() => tabFromSearch(experimental_search) ?? "overview");
@@ -4383,13 +4400,21 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
     if (next) setTab(next);
   }, [experimental_search]);
   const [data, setData] = useState<DashboardData | null>(null);
+  const [moduleStatus, setModuleStatus] = useState<ModuleStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [taskProjectId, setTaskProjectId] = useState<string | null>(null);
   const requestSeq = useRef(0);
 
+  const loadModules = useCallback(() => {
+    return Promise.resolve()
+      .then(() => rpc.call("modules", { args: [], preview: false }))
+      .then((result) => setModuleStatus(result), () => setModuleStatus(null));
+  }, [rpc]);
+
   const load = useCallback((options: { silent?: boolean } = {}) => {
     const seq = ++requestSeq.current;
+    void loadModules();
     if (!options.silent) setRefreshing(true);
     return rpc.call("dashboard")
       .then((result) => {
@@ -4403,7 +4428,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
       .finally(() => {
         if (seq === requestSeq.current && !options.silent) setRefreshing(false);
       });
-  }, [rpc]);
+  }, [rpc, loadModules]);
 
   useEffect(() => {
     void load();
@@ -4439,12 +4464,14 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
 
   const active = data?.activation;
   const ready = active?.ready === true;
+  const hiddenTabs = useMemo(() => hiddenTabsFromModules(moduleStatus), [moduleStatus]);
+  const currentTab: TabId = hiddenTabs.includes(tab) ? "overview" : tab;
 
   return (
     <div className="@container/aks h-full min-h-0 flex-1 overflow-y-auto">
       <div className={cn(
         "mx-auto box-border w-full px-3 pb-8 pt-3 md:px-5",
-        tab === "cloud" ? "max-w-none" : "max-w-6xl",
+        currentTab === "cloud" ? "max-w-none" : "max-w-6xl",
       )}>
         <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
           <div className="flex items-center gap-2.5">
@@ -4492,33 +4519,35 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
           </div>
         ) : !data ? null : (
           <div className="mt-4 grid grid-cols-[minmax(0,1fr)] gap-4 @[840px]/aks:grid-cols-[184px_minmax(0,1fr)] @[840px]/aks:gap-6">
-            <Navigation tab={tab} setTab={setTab} badgeFor={badgeFor} />
+            <Navigation tab={tab} setTab={setTab} badgeFor={badgeFor} hiddenTabs={hiddenTabs} />
 
             <main
-              id={`aks-panel-${tab}`}
+              id={`aks-panel-${currentTab}`}
               role="tabpanel"
-              aria-label={tabMeta(tab).label}
+              aria-label={tabMeta(currentTab).label}
               className="min-w-0 [overflow-wrap:anywhere]"
             >
               <div className="hidden mb-4 @[840px]/aks:block">
-                <h2 className="text-lg font-semibold tracking-tight">{tabMeta(tab).label}</h2>
+                <h2 className="text-lg font-semibold tracking-tight">{tabMeta(currentTab).label}</h2>
                 <p className="mt-0.5 text-xs text-muted-foreground empty:hidden">
-                  {tab === "projects" && "Проекты AKS с памятью, задачами и ссылками на репозитории"}
-                  {tab === "tasks" && "Статус и качество по проектам"}
-                  {tab === "strategy" && "Планы, циклы разработки и решения проекта"}
-                  {tab === "integrations" && "Подключения Jira и синхронизация задач"}
-                  {tab === "prompts" && "Промпты из истории BB: частота, размер, проекты и время"}
-                  {tab === "memory" && "Последние записи долговременной памяти"}
-                  {tab === "cloud" && "Живой граф памяти, задач, решений и стратегий: связи, фильтры по проектам и показатели"}
-                  {tab === "skills" && "Реестр навыков AKS и их состояние"}
-                  {tab === "context" && "Сколько контекста добавляется агенту и лимиты выборки"}
-                  {tab === "modes" && "Режимы, права и модели по умолчанию"}
-                  {tab === "settings" && "Живые настройки узла памяти и диагностика"}
+                  {currentTab === "projects" && "Проекты AKS с памятью, задачами и ссылками на репозитории"}
+                  {currentTab === "tasks" && "Статус и качество по проектам"}
+                  {currentTab === "strategy" && "Планы, циклы разработки и решения проекта"}
+                  {currentTab === "integrations" && "Подключения Jira и синхронизация задач"}
+                  {currentTab === "prompts" && "Промпты из истории BB: частота, размер, проекты и время"}
+                  {currentTab === "memory" && "Последние записи долговременной памяти"}
+                  {currentTab === "cloud" && "Живой граф памяти, задач, решений и стратегий: связи, фильтры по проектам и показатели"}
+                  {currentTab === "skills" && "Реестр навыков AKS и их состояние"}
+                  {currentTab === "context" && "Сколько контекста добавляется агенту и лимиты выборки"}
+                  {currentTab === "modes" && "Режимы, права и модели по умолчанию"}
+                  {currentTab === "settings" && "Живые настройки узла памяти и диагностика"}
                 </p>
               </div>
-              {tab === "modules" ? <ModulesTab projects={data.projects} /> : null}
-              {tab === "overview" ? <OverviewTab data={data} onOpenTab={setTab} /> : null}
-              {tab === "projects" ? (
+              {currentTab === "modules" ? (
+                <ModulesTab projects={data.projects} onChanged={() => { void load({ silent: true }); }} />
+              ) : null}
+              {currentTab === "overview" ? <OverviewTab data={data} onOpenTab={setTab} /> : null}
+              {currentTab === "projects" ? (
                 <ProjectsTab
                   data={data}
                   onShowTasks={(projectId) => {
@@ -4528,20 +4557,20 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
                   onChanged={() => { void load({ silent: true }); }}
                 />
               ) : null}
-              {tab === "tasks" ? <TasksTab data={data} initialProjectId={taskProjectId} /> : null}
-              {tab === "strategy" ? <StrategyTab data={data} onChanged={() => { void load({ silent: true }); }} /> : null}
-              {tab === "integrations" ? <IntegrationsTab data={data} /> : null}
-              {tab === "prompts" ? <PromptsTab data={data} /> : null}
-              {tab === "memory" ? <MemoryTab data={data} /> : null}
-              {tab === "cloud" ? <CloudTab data={data} /> : null}
-              {tab === "skills" ? (
+              {currentTab === "tasks" ? <TasksTab data={data} initialProjectId={taskProjectId} /> : null}
+              {currentTab === "strategy" ? <StrategyTab data={data} onChanged={() => { void load({ silent: true }); }} /> : null}
+              {currentTab === "integrations" ? <IntegrationsTab data={data} /> : null}
+              {currentTab === "prompts" ? <PromptsTab data={data} /> : null}
+              {currentTab === "memory" ? <MemoryTab data={data} /> : null}
+              {currentTab === "cloud" ? <CloudTab data={data} /> : null}
+              {currentTab === "skills" ? (
                 <SkillsTab data={data} onChanged={() => { void load({ silent: true }); }} />
               ) : null}
-              {tab === "context" ? <ContextTab data={data} /> : null}
-              {tab === "modes" ? (
+              {currentTab === "context" ? <ContextTab data={data} /> : null}
+              {currentTab === "modes" ? (
                 <ModesTab data={data} onChanged={() => { void load({ silent: true }); }} />
               ) : null}
-              {tab === "settings" ? (
+              {currentTab === "settings" ? (
                 <SettingsTab
                   data={data}
                   onSaved={() => { void load({ silent: true }); }}

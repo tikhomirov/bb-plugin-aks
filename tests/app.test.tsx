@@ -238,7 +238,7 @@ describe("AKS Memory page", () => {
     await slot.findByText("Fix the build");
     expect(slot.getByText("×2")).toBeTruthy();
 
-    fireEvent.click(slot.getByRole("tab", { name: /Навыки/ }));
+    fireEvent.click(slot.getByRole("tab", { name: /Skills/ }));
     const syncButton = await slot.findByRole("button", { name: "Синхронизировать источники" });
     fireEvent.click(syncButton);
     await vi.waitFor(() => expect(skillsSync).toHaveBeenCalledTimes(1));
@@ -1104,7 +1104,7 @@ describe("AKS Memory page", () => {
       },
     );
     await slot.findByText("AKS Memory");
-    fireEvent.click(slot.getByRole("tab", { name: /Навыки/ }));
+    fireEvent.click(slot.getByRole("tab", { name: /Skills/ }));
     await slot.findByText("project-check");
     expect(slot.getByText("Умный роутер навыков")).toBeTruthy();
     expect(slot.getByText(/125 \(AKS: 46\)/)).toBeTruthy();
@@ -2414,32 +2414,145 @@ describe("AKS Memory page", () => {
   });
 });
 
-it("previews a module profile before applying it globally", async () => {
+it("previews module changes without profiles, shows dependency badges and supports cancel and reset", async () => {
   const loaded = await loadPluginApp(() => import("../app"));
-  const modules = vi.fn(({ args }: { args: string[] }) => ({
-    profile: args[1] ?? "Legacy", tools: ["memory_get"],
-    modules: { memory: { name: "Память", description: "Тест", dependencies: [], active: true, enabled: true, source: "global", blockedBy: [] } },
-  }));
+  const modules = vi.fn(({ args }: { args: string[]; preview?: boolean }) => {
+    const disabled = args[0] === "disable" && args[1] === "memory";
+    return {
+      profile: "Legacy", tools: ["memory_get"],
+      modules: {
+        memory: {
+          name: "Память", description: "Тест", dependencies: [], active: !disabled, enabled: !disabled,
+          source: "global", blockedBy: [],
+        },
+        skills: {
+          name: "Skills", description: "Навыки", dependencies: ["memory"], active: !disabled, enabled: true,
+          source: "global", blockedBy: disabled ? ["memory"] : [],
+        },
+      },
+    };
+  });
   const slot = renderSlot(loaded.navPanels[0]!, { subPath: "" }, {
     rpc: { dashboard: () => dashboard(), modules },
     context: { projectId: null, threadId: null },
     realtimeConnectionState: "connected",
   });
-  fireEvent.click(await slot.findByRole("tab", { name: "Модули" }));
-  fireEvent.click(await slot.findByRole("button", { name: "Minimal" }));
-  await slot.findByText(/Предпросмотр · Minimal/);
-  expect(modules.mock.calls[1]?.[0]).toMatchObject({ args: ["profile", "Minimal"], preview: true });
-  fireEvent.click(slot.getByRole("button", { name: "Применить" }));
-  await slot.findByText(/Профиль · Minimal/);
-  expect(modules.mock.calls[2]?.[0]).toMatchObject({ preview: false });
-  const search = slot.getByRole("searchbox", { name: "Поиск модулей" });
-  fireEvent.change(search, { target: { value: "unknown-module" } });
-  expect(slot.queryByRole("switch", { name: "Память" })).toBeNull();
-  fireEvent.click(slot.getByRole("button", { name: "Очистить поиск" }));
-  fireEvent.click(slot.getByRole("switch", { name: "Память" }));
-  fireEvent.click(await slot.findByRole("button", { name: "Отмена" }));
-  expect(modules.mock.calls[3]?.[0]).toMatchObject({ args: ["disable", "memory"], preview: true });
-  expect(modules).toHaveBeenCalledTimes(4);
-  fireEvent.keyDown(slot.getByRole("tab", { name: "Модули" }), { key: "Home" });
-  expect(slot.getByRole("tab", { name: "Обзор" }).getAttribute("aria-selected")).toBe("true");
+  try {
+    fireEvent.click(await slot.findByRole("tab", { name: "Модули" }));
+    await slot.findByText("2 из 2 включено · MCP 1");
+    expect(slot.queryByRole("button", { name: "Minimal" })).toBeNull();
+    expect(slot.queryByText(/Профиль ·/)).toBeNull();
+    expect(slot.queryByRole("button", { name: "Сбросить всё" })).toBeNull();
+    expect(slot.queryByText("Сбросить всё")).toBeNull();
+    const dependencyBadges = slot.container.querySelectorAll("[data-aks-module-dependency]");
+    expect(dependencyBadges).toHaveLength(1);
+    expect(dependencyBadges[0]!.textContent).toBe("Память");
+    expect(dependencyBadges[0]!.getAttribute("data-aks-module-dependency")).toBe("memory");
+
+    fireEvent.click(slot.getByRole("switch", { name: "Память" }));
+    await slot.findByText("Остановятся · Память, Skills");
+    expect(modules).toHaveBeenCalledWith({ args: ["disable", "memory"], preview: true });
+    fireEvent.click(slot.getByRole("button", { name: "Отмена" }));
+    expect(slot.queryByRole("button", { name: "Применить" })).toBeNull();
+    expect(modules.mock.calls.filter(([input]) => input.preview === false && input.args[0] === "disable")).toHaveLength(0);
+
+    fireEvent.click(slot.getByRole("switch", { name: "Память" }));
+    fireEvent.click(await slot.findByRole("button", { name: "Применить" }));
+    await slot.findByText("0 из 2 включено · MCP 1");
+    expect(modules).toHaveBeenCalledWith({ args: ["disable", "memory"], preview: false });
+    expect(slot.getByRole("switch", { name: "Память" }).getAttribute("aria-checked")).toBe("false");
+    expect(slot.getByText(/требуется Память/)).toBeTruthy();
+
+    fireEvent.click(slot.getAllByRole("button", { name: "Сбросить настройку" })[0]!);
+    expect(modules).toHaveBeenCalledWith({ args: ["reset", "memory"], preview: true });
+    fireEvent.click(await slot.findByRole("button", { name: "Применить" }));
+    await vi.waitFor(() => expect(modules).toHaveBeenCalledWith({ args: ["reset", "memory"], preview: false }));
+    await slot.findByText("2 из 2 включено · MCP 1");
+
+    const search = slot.getByRole("searchbox", { name: "Поиск модулей" });
+    fireEvent.change(search, { target: { value: "unknown-module" } });
+    expect(slot.queryByRole("switch", { name: "Память" })).toBeNull();
+    fireEvent.click(slot.getByRole("button", { name: "Очистить поиск" }));
+    expect(slot.getByRole("switch", { name: "Память" })).toBeTruthy();
+    fireEvent.keyDown(slot.getByRole("tab", { name: "Модули" }), { key: "Home" });
+    expect(slot.getByRole("tab", { name: "Обзор" }).getAttribute("aria-selected")).toBe("true");
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+it("uses the Skills label, settings group order and keeps tabs visible when modules RPC is unavailable", async () => {
+  const loaded = await loadPluginApp(() => import("../app"));
+  const slot = renderSlot(loaded.navPanels[0]!, { subPath: "", experimental_search: "?tab=skills" }, {
+    rpc: { dashboard: () => dashboard() },
+    context: { projectId: null, threadId: null },
+    realtimeConnectionState: "connected",
+  });
+  try {
+    const skillsTab = await slot.findByRole("tab", { name: /Skills/ });
+    expect(skillsTab.getAttribute("aria-selected")).toBe("true");
+    expect(slot.queryByRole("tab", { name: "Навыки" })).toBeNull();
+    const settingsGroup = slot.getByRole("tablist", { name: "Настройки" });
+    expect(within(settingsGroup).getAllByRole("tab").map((item) => item.textContent)).toEqual([
+      "Настройки",
+      "Интеграции",
+      "Модули",
+    ]);
+    await slot.findByRole("button", { name: "Синхронизировать источники" });
+    expect(slot.queryByRole("alert")).toBeNull();
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+it("hides the Skills tab and content when the skills module is inactive and restores it after dashboard-changed", async () => {
+  const loaded = await loadPluginApp(() => import("../app"));
+  let skillsActive = false;
+  const modules = vi.fn(() => ({
+    profile: "Legacy",
+    tools: ["memory_get"],
+    modules: {
+      skills: {
+        name: "Skills",
+        description: "Навыки",
+        dependencies: [],
+        active: skillsActive,
+        enabled: skillsActive,
+        source: "global",
+        blockedBy: [],
+      },
+    },
+  }));
+  const slot = renderSlot(loaded.navPanels[0]!, { subPath: "", experimental_search: "?tab=skills" }, {
+    rpc: { dashboard: () => dashboard(), modules },
+    context: { projectId: null, threadId: null },
+    realtimeConnectionState: "connected",
+  });
+  try {
+    await vi.waitFor(() => {
+      expect(slot.queryByRole("tab", { name: /Skills/ })).toBeNull();
+      expect(slot.getByRole("tab", { name: "Обзор" }).getAttribute("aria-selected")).toBe("true");
+    });
+    expect(slot.queryByRole("button", { name: "Синхронизировать источники" })).toBeNull();
+    expect(slot.getByText("Состояние подключения")).toBeTruthy();
+    const select = slot.getByRole("combobox", { name: "Перейти в раздел" });
+    expect(within(select).queryByRole("option", { name: "Skills" })).toBeNull();
+
+    skillsActive = true;
+    await slot.emitRealtime("dashboard-changed", null);
+    await vi.waitFor(() => expect(slot.getByRole("tab", { name: /Skills/ })).toBeTruthy());
+    expect(within(slot.getByRole("combobox", { name: "Перейти в раздел" })).getByRole("option", { name: "Skills" })).toBeTruthy();
+
+    fireEvent.click(slot.getByRole("tab", { name: /Skills/ }));
+    await slot.findByRole("button", { name: "Синхронизировать источники" });
+    skillsActive = false;
+    await slot.emitRealtime("dashboard-changed", null);
+    await vi.waitFor(() => {
+      expect(slot.queryByRole("tab", { name: /Skills/ })).toBeNull();
+      expect(slot.getByRole("tab", { name: "Обзор" }).getAttribute("aria-selected")).toBe("true");
+    });
+    expect(slot.queryByRole("button", { name: "Синхронизировать источники" })).toBeNull();
+  } finally {
+    slot.lifecycle.unmount();
+  }
 });
