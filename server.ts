@@ -5312,35 +5312,35 @@ export default async function plugin(bb: BbPluginApi) {
         : {};
       const tdd = asRecord(task.tdd);
       const duties: Record<WorkerRole, string> = {
-        planner: "преврати стратегию в исполнимый план и граф задач: создай план через aks_plan (scope, assumptions, risks, rollback), декомпозируй в небольшие задачи с DoR через aks_task_start/aks_task_set_dor/aks_task_assign, веди planning/implementation циклы через aks_cycle и проверяй stop-rule перед новым циклом. Не меняй стратегию и не закрывай задачи.",
-        "test-writer": "напиши только падающий RED-тест в рабочей копии, не меняй production-код; запиши реальный RED-прогон через aks_task_run kind=test expect=fail reason=<ожидаемый текст падения> command=<команда теста>; отчитайся именем теста, командой и путём к выводу.",
-        implementer: "реализуй минимальное изменение в рабочей копии под RED-тест; запиши реальный GREEN-прогон через aks_task_run kind=test expect=pass command=<команда теста>, метрики через aks_task_metrics, проверки через aks_task_run kind=check и отчёт через aks_task_report; заполни Reports/<ID>.md с RED/GREEN; не вызывай aks_task_verify и aks_task_done.",
-        verifier: "независимо проверь задачу на той же ревизии: aks_task_get, aks_tdd_status, отчёт, diff и актуальность прогонов; при нехватке или устаревании доказательств вызови aks_task_verify с fail=true и note, иначе pass; не правь код и не вызывай aks_task_done; ты должен быть другим тредом, чем assignee и исполнители прогонов. Память и код для тебя read-only, единственная запись — aks_task_verify.",
-        researcher: "исследуй проект в режиме только чтения через aks_project_status, память и навыки; не меняй код, задачи и навыки; верни проверенные факты, риски и рекомендации.",
+        planner: "Turn the strategy into an executable plan and task graph: create a plan with aks_plan (scope, assumptions, risks, rollback), decompose it into small tasks with DoR using aks_task_start/aks_task_set_dor/aks_task_assign, run planning/implementation cycles with aks_cycle and check the stop rule before another cycle. Do not change the strategy and do not close tasks.",
+        "test-writer": "Write only the failing RED test in the working copy; never change production code. Record the real RED run with aks_task_run kind=test expect=fail reason=<expected failure text> command=<test command>. Report the test name, command and output path.",
+        implementer: "Implement the minimal change in the working copy that makes the RED test GREEN. Record the real GREEN run with aks_task_run kind=test expect=pass command=<test command>, metrics with aks_task_metrics, checks with aks_task_run kind=check and the report with aks_task_report. Fill Reports/<ID>.md with RED/GREEN evidence. Do not call aks_task_verify or aks_task_done.",
+        verifier: "Independently verify the task on the same revision: inspect aks_task_get, aks_tdd_status, the report, the diff and whether runs are current. Call aks_task_verify with fail=true and a note when evidence is missing or stale, otherwise pass. Do not edit code or call aks_task_done. You must be a different thread from the assignee and every run executor. Memory and code are read-only for this role; the only write is aks_task_verify.",
+        researcher: "Research the project read-only through aks_project_status, memory and skills. Do not change code, tasks or skills. Return verified facts, risks and recommendations.",
       };
       const title = input.title?.trim() || `${taskId ?? "AKS"} · ${input.role}`;
       const dorLine = Object.keys(dorRecord).length
         ? Object.entries(dorRecord).map(([key, value]) => `${key}=${String(value)}`).join("; ")
-        : "не заполнен";
+        : "not filled";
       const prompt = [
-        `Ты — AKS worker с ролью ${input.role}${taskId ? ` для задачи ${taskId}` : ""} в BB.`,
-        `Проект: ${String(project.name ?? ctx.projectId)}${project.code ? ` (${project.code})` : ""}; path: ${String(project.path ?? "—")}.`,
-        `Quality gates: TDD=${Boolean(gates.tdd)} DoR=${Boolean(gates.dor)} DoD=${Boolean(gates.dod)}; quality.yml: ${health.hasQualityFile ? String(health.qualityFile ?? "найден") : "отсутствует"}.`,
+        `You are an AKS worker with role ${input.role}${taskId ? ` for task ${taskId}` : ""} in BB.`,
+        `Project: ${String(project.name ?? ctx.projectId)}${project.code ? ` (${project.code})` : ""}; path: ${String(project.path ?? "—")}.`,
+        `Quality gates: TDD=${Boolean(gates.tdd)} DoR=${Boolean(gates.dor)} DoD=${Boolean(gates.dod)}; quality.yml: ${health.hasQualityFile ? String(health.qualityFile ?? "found") : "missing"}.`,
         taskId
-          ? `Задача: ${String(task.id ?? taskId)} [${String(task.status ?? "?")}] ${String(task.description ?? "")}`
-          : "Задача: не привязана (роль работает с планом, задачами и циклами проекта).",
+          ? `Task: ${String(task.id ?? taskId)} [${String(task.status ?? "?")}] ${String(task.description ?? "")}`
+          : "Task: not bound (the role works with the project plan, tasks and cycles).",
         taskId ? `DoR: ${dorLine}` : "",
         taskId
           ? `TDD: failing_test_exists=${String(tdd.failing_test_exists ?? "false")} tests_pass=${String(tdd.tests_pass ?? "false")} artifact=${String(tdd.artifact_id ?? "—")} verifier=${String(asRecord(tdd.verifier).status ?? "none")}`
           : "",
-        `Твоя роль и обязанности: ${duties[input.role]}`,
-        "Доказательства принимаются только из реальных запусков aks_task_run на текущей ревизии; aks_task_record_test/aks_task_check — legacy-заявки и ворота не закрывают.",
-        `Доступные инструменты AKS: ${WORKER_TOOL_SETS[input.role].join(", ")}. Вызывай их как native tools BB, не через shell.`,
-        "Проектные навыки: проверь их через aks_skills action=list/search/get (проектные навыки приоритетны; глобальные навыки read-only и управляются человеком).",
-        "Запрещено: запускать своих провайдерских субагентов, фоновые процессы, shell `bb thread spawn`; вызывать инструменты вне своей роли; менять глобальные навыки.",
-        policy.readOnlyMemory ? "Память и код для этой роли read-only; запись вердикта выполняется только через aks_task_verify." : "",
-        input.prompt ? `Дополнительное задание оркестратора: ${input.prompt}` : "",
-        `В конце дай краткий отчёт: что сделано, какие проверки запущены, результат${taskId ? " и путь к отчёту (если применимо)" : ""}.${taskId ? ` Task ID: ${taskId}.` : ""}`,
+        `Your role and duties: ${duties[input.role]}`,
+        "Evidence is accepted only from real aks_task_run runs on the current revision; legacy aks_task_record_test/aks_task_check claims do not close gates.",
+        `Available AKS tools: ${WORKER_TOOL_SETS[input.role].join(", ")}. Call them as native BB tools, not through the shell.`,
+        "Project skills: inspect them through aks_skills action=list/search/get (project skills take priority; global skills are read-only and managed by the human).",
+        "Forbidden: starting provider subagents, background processes or shell `bb thread spawn`; calling tools outside your role; changing global skills.",
+        policy.readOnlyMemory ? "Memory and code are read-only for this role; the verdict is written only through aks_task_verify." : "",
+        input.prompt ? `Additional instruction from the orchestrator: ${input.prompt}` : "",
+        `Finish with a concise report: what was done, which checks were run and the result${taskId ? " plus the report path when applicable" : ""}.${taskId ? ` Task ID: ${taskId}.` : ""}`,
       ].filter(Boolean).join("\n\n");
 
       const providerId = execution.providerId

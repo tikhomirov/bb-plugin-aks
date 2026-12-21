@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import {
   definePluginApp,
   experimental_FileLink as FileLink,
+  useBbNavigate,
   useComposer,
   useRealtime,
   useRpc,
@@ -38,7 +39,10 @@ type TabId =
   | "cloud"
   | "skills"
   | "context"
+  | "modes"
   | "settings";
+
+type AksThreadMode = "off" | "strategist" | "orchestrator" | "worker";
 
 const TABS: Array<{ id: TabId; label: string; icon: string }> = [
   { id: "overview", label: "Обзор", icon: "ChartColumn" },
@@ -51,6 +55,7 @@ const TABS: Array<{ id: TabId; label: string; icon: string }> = [
   { id: "cloud", label: "Граф", icon: "Workflow" },
   { id: "skills", label: "Навыки", icon: "Sparkles" },
   { id: "context", label: "Контекст", icon: "Layers" },
+  { id: "modes", label: "Режимы диалога", icon: "SlidersHorizontal" },
   { id: "settings", label: "Настройки", icon: "Settings" },
 ];
 
@@ -96,6 +101,72 @@ const TONE_CLASSES: Record<Tone, string> = {
   danger: "border-destructive/30 bg-destructive/10 text-destructive",
   violet: "border-violet-500/25 bg-violet-500/10 text-violet-600 dark:text-violet-400",
 };
+
+const THREAD_MODE_HELP: Array<{
+  id: AksThreadMode;
+  tone: Tone;
+  title: string;
+  summary: string;
+  points: string[];
+  roles?: Array<{ id: string; title: string; summary: string }>;
+}> = [
+  {
+    id: "off",
+    tone: "neutral",
+    title: "Обычный BB-агент",
+    summary: "Обычный BB-агент без цикла AKS: доступна только память AKS, задачи и гейты не создаются.",
+    points: [
+      "Инструменты: aks_recall, aks_remember, aks_get, aks_history, aks_skills (чтение).",
+      "Не следит за циклом задач, не назначает роли и не запускает worker-диалоги.",
+      "Код и файлы доступны как в обычном BB-агенте.",
+      "Переключиться в orchestrator можно через /aks или явный запрос «используй AKS».",
+    ],
+  },
+  {
+    id: "strategist",
+    tone: "violet",
+    title: "Стратег (strategist)",
+    summary: "Определяет направление продукта: ценность, стратегии, планы, циклы разработки и решения, затем делегирует декомпозицию и исполнение worker-диалогам.",
+    points: [
+      "Фокус: направление продукта, ценность, дифференциация, измеримые цели, метрики и guardrails.",
+      "Инструменты стратегии: aks_strategy, aks_plan, aks_cycle, aks_decision; открытые blocking-решения блокируют старт и разблокировку задач.",
+      "Может использовать задачи и worker-диалоги (aks_spawn_worker: planner, test-writer, implementer, verifier, researcher), чтобы проверить и реализовать выбранное направление.",
+      "Код read-only: изменения и прогоны доказательств выполняют worker-диалоги в Plan mode.",
+      "Отличие от orchestrator: strategist отвечает на вопрос «зачем и что делать» и ведёт циклы стратегии; orchestrator отвечает на вопрос «как выполнить конкретную задачу».",
+    ],
+  },
+  {
+    id: "orchestrator",
+    tone: "success",
+    title: "Оркестратор (orchestrator)",
+    summary: "Ведёт исполнение конкретных задач AKS: уточняет DoR, декомпозирует, назначает роли, запускает worker-диалоги, проверяет доказательства и закрывает задачи.",
+    points: [
+      "Фокус: операционный цикл задач — aks_project_status, aks_task_start, aks_task_set_dor, aks_task_assign, aks_spawn_worker, aks_worker_wait/output/send/list, aks_task_done и aks_retro.",
+      "Сам не пишет код и не запускает команды: работу выполняют роли test-writer → implementer → verifier, при необходимости planner и researcher.",
+      "Проверяет, что доказательства относятся к текущей ревизии, и закрывает задачу только после прохождения гейтов TDD/DoR/DoD.",
+      "Код read-only: работает в Plan mode; для выбора направления и стратегии использует режим strategist.",
+      "Отличие от strategist: orchestrator исполняет и закрывает задачи в рамках уже выбранного направления, а не определяет продуктовую стратегию.",
+    ],
+  },
+  {
+    id: "worker",
+    tone: "warn",
+    title: "Worker (worker)",
+    summary: "Дочерний диалог, которого orchestrator запускает через aks_spawn_worker или который открыт в режиме worker. Получает только инструменты и обязанности своей роли, без оркестрации.",
+    points: [
+      "Получает aksTaskId из метаданных и работает только с назначенной задачей; доказательства и вердикт оформляет только разрешёнными роли инструментами.",
+      "Не запускает других worker-диалогов, субагентов и фоновые процессы; в конце отчитывается оркестратору.",
+      "Роль по умолчанию — implementer; роль можно выбрать в панели AKS в composer.",
+    ],
+    roles: [
+      { id: "planner", title: "Планировщик (planner)", summary: "Превращает стратегию в исполнимый план и граф задач, заполняет DoR и план тестов. Код read-only." },
+      { id: "test-writer", title: "Автор тестов (test-writer)", summary: "Пишет только падающий RED-тест и фиксирует реальный RED-прогон через aks_task_run. Production-код не меняет." },
+      { id: "implementer", title: "Исполнитель (implementer)", summary: "Делает минимальное изменение под GREEN, записывает реальные прогоны тестов и проверок, метрики и отчёт Reports/<ID>.md." },
+      { id: "verifier", title: "Проверяющий (verifier)", summary: "Независимо проверяет задачу на той же ревизии и выносит вердикт через aks_task_verify. Код и память read-only, задачу не закрывает." },
+      { id: "researcher", title: "Исследователь (researcher)", summary: "Read-only исследование проекта: возвращает проверенные факты, риски и рекомендации оркестратору." },
+    ],
+  },
+];
 
 function Badge({
   children,
@@ -1994,7 +2065,7 @@ function ContextTab({ data }: { data: DashboardData }) {
       {context.modes ? (
         <SectionCard
           title="Наборы инструментов по режимам"
-          hint="configure() выдаёт треду только инструменты и инструкции его режима/роли"
+          hint="configure() выдаёт диалогу только инструменты и инструкции его режима/роли"
         >
           <div className="grid gap-3 md:grid-cols-2">
             {Object.entries(context.modes).map(([key, mode]) => (
@@ -3963,6 +4034,48 @@ function SettingsTab({
   );
 }
 
+function ModesTab() {
+  return (
+    <div className="space-y-4">
+      <SectionCard
+        title="Как выбрать режим"
+        hint="Режим диалога выбирается в панели AKS в composer и определяет инструкции агента и доступные инструменты."
+      >
+        <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
+          <li>Read-only режимы и роли (strategist, orchestrator, planner, verifier, researcher) требуют Plan mode провайдера: код и файлы меняются только в ролях test-writer и implementer.</li>
+          <li>Оркестратор и стратег не выполняют пользовательские действия сами — они превращают запрос в задачи и делегируют работу worker-диалогам.</li>
+          <li>Новый диалог стартует в режиме off; выбранный режим можно сменить в панели AKS в composer.</li>
+        </ul>
+      </SectionCard>
+      {THREAD_MODE_HELP.map((mode) => (
+        <SectionCard
+          key={mode.id}
+          title={mode.title}
+          hint={mode.summary}
+          actions={<Badge tone={mode.tone}>{mode.id}</Badge>}
+        >
+          <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
+            {mode.points.map((point) => <li key={point}>{point}</li>)}
+          </ul>
+          {mode.roles ? (
+            <div className="mt-3 grid gap-2 md:grid-cols-2">
+              {mode.roles.map((role) => (
+                <div key={role.id} className="rounded-lg border border-border/70 bg-background/30 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-sm font-medium">{role.title}</span>
+                    <Badge tone="neutral">{role.id}</Badge>
+                  </div>
+                  <p className="mt-1 text-xs leading-snug text-muted-foreground">{role.summary}</p>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </SectionCard>
+      ))}
+    </div>
+  );
+}
+
 function AKSApp({ experimental_search }: { subPath?: string; experimental_search?: string } = {}) {
   const rpc = useRpc<typeof rpcContract>();
   const [tab, setTab] = useState<TabId>(() => tabFromSearch(experimental_search) ?? "overview");
@@ -4019,7 +4132,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
   const groups: Array<{ label: string; ids: TabId[] }> = [
     { label: "Обзор", ids: ["overview", "projects", "tasks", "prompts"] },
     { label: "Знания", ids: ["memory", "cloud", "skills", "context"] },
-    { label: "Управление", ids: ["strategy", "integrations", "settings"] },
+    { label: "Управление", ids: ["strategy", "integrations", "modes", "settings"] },
   ];
   const tabMeta = (id: TabId) => TABS.find((item) => item.id === id)!;
   const badgeFor = (id: TabId): string | number | null => {
@@ -4158,6 +4271,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
                   {tab === "cloud" && "Живой граф памяти, задач, решений и стратегий: связи, фильтры по проектам и показатели"}
                   {tab === "skills" && "Реестр навыков AKS и их состояние"}
                   {tab === "context" && "Сколько контекста добавляется агенту и лимиты выборки"}
+                  {tab === "modes" && "Справка по режимам диалога: чем отличаются off, strategist, orchestrator и worker"}
                   {tab === "settings" && "Живые настройки узла памяти и диагностика"}
                 </p>
               </div>
@@ -4182,6 +4296,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
                 <SkillsTab data={data} onChanged={() => { void load({ silent: true }); }} />
               ) : null}
               {tab === "context" ? <ContextTab data={data} /> : null}
+              {tab === "modes" ? <ModesTab /> : null}
               {tab === "settings" ? (
                 <SettingsTab
                   data={data}
@@ -4197,7 +4312,6 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
 }
 
 type ComposerScope = ReturnType<typeof useComposer>["scope"];
-type AksThreadMode = "off" | "strategist" | "orchestrator" | "worker";
 
 const GATE_TOOLTIPS = {
   tdd: "TDD — сначала падающий тест, потом код",
@@ -4290,22 +4404,22 @@ function aksModeLabel(mode: string, role: string | null): string {
 
 function aksModeDescription(mode: string, role: string | null): string {
   if (mode === "strategist") {
-    return "Режим стратега: направление, ценность, стратегии, планы, циклы, решения и оркестрация worker-тредов; код read-only";
+    return "Режим стратега: направление, ценность, стратегии, планы, циклы, решения и оркестрация worker-диалогов; код read-only";
   }
   if (mode === "orchestrator") {
-    return "Режим оркестратора: задачи, ворота, проектные навыки и worker-треды BB";
+    return "Режим оркестратора: задачи, гейты, проектные навыки и worker-диалоги BB";
   }
   if (mode === "worker") {
-    return `Worker-тред (${role ?? DEFAULT_WORKER_ROLE}): только инструменты и обязанности этой роли, без оркестрации`;
+    return `Worker-диалог (${role ?? DEFAULT_WORKER_ROLE}): только инструменты и обязанности этой роли, без оркестрации`;
   }
-  return "Обычный BB-агент: доступна только память AKS, задачи и ворота не создаются";
+  return "Обычный BB-агент: доступна только память AKS, задачи и гейты не создаются";
 }
 
 function modeNotice(mode: AksThreadMode, role: string | null, forNewThread: boolean): string {
   const label = mode === "worker" ? `worker: ${role ?? DEFAULT_WORKER_ROLE}` : mode;
   return forNewThread
-    ? `Режим нового треда: ${label}. Применится к первому сообщению.`
-    : `Режим треда: ${label}. Изменение применится к следующему сообщению.`;
+    ? `Режим нового диалога: ${label}. Применится к первому сообщению.`
+    : `Режим диалога: ${label}. Изменение применится к следующему сообщению.`;
 }
 
 function useAksComposerMode(): { mode: string; role: string | null } {
@@ -4473,6 +4587,7 @@ function AksComposerBanner() {
 
 function AksPanel() {
   const composer = useComposer();
+  const navigate = useBbNavigate();
   const rpc = useRpc<typeof rpcContract>();
   const scope = composer.scope;
   const threadId = composerThreadId(scope);
@@ -4596,12 +4711,12 @@ function AksPanel() {
       : undefined;
     if (!threadId && !pendingModeSupported) {
       setBusy(false);
-      setError("Выбор режима AKS до создания треда недоступен в этой версии BB: создайте тред и выберите режим в панели AKS треда.");
+      setError("Выбор режима AKS до создания диалога недоступен в этой версии BB: создайте диалог и выберите режим в панели AKS этого диалога.");
       return;
     }
     if (!threadId && !projectId) {
       setBusy(false);
-      setError("Не выбран проект для нового треда");
+      setError("Не выбран проект для нового диалога");
       return;
     }
     const run = async () => {
@@ -4727,7 +4842,7 @@ function AksPanel() {
               <Badge tone={active ? "violet" : "neutral"}>{state?.mode ?? currentMode}</Badge>
             ) : (
               <>
-                <Badge tone="info">новый тред</Badge>
+                <Badge tone="info">новый диалог</Badge>
                 <Badge tone={active ? "violet" : "neutral"}>{currentMode}</Badge>
               </>
             )}
@@ -4738,8 +4853,8 @@ function AksPanel() {
             {threadId
               ? aksModeDescription(currentMode, currentRole)
               : pendingModeSupported
-                ? "Режим AKS нового треда. Выбранный режим применится к первому сообщению; проект можно проверить и внедрить заранее."
-                : "Выбор режима AKS до создания треда недоступен в этой версии BB: новый тред стартует как обычный BB-агент (off)."}
+                ? "Режим AKS нового диалога. Выбранный режим применится к первому сообщению; проект можно проверить и внедрить заранее."
+                : "Выбор режима AKS до создания диалога недоступен в этой версии BB: новый диалог стартует как обычный BB-агент (off)."}
           </p>
         </div>
         <Button variant="ghost" size="sm" onClick={() => composer.experimental_closePopup()}>
@@ -4759,21 +4874,16 @@ function AksPanel() {
       ) : null}
 
       <section className="rounded-lg border border-border/70 bg-background/40 p-3" aria-label="Режим AKS">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            {threadId ? "Режим треда" : "Режим нового треда"}
-          </span>
-          <Badge tone={currentMode === "worker" ? "warn" : active ? "success" : "neutral"}>
-            {currentMode === "worker" && currentRole ? `worker: ${currentRole}` : currentMode}
-          </Badge>
-        </div>
+        <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          {threadId ? "Режим диалога" : "Режим нового диалога"}
+        </span>
         {!threadId && !pendingModeSupported ? (
           <div
             role="status"
             data-aks-pending-unavailable=""
             className="mt-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-700 dark:text-amber-300"
           >
-            Выбор режима AKS до создания треда недоступен в этой версии BB: новый тред стартует как off. Создайте тред и выберите режим в панели AKS этого треда.
+            Выбор режима AKS до создания диалога недоступен в этой версии BB: новый диалог стартует как off. Создайте диалог и выберите режим в панели AKS этого диалога.
           </div>
         ) : (
         <>
@@ -4915,25 +5025,23 @@ function AksPanel() {
             {loading && (threadId ? !state : !pending) ? (
               <p className="mt-1 text-xs text-muted-foreground">Загрузка состояния…</p>
             ) : null}
-            <p className="mt-1 text-xs text-muted-foreground">
-              {threadId
-                ? aksModeDescription(currentMode, currentRole)
-                : currentMode === "off"
-                  ? "Новый тред стартует как обычный BB-агент (off): только память AKS. Выберите strategist, orchestrator или worker, чтобы работать по циклу AKS."
-                  : currentMode === "worker"
-                    ? `Новый тред стартует как worker (${currentRole ?? DEFAULT_WORKER_ROLE}): только инструменты и обязанности роли, без оркестрации.`
-                    : `Новый тред стартует в режиме ${currentMode}: ${aksModeDescription(currentMode, currentRole)}`}
-            </p>
             {!threadId && currentMode !== "off" ? (
               <p className="mt-1 text-xs text-muted-foreground">
-                Применится к первому сообщению нового треда и сохранится в его metadata.
+                Применится к первому сообщению нового диалога и сохранится в его metadata.
               </p>
             ) : null}
             {threadId && state?.mode === "worker" ? (
               <p className="mt-1 text-xs text-muted-foreground">
-                Режим worker обычно задаёт оркестратор через aks_spawn_worker; смена режима здесь изменит metadata треда.
+                Режим worker обычно задаёт оркестратор через aks_spawn_worker; смена режима здесь изменит metadata диалога.
               </p>
             ) : null}
+            <button
+              type="button"
+              onClick={() => navigate.toPluginPanel("status", { experimental_search: "tab=modes" })}
+              className="mt-1 inline-flex text-xs font-medium text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:underline"
+            >
+              Справка по режимам в настройках
+            </button>
         </>
         )}
       </section>

@@ -54,16 +54,16 @@ The vendored AKS core in this plugin is `tikhomirov/aks@8e671740742f24dc200ed1b2
 - **Strategy and cycles** — strategies, plans, hypothesis-driven development cycles with a stop rule and blocking decisions.
 - **Skills** — global skills are human-managed; project skills are real files in `.agents/skills`; drafts stay inactive until promoted.
 - **Tracker integrations** — Jira/Confluence accounts with write-only tokens stored on the memory host, background-worker tracker sync (queued jobs are executed on the same host and their result is shown in the **Integrations** tab), conflict resolution and project numbering.
-- **BB-native dashboard** — Overview, Projects, Tasks, Prompts, Memory, Graph, Skills, Context, Strategy, Integrations and Settings, plus project binding reconciliation, live context and an optional BB Tasks mirror.
+- **BB-native dashboard** — Overview, Projects, Tasks, Prompts, Memory, Graph, Skills, Context, Strategy, Integrations, Thread modes and Settings, plus project binding reconciliation, live context and an optional BB Tasks mirror.
 - **Read-only Plan mode** — read-only modes and roles require provider-enforced Plan. OpenCode enters Plan automatically on dispatch when needed; slash-command providers ask you to enable Plan or switch mode.
 
 ## Modes
 
 | Mode | What it does |
 | --- | --- |
-| `off` | Normal BB agent with AKS memory tools only. |
-| `strategist` | Product direction, strategy, plans, cycles and decisions; can delegate workers; read-only for code. |
-| `orchestrator` | Runs the AKS task cycle and delegates execution to BB workers; read-only for code. |
+| `off` | Normal BB agent with AKS memory tools only; creates no tasks or gates. |
+| `strategist` | Defines product direction: value, strategy, plans, cycles, metrics and decisions; can delegate worker threads; read-only for code. |
+| `orchestrator` | Runs concrete AKS tasks end to end: DoR, roles, worker threads, evidence checks and gate-based closure; read-only for code. |
 | `worker` | Child BB thread role: `planner`, `test-writer`, `implementer`, `verifier` or `researcher` (default `implementer`). |
 
 ## Tools and CLI

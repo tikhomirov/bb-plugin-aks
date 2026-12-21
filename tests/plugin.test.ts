@@ -3476,9 +3476,10 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     });
     expect(spawnArgs.prompt).toContain("ORC-1");
     expect(spawnArgs.prompt).toContain("Orchestrate worker threads");
+    expect(spawnArgs.prompt).toContain("You are an AKS worker");
     expect(spawnArgs.prompt).toContain("aks_task_record_test");
-    expect(spawnArgs.prompt).toContain("Проектные навыки");
-    expect(spawnArgs.prompt).toMatch(/субагент/);
+    expect(spawnArgs.prompt).toContain("Project skills");
+    expect(spawnArgs.prompt).toMatch(/subagents/);
 
     const taskAfterAssign = await ctx.harness.behavior.callAgentTool("aks_task_get", { taskId: "ORC-1" }, context);
     expect(String(taskAfterAssign)).toContain("role=implementer");

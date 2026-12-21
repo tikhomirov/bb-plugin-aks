@@ -240,6 +240,37 @@ describe("AKS Memory page", () => {
     slot.lifecycle.unmount();
   });
 
+  it("renders thread mode help from settings search with mode and worker role descriptions", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "", experimental_search: "?tab=modes" },
+      {
+        rpc: { dashboard: () => base },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    try {
+      await slot.findByText("AKS Memory");
+      expect(slot.getByRole("tab", { name: "Режимы диалога" }).getAttribute("aria-selected")).toBe("true");
+      expect(slot.getByText("Справка по режимам диалога: чем отличаются off, strategist, orchestrator и worker")).toBeTruthy();
+      expect(slot.getByText("Обычный BB-агент")).toBeTruthy();
+      expect(slot.getByText("Стратег (strategist)")).toBeTruthy();
+      expect(slot.getByText("Оркестратор (orchestrator)")).toBeTruthy();
+      expect(slot.getByText("Worker (worker)")).toBeTruthy();
+      expect(slot.getByText(/Отличие от orchestrator: strategist/)).toBeTruthy();
+      expect(slot.getByText(/Отличие от strategist: orchestrator/)).toBeTruthy();
+      for (const role of ["planner", "test-writer", "implementer", "verifier", "researcher"]) {
+        expect(slot.getByText(role, { selector: "span" })).toBeTruthy();
+      }
+      expect(slot.queryByText(/ворот/)).toBeNull();
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
   it("renders strategy, plans, cycles and decisions and creates a strategy", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const base = dashboard();
@@ -984,6 +1015,16 @@ describe("AKS Memory page", () => {
     });
     await popupSlot.findByText("Demo BB");
     expect(popupSlot.getByRole("button", { name: "Внедрить AKS в проект" })).toBeTruthy();
+    expect(popupSlot.getByText("Режим диалога")).toBeTruthy();
+    const modeSection = popupSlot.getByRole("region", { name: "Режим AKS" });
+    expect(within(modeSection).getAllByText("off")).toHaveLength(1);
+    expect(popupSlot.getAllByText("Обычный BB-агент: доступна только память AKS, задачи и гейты не создаются")).toHaveLength(1);
+    fireEvent.click(popupSlot.getByRole("button", { name: "Справка по режимам в настройках" }));
+    expect(popupSlot.navigateCalls).toContainEqual({
+      method: "toPluginPanel",
+      path: "status",
+      options: { experimental_search: "tab=modes" },
+    });
     expect(popupSlot.queryByText(/TDD — сначала падающий тест/)).toBeNull();
     expect(popupSlot.queryByText(/DoR — до старта есть цель/)).toBeNull();
     expect(popupSlot.queryByText(/DoD — перед закрытием пройдены тесты нужных типов/)).toBeNull();
@@ -1027,7 +1068,7 @@ describe("AKS Memory page", () => {
     });
 
     expect(popupSlot.queryByText("Активные задачи")).toBeNull();
-    expect(popupSlot.queryByText("Дочерние worker-треды")).toBeNull();
+    expect(popupSlot.queryByText("Дочерние worker-диалоги")).toBeNull();
     expect(popupSlot.queryByText("Исполнитель worker")).toBeNull();
     expect(popupSlot.queryByText("Операции")).toBeNull();
     expect(popupSlot.queryByTestId("bb-provider-model-picker")).toBeNull();
@@ -1052,7 +1093,7 @@ describe("AKS Memory page", () => {
       threadId: "thr_ui",
       mode: "strategist",
     }));
-    await popupSlot.findByText(/Режим треда: strategist/);
+    await popupSlot.findByText(/Режим диалога: strategist/);
     expect(popupSlot.getByRole("button", { name: "orchestrator" }).getAttribute("aria-pressed")).toBe("true");
 
     fireEvent.click(popupSlot.getByRole("button", { name: "orchestrator" }));
@@ -1060,7 +1101,7 @@ describe("AKS Memory page", () => {
       threadId: "thr_ui",
       mode: "orchestrator",
     }));
-    await popupSlot.findByText(/Режим треда: orchestrator/);
+    await popupSlot.findByText(/Режим диалога: orchestrator/);
     expect(popupSlot.getByRole("button", { name: "orchestrator" }).getAttribute("aria-pressed")).toBe("true");
 
     fireEvent.click(popupSlot.getByRole("button", { name: "worker" }));
@@ -1083,7 +1124,7 @@ describe("AKS Memory page", () => {
       mode: "worker",
       role: "verifier",
     }));
-    await popupSlot.findByText(/Режим треда: worker: verifier/);
+    await popupSlot.findByText(/Режим диалога: worker: verifier/);
     expect(popupSlot.queryByRole("menu")).toBeNull();
 
     const roleTriggerAgain = await popupSlot.findByRole("button", { name: /^Роль worker/ });
@@ -1095,14 +1136,14 @@ describe("AKS Memory page", () => {
       mode: "worker",
       role: "planner",
     }));
-    await popupSlot.findByText(/Режим треда: worker: planner/);
+    await popupSlot.findByText(/Режим диалога: worker: planner/);
 
     fireEvent.click(popupSlot.getByRole("button", { name: "off" }));
     await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
       threadId: "thr_ui",
       mode: "off",
     }));
-    await popupSlot.findByText(/Режим треда: off/);
+    await popupSlot.findByText(/Режим диалога: off/);
     expect(popupSlot.queryByRole("menu")).toBeNull();
     popupSlot.lifecycle.unmount();
   });
@@ -1430,7 +1471,7 @@ describe("AKS Memory page", () => {
     expect(slot.getByRole("group", { name: "Выбор режима AKS" })).toBeTruthy();
     expect(slot.getByRole("button", { name: "orchestrator" })).toBeTruthy();
     expect(slot.getByRole("button", { name: "worker" })).toBeTruthy();
-    expect(slot.queryByText(/Режим AKS выбирается после создания треда/i)).toBeNull();
+    expect(slot.queryByText(/Режим AKS выбирается после создания диалога/i)).toBeNull();
     expect(slot.composer.draft?.text ?? "").not.toMatch(/\/plan/);
 
     fireEvent.click(slot.getByRole("button", { name: "orchestrator" }));
@@ -1439,7 +1480,7 @@ describe("AKS Memory page", () => {
       mode: "orchestrator",
       intentId,
     }));
-    await slot.findByText(/Режим нового треда: orchestrator/);
+    await slot.findByText(/Режим нового диалога: orchestrator/);
     expect(submissionApi.calls).toContainEqual({ intentId });
     expect(slot.getByRole("button", { name: "orchestrator" }).getAttribute("aria-pressed")).toBe("true");
 
@@ -1450,7 +1491,7 @@ describe("AKS Memory page", () => {
       role: "implementer",
       intentId,
     }));
-    await slot.findByText(/Режим нового треда: worker: implementer/);
+    await slot.findByText(/Режим нового диалога: worker: implementer/);
     fireEvent.click(slot.getByRole("button", { name: /^Роль worker/ }));
     fireEvent.click(slot.getByRole("menuitemradio", { name: "verifier" }));
     await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith({
@@ -1459,7 +1500,7 @@ describe("AKS Memory page", () => {
       role: "verifier",
       intentId,
     }));
-    await slot.findByText(/Режим нового треда: worker: verifier/);
+    await slot.findByText(/Режим нового диалога: worker: verifier/);
 
     fireEvent.click(slot.getByRole("button", { name: "off" }));
     await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith({
@@ -1467,7 +1508,7 @@ describe("AKS Memory page", () => {
       mode: "off",
       intentId,
     }));
-    await slot.findByText(/Режим нового треда: off/);
+    await slot.findByText(/Режим нового диалога: off/);
     expect(submissionApi.calls).toContainEqual(null);
     expect(slot.composer.draft?.text ?? "").not.toMatch(/\/plan/);
 
@@ -1540,7 +1581,7 @@ describe("AKS Memory page", () => {
     });
     await slot.findByText("Demo BB");
     const warning = await slot.findByRole("status");
-    expect(warning.textContent).toMatch(/Выбор режима AKS до создания треда недоступен/i);
+    expect(warning.textContent).toMatch(/Выбор режима AKS до создания диалога недоступен/i);
     expect(slot.queryByRole("group", { name: "Выбор режима AKS" })).toBeNull();
     expect(slot.queryByRole("button", { name: "orchestrator" })).toBeNull();
     expect(slot.queryByRole("button", { name: "worker" })).toBeNull();
