@@ -133,6 +133,32 @@ describe("managed AKS on a clean machine", () => {
     const started = await call("task_start", { description: "Storage task", kind: "docs" }, "orchestrator");
     expect(started.status).toBe("in_progress");
   });
+  it("evaluates lower latency as better and refuses a fourth run in the bundled runtime", async () => {
+    const config = await fixture();
+    const workspace = await mkdtemp(join(tmpdir(), "aks-cycle-release-"));
+    dirs.push(workspace);
+    const base = {
+      serverId: "server", externalProjectId: "cycle-release", projectName: "Cycle",
+      threadId: "cycle-thread", path: workspace, code: "CYC",
+    };
+    const call = (operation: "cycle_start" | "cycle_close" | "cycle_status" | "cycle_list",
+                  input: Record<string, unknown> = {}, role = "strategist") =>
+      runKnowledge(config, { ...base, role, operation, input }) as Promise<Record<string, any>>;
+    const scope = { kind: "implementation", hypothesis: "Check latency direction" };
+    for (const [iteration, before, after, improvement] of [[1, 150, 100, 50], [2, 100, 145, 0], [3, 145, 145, 0]]) {
+      const { cycle } = await call("cycle_start", { ...scope, baseline: { latency: before } });
+      expect(cycle.iteration).toBe(iteration);
+      const closed = await call("cycle_close", { id: cycle.id, evaluation: { latency: after } });
+      expect(closed.cycle).toMatchObject({ improvement, metrics_delta: { latency: after - before } });
+    }
+    expect(await call("cycle_status", { kind: scope.kind })).toMatchObject({
+      recommended: "stop", no_improvement_streak: 2,
+    });
+    for (const role of ["strategist", "human"]) {
+      await expect(call("cycle_start", scope, role)).rejects.toThrow(/stop rule.*no improvement/i);
+    }
+    expect(await call("cycle_list", { kind: scope.kind })).toHaveLength(3);
+  }, 30_000);
   it("times out a hung runtime request and reports in-flight aborts", async () => {
     const config = await fixture();
     const scriptRoot = await mkdtemp(join(tmpdir(), "aks-hang-"));
