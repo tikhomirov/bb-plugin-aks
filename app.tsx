@@ -4688,6 +4688,8 @@ const TAB_MODULES: Partial<Record<TabId, string>> = {
   strategy: "strategy",
   integrations: "integrations",
   context: "context",
+  cloud: "analytics",
+  prompts: "history",
 };
 
 function hiddenTabsFromModules(status: ModuleStatus | null): TabId[] {
