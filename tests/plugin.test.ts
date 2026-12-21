@@ -1,4 +1,5 @@
 import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -698,6 +699,69 @@ describe("AKS agent tools and CLI", () => {
     ]);
     expect(globalDraft.exitCode).toBe(0);
     expect(JSON.parse(globalDraft.stdout).name).toBe("global-check");
+  });
+
+  it("turns the skills router on and off from plugin settings and exposes category browsing through aks_skills", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-router-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_router", name: "Router BB", sources: [{ path: workspace }] }],
+    });
+    ctx.setThreadMode("thr_router", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    const context = { projectId: "proj_router", threadId: "thr_router" };
+    const bbSkills = join(ctx.bbHome, ".bb", "skills");
+    await ctx.harness.behavior.callRpc("skills_sync", {});
+    expect(fsSyncExists(join(bbSkills, "tdd-protocol"))).toBe(true);
+
+    const drafted = await ctx.harness.behavior.callAgentTool(
+      "aks_skills",
+      {
+        action: "draft",
+        name: "router-project-skill",
+        description: "Use when checking project-local skills in router mode.",
+        body: "1. Open the project skill.\n2. Verify the router hides direct links.\n3. Report the category.",
+      },
+      context,
+    );
+    expect(String(drafted)).toMatch(/Draft project skill router-project-skill created/);
+    await ctx.harness.behavior.runCli(["skills", "project", "promote", "router-project-skill", "--json"], context);
+    await ctx.harness.behavior.callAgentTool("aks_project_skills_sync", {}, context);
+    expect(fsSyncExists(join(workspace, ".bb", "skills", "router-project-skill"))).toBe(true);
+
+    const enabled = await ctx.harness.behavior.callRpc("skills_router_update", { enabled: true }) as Record<string, any>;
+    expect(enabled.ok).toBe(true);
+    expect(enabled.enabled).toBe(true);
+    expect(readdirSyncSafe(bbSkills)).toEqual(["skill-router"]);
+    expect(fsSyncExists(join(workspace, ".bb", "skills", "router-project-skill"))).toBe(false);
+    expect(fsSyncExists(join(bbSkills, "tdd-protocol"))).toBe(false);
+    const dashboard = await ctx.harness.behavior.callRpc("dashboard", null) as Record<string, any>;
+    expect(dashboard.settings.skillsRouterEnabled).toBe(true);
+
+    const categories = await ctx.harness.behavior.callAgentTool("aks_skills", { action: "categories" }, context);
+    expect(String(categories)).toContain("testing");
+    expect(String(categories)).toContain("workflow");
+    const testing = await ctx.harness.behavior.callAgentTool(
+      "aks_skills",
+      { action: "list", category: "testing" },
+      context,
+    );
+    expect(String(testing)).toContain("tdd-protocol");
+    expect(String(testing)).not.toContain("task-protocol");
+    const fetched = await ctx.harness.behavior.callAgentTool(
+      "aks_skills",
+      { action: "get", name: "tdd-protocol" },
+      context,
+    );
+    expect(String(fetched)).toContain("[global]");
+    expect(String(fetched)).toContain("category: testing");
+
+    const disabled = await ctx.harness.behavior.callRpc("skills_router_update", { enabled: false }) as Record<string, any>;
+    expect(disabled.ok).toBe(true);
+    expect(disabled.enabled).toBe(false);
+    expect(fsSyncExists(join(bbSkills, "skill-router"))).toBe(false);
+    expect(fsSyncExists(join(bbSkills, "tdd-protocol"))).toBe(true);
   });
 
   it("exposes the same operations via bb aks CLI with a trusted project context", async () => {
@@ -4007,3 +4071,11 @@ describe("AKS tracker integrations", () => {
     expect(numberingSet.result).toMatchObject({ project: "TRK", next_number: 5001 });
   });
 });
+
+function fsSyncExists(file: string): boolean {
+  return existsSync(file);
+}
+
+function readdirSyncSafe(dir: string): string[] {
+  return readdirSync(dir).sort();
+}

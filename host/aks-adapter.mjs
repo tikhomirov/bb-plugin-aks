@@ -6,7 +6,7 @@ import { createKnowledgeStore } from './src/aks/api.mjs';
 import { loadConfig, openMemory, transaction } from './src/aks/db.mjs';
 import { paths } from './src/aks/paths.mjs';
 import { agentDefinitions } from './src/aks/agents.mjs';
-import { learnSkill, linkSkillsToAgents, moveSkill, officialSkillsSearch, parseSkillFile, renderSkill, validateSkillContent } from './src/aks/skills.mjs';
+import { applySkillsRouter, learnSkill, linkSkillsToAgents, moveSkill, officialSkillsSearch, parseSkillFile, renderSkill, skillCategoriesView, skillRowCategory, validateSkillContent } from './src/aks/skills.mjs';
 import { syncSkills } from './src/aks/sources.mjs';
 import { slugify, hashText, now, redact, sha1 } from './src/aks/util.mjs';
 import { defaultCode, normalizePath, projectById, projectInit, registerProject, upgradeQualityFile } from './src/aks/project.mjs';
@@ -53,7 +53,7 @@ const ROLE_READ_OPERATIONS = [
   'status', 'dashboard', 'graph', 'semantic_status',
   'recall', 'get', 'history', 'project_status', 'tdd_status',
   'task_get', 'task_list', 'retro',
-  'skills_list', 'skills_search', 'skills_get',
+  'skills_categories', 'skills_list', 'skills_search', 'skills_get', 'skills_router_status',
   'project_skills_list', 'project_skill_get',
   'strategy_list', 'strategy_get', 'plan_list', 'plan_get',
   'cycle_list', 'cycle_get', 'cycle_status', 'decision_list',
@@ -61,7 +61,7 @@ const ROLE_READ_OPERATIONS = [
 ];
 const ORCHESTRATOR_OPERATIONS = new Set([
   ...ROLE_READ_OPERATIONS,
-  'remember', 'forget', 'skills_draft', 'skills_transition', 'skills_sync',
+  'remember', 'forget', 'skills_draft', 'skills_transition', 'skills_sync', 'skills_router_update',
   'project_skill_draft', 'project_skill_transition', 'project_skills_sync',
   'project_adopt', 'project_bind', 'project_rebind', 'project_reconcile', 'project_resolve',
   'task_start', 'task_set_dor', 'task_assign', 'task_report', 'task_repair',
@@ -480,6 +480,7 @@ function readDashboard(home) {
           scope: row.scope,
           origin: row.origin,
           description: row.description ?? '',
+          category: skillRowCategory(row),
           usageCount: Number(row.usage_count) || 0,
           successCount: Number(row.success_count) || 0,
           failureCount: Number(row.failure_count) || 0,
@@ -492,6 +493,7 @@ function readDashboard(home) {
           scope: 'project',
           origin: row.origin,
           description: row.description ?? '',
+          category: skillRowCategory(row),
           usageCount: 0,
           successCount: 0,
           failureCount: 0,
@@ -515,6 +517,7 @@ function skillView(row) {
     scope: row.scope,
     origin: row.origin,
     description: row.description ?? '',
+    category: skillRowCategory(row),
     version: row.version ?? null,
     sourceUrl: row.source_url ?? null,
     usageCount: Number(row.usage_count) || 0,
@@ -536,9 +539,9 @@ function userHomeFor(request) {
 function handleSkills(request) {
   const p = paths({ home: request.home || undefined });
   const input = request.input ?? {};
-  const writable = ['skills_draft', 'skills_transition', 'skills_sync'].includes(request.operation);
+  const writable = ['skills_draft', 'skills_transition', 'skills_sync', 'skills_router_update'].includes(request.operation);
   const db = openMemory({ p, readOnly: !writable });
-  const linkToConfiguredAgents = () => {
+  const configuredTargets = () => {
     const config = loadConfig(p);
     const userHome = userHomeFor(request);
     const defs = agentDefinitions(userHome);
@@ -550,23 +553,40 @@ function handleSkills(request) {
     // BB reads global skills from its own catalog; keep it in sync even when
     // config.agents is empty.
     for (const dir of defs.bb?.skills ?? []) targetDirs.push(dir);
-    const unique = [...new Set(targetDirs)];
+    return [...new Set(targetDirs)];
+  };
+  const linkToConfiguredAgents = () => {
+    const unique = configuredTargets();
     if (!unique.length) return [];
     return linkSkillsToAgents(db, p, unique.map((dir) => ({ path: dir })), { dryRun: false });
   };
   try {
     switch (request.operation) {
+      case 'skills_categories':
+      case 'skills_router_status':
+        return skillCategoriesView(db, { p });
+      case 'skills_router_update': {
+        const enabled = input.enabled === true;
+        const targets = configuredTargets().map((dir) => ({ path: dir }));
+        const report = applySkillsRouter(db, p, targets, { enabled, dryRun: Boolean(input.dryRun) });
+        return report;
+      }
       case 'skills_list': {
         const rows = db.prepare('SELECT * FROM skills ORDER BY status, name').all();
-        const visible = input.all === true ? rows : rows.filter((row) => row.status === 'active');
-        return { skills: visible.map(skillView) };
+        const wanted = input.category ? String(input.category) : null;
+        const visible = (input.all === true ? rows : rows.filter((row) => row.status === 'active'))
+          .map(skillView)
+          .filter((row) => !wanted || row.category === wanted);
+        return { skills: visible };
       }
       case 'skills_search': {
         const query = String(input.query ?? '').trim().toLowerCase();
+        const wanted = input.category ? String(input.category) : null;
         const rows = db.prepare("SELECT * FROM skills WHERE status = 'active' ORDER BY name").all();
         const local = rows
-          .filter((row) => !query || `${row.name} ${row.description ?? ''}`.toLowerCase().includes(query))
-          .map(skillView);
+          .map(skillView)
+          .filter((row) => !wanted || row.category === wanted)
+          .filter((row) => !query || `${row.name} ${row.description ?? ''} ${row.category}`.toLowerCase().includes(query));
         let online = null;
         if (input.online === true) {
           online = officialSkillsSearch(String(input.query ?? ''), { offline: false });

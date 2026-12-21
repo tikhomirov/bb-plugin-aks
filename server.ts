@@ -64,7 +64,7 @@ const TOOL_INSTRUCTIONS = {
   recall: "AKS is this installation's single durable memory. Use aks_recall before asking the user to repeat a known project decision, rule, or preference; never duplicate memory in another store. Scope defaults to project; global needs explicit scope=\"global\".",
   remember: "Store only confirmed durable knowledge; keep one fact per memory with a stable key. For replacement call aks_get first and pass the current expectedRevision with replace: true.",
   history: "Search past discussions outside current context; BB results are filtered to the current project and the response notes partial pages.",
-  skills: "Inspect active skills before inventing a procedure. Drafts stay inactive until a person promotes them; global skills are managed by the human. Online results are suggestions only — ask the user before installing anything.",
+  skills: "Inspect active skills before inventing a procedure. When the skills router is on, browse fixed categories first (action=categories, then list category=..., then get name=...); the full catalog is intentionally hidden. Drafts stay inactive until a person promotes them; global skills are managed by the human. Online results are suggestions only — ask the user before installing anything.",
   tdd: "Evidence must come from real aks_task_run runs (RED expect=fail with reason, GREEN expect=pass on the current artifact); claims without runs do not satisfy gates. aks_task_done requires all TDD, DoD, report, verifier and required human review gates; it is idempotent with operationId and expectedRevision.",
   verify: "Independent verifier only, on the current artifact and a different thread from the assignee and every executor. Set fail=true with a note when evidence is missing, stale or from another revision; never claim human approval.",
   project: "Inspect the current project binding: path, code, quality.yml, gates and duplicates. Fix a pathless or duplicate binding before gated task operations.",
@@ -136,6 +136,7 @@ export const settingsSchema = z.object({
   memoryHostId: z.string(),
   aksHome: z.string(),
   autoHealProjects: z.boolean(),
+  skillsRouterEnabled: z.boolean(),
   modeExecutionDefaults: z.string(),
 });
 
@@ -539,6 +540,7 @@ const dashboardSchema = z.object({
     scope: z.string(),
     origin: z.string(),
     description: z.string(),
+    category: z.string().optional(),
     usageCount: z.number(),
     successCount: z.number(),
     failureCount: z.number(),
@@ -701,6 +703,16 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       settings: settingsSchema,
       activation: activationStatusSchema,
+    }),
+  },
+  skills_router_update: {
+    input: z.object({ enabled: z.boolean() }).strict(),
+    output: z.object({
+      ok: z.boolean(),
+      enabled: z.boolean(),
+      message: z.string(),
+      report: z.unknown().optional(),
+      settings: settingsSchema.optional(),
     }),
   },
   graph: {
@@ -1620,6 +1632,11 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Automatically repair AKS project bindings and duplicate projects (worktree copies, empty duplicates)",
       default: true,
     },
+    skillsRouterEnabled: {
+      type: "boolean",
+      label: "Skills router: hide the full AKS skill catalog and expose only the skill-router router",
+      default: false,
+    },
     modeExecutionDefaults: {
       type: "string",
       label: "Default provider/model/reasoning per thread mode (JSON; empty uses BB defaults)",
@@ -1678,6 +1695,7 @@ export default async function plugin(bb: BbPluginApi) {
       memoryHostId: values.memoryHostId,
       aksHome: values.aksHome,
       autoHealProjects: values.autoHealProjects,
+      skillsRouterEnabled: values.skillsRouterEnabled,
       modeExecutionDefaults: values.modeExecutionDefaults,
     };
   }
@@ -3437,6 +3455,22 @@ export default async function plugin(bb: BbPluginApi) {
         activation: publicStatus(activation),
       };
     },
+    skills_router_update: async (input) => {
+      const next = await settings.experimental_set({ skillsRouterEnabled: input.enabled });
+      const report = await globalKnowledge({
+        operation: "skills_router_update",
+        input: { enabled: input.enabled },
+      });
+      return {
+        ok: true,
+        enabled: input.enabled,
+        message: input.enabled
+          ? "Роутер навыков включён: каталог скрыт, агенту доступен skill-router"
+          : "Роутер навыков выключен: глобальные навыки восстановлены",
+        report,
+        settings: settingsPublic(next),
+      };
+    },
     graph: async (input, context) => (
       await globalKnowledge({ operation: "graph", input }, context?.experimental_signal)
     ) as GraphData,
@@ -3987,14 +4021,15 @@ export default async function plugin(bb: BbPluginApi) {
 
   registerAgentTool({
     name: "aks_skills",
-    description: "Work with AKS skills across two scopes: list/search/read global skills (read-only, managed by the human) and project skills of the current project; create project skill drafts after a repeatable procedure; promote/archive project skills. Drafts stay inactive until promoted; global skills cannot be changed by agents.",
+    description: "Work with AKS skills across two scopes: browse fixed categories, list/search/read global skills (read-only, managed by the human) and project skills of the current project; create project skill drafts after a repeatable procedure; promote/archive project skills. Drafts stay inactive until promoted; global skills cannot be changed by agents.",
     instructions: TOOL_INSTRUCTIONS.skills,
     presentation: {
       label: { pending: "Reading AKS skills", completed: "Read AKS skills" },
     },
     parameters: z.object({
-      action: z.enum(["list", "search", "get", "draft", "promote", "archive"]),
+      action: z.enum(["categories", "list", "search", "get", "draft", "promote", "archive"]),
       query: z.string().trim().max(500).optional(),
+      category: z.string().trim().max(80).optional(),
       online: z.boolean().optional(),
       all: z.boolean().optional(),
       name: z.string().trim().min(1).max(80).optional(),
@@ -4004,10 +4039,23 @@ export default async function plugin(bb: BbPluginApi) {
     async execute(input, ctx) {
       await ensureToolAllowed("aks_skills", ctx);
       const state = await currentThreadState(ctx.threadId);
+      if (input.action === "categories") {
+        const result = await globalKnowledge({ operation: "skills_categories", input: {} }, ctx.signal) as {
+          enabled?: boolean;
+          router?: string;
+          categories?: Array<{ id: string; count: number; description?: string }>;
+        };
+        const categories = Array.isArray(result.categories) ? result.categories : [];
+        const lines = [
+          `Skills router: ${result.enabled ? "on" : "off"} (${result.router ?? "skill-router"})`,
+          ...categories.map((category) => `${category.id}: ${category.count} — ${category.description ?? ""}`.trim()),
+        ];
+        return bounded(lines.join("\n"));
+      }
       if (input.action === "list" || input.action === "search") {
         const query = (input.query ?? "").trim().toLowerCase();
         const onlineRequested = input.action === "search" && input.online === true;
-        type SkillRow = { name: string; description?: string; status?: string; scope?: string; origin?: string };
+        type SkillRow = { name: string; description?: string; status?: string; scope?: string; origin?: string; category?: string };
         let globalRows: SkillRow[] = [];
         let projectRows: SkillRow[] = [];
         let conflicts: Array<{ name?: string }> = [];
@@ -4030,6 +4078,7 @@ export default async function plugin(bb: BbPluginApi) {
             operation: input.action === "list" ? "skills_list" : "skills_search",
             input: omitUndefined({
               query: input.query,
+              category: input.category,
               online: onlineRequested || undefined,
               all: input.all,
             }),
@@ -4044,9 +4093,11 @@ export default async function plugin(bb: BbPluginApi) {
           }
           onlineResult = result.online ?? null;
         }
+        const wantedCategory = (input.category ?? "").trim().toLowerCase();
         const matches = (skill: SkillRow) => {
+          if (wantedCategory && (skill.category ?? "").toLowerCase() !== wantedCategory) return false;
           if (!query) return true;
-          return `${skill.name} ${skill.description ?? ""}`.toLowerCase().includes(query);
+          return `${skill.name} ${skill.description ?? ""} ${skill.category ?? ""}`.toLowerCase().includes(query);
         };
         const visible = (skill: SkillRow) => input.all === true || skill.status === "active" || typeof skill.status === "undefined";
         const rows: Array<{ label: string; skill: SkillRow }> = [
@@ -4058,7 +4109,7 @@ export default async function plugin(bb: BbPluginApi) {
         ].filter(({ skill }) => matches(skill));
         const lines = rows.length
           ? rows.map(({ label, skill }) =>
-            `[${label}] ${skill.name}${skill.status ? ` (${skill.status})` : ""}${skill.origin ? ` · ${skill.origin}` : ""} — ${skill.description ?? ""}`.trim())
+            `[${label}] ${skill.name}${skill.category ? ` (${skill.category})` : ""}${skill.status ? ` [${skill.status}]` : ""}${skill.origin ? ` · ${skill.origin}` : ""} — ${skill.description ?? ""}`.trim())
           : ["No matching skills found."];
         if (conflicts.length) {
           lines.push("", `Name conflicts between global and project skills: ${conflicts.map((row) => String(row.name ?? "?")).join(", ")}`);
@@ -4079,9 +4130,10 @@ export default async function plugin(bb: BbPluginApi) {
             const result = await knowledge({
               operation: "project_skill_get",
               input: { name: input.name },
-            }, ctx) as { scope?: string; content?: string } | null;
+            }, ctx) as { scope?: string; content?: string; skill?: { category?: string } } | null;
             if (result) {
-              return bounded(`[${result.scope ?? "project"}] ${input.name}\n\n${result.content ?? ""}`);
+              const category = result.skill?.category ?? "other";
+              return bounded(`[${result.scope ?? "project"}] ${input.name} (category: ${category})\n\n${result.content ?? ""}`);
             }
           } catch (error) {
             const message = messageOf(error);
@@ -4091,9 +4143,10 @@ export default async function plugin(bb: BbPluginApi) {
         const result = await globalKnowledge({
           operation: "skills_get",
           input: { name: input.name },
-        }, ctx.signal) as { content?: string } | null;
+        }, ctx.signal) as { content?: string; skill?: { category?: string } } | null;
         if (!result) return `Active skill not found: ${input.name}`;
-        return bounded(`[global] ${input.name}\n\n${result.content ?? ""}`);
+        const category = result.skill?.category ?? "other";
+        return bounded(`[global] ${input.name} (category: ${category})\n\n${result.content ?? ""}`);
       }
       if (input.action === "draft") {
         if (!ctx.projectId) {

@@ -1887,6 +1887,13 @@ function SkillsTab({
     runAction("project-sync", rpc.call("project_skills_sync", { projectId: projectTarget }));
   };
 
+  const toggleSkillsRouter = (enabled: boolean) => {
+    runAction("router", rpc.call("skills_router_update", { enabled }).then((result) => ({
+      ok: result.ok,
+      message: result.message,
+    })));
+  };
+
   const transition = (skill: DashboardData["skills"][number], action: "promote" | "archive") => {
     if (skill.scope === "project") {
       const projectId = skill.bbProjectId ?? (skill.projectId
@@ -1921,6 +1928,20 @@ function SkillsTab({
 
   return (
     <div className="space-y-4">
+      <SectionCard title="Роутер навыков">
+        <SettingRow
+          label="Умный роутер навыков"
+          hint="Сокращает объём контекста навыков за счёт умной маршрутизации по категориям под каждую задачу. Включён — агенту виден только skill-router и нужные навыки загружаются по запросу; выключен — все активные навыки возвращаются."
+          htmlFor="aks-skills-router"
+        >
+          <Switch
+            id="aks-skills-router"
+            checked={data.settings.skillsRouterEnabled}
+            onChange={toggleSkillsRouter}
+            label="Умный роутер навыков"
+          />
+        </SettingRow>
+      </SectionCard>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <SearchInput value={query} onChange={setQuery} placeholder="Поиск по навыкам" />
         <div className="flex flex-wrap items-center gap-2">
@@ -4999,6 +5020,7 @@ function AksPanel() {
   const quality = project?.quality ?? null;
   const gates = quality?.gates ?? {};
   const warnings = quality?.warnings ?? [];
+  const projectLoading = loading && !project;
   const gatesReady = Boolean(quality?.hasQualityFile && gates.tdd && gates.dor && gates.dod);
   const adopted = Boolean(quality?.adopted);
   const projectTarget = projectFileTarget(project?.hostId, project?.path);
@@ -5219,7 +5241,11 @@ function AksPanel() {
         )}
       </section>
 
-      <section className="rounded-lg border border-border/70 bg-background/40 p-3">
+      <section
+        className="rounded-lg border border-border/70 bg-background/40 p-3"
+        aria-label="Проект"
+        aria-busy={projectLoading || undefined}
+      >
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Проект</span>
           {project ? (
@@ -5248,6 +5274,12 @@ function AksPanel() {
                 <Badge tone="warn">нет quality.yml</Badge>
               )}
             </>
+          ) : projectLoading ? (
+            <div aria-hidden="true" className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <span className="h-4 w-24 animate-pulse rounded-sm bg-muted motion-reduce:animate-none" />
+              <span className="h-5 w-10 animate-pulse rounded-full bg-muted motion-reduce:animate-none" />
+              <span className="h-5 w-16 animate-pulse rounded-full bg-muted motion-reduce:animate-none" />
+            </div>
           ) : null}
         </div>
         {project ? (
@@ -5319,11 +5351,23 @@ function AksPanel() {
               </Button>
             )}
           </div>
+        ) : projectLoading ? (
+          <div className="mt-1 space-y-2" role="status" data-testid="aks-project-skeleton">
+            <span className="sr-only">Загрузка проекта…</span>
+            <div aria-hidden="true" className="space-y-2">
+              <div className="h-3 w-4/5 animate-pulse rounded-sm bg-muted motion-reduce:animate-none" />
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="h-3 w-10 animate-pulse rounded-sm bg-muted motion-reduce:animate-none" />
+                <span className="h-5 w-14 animate-pulse rounded-full bg-muted motion-reduce:animate-none" />
+                <span className="h-5 w-14 animate-pulse rounded-full bg-muted motion-reduce:animate-none" />
+                <span className="h-5 w-14 animate-pulse rounded-full bg-muted motion-reduce:animate-none" />
+              </div>
+              <div className="h-8 w-44 animate-pulse rounded-md bg-muted motion-reduce:animate-none" />
+            </div>
+          </div>
         ) : (
           <p className="mt-1 text-xs text-muted-foreground">
-            {loading
-              ? "Загрузка проекта…"
-              : "Проект не определён или AKS ещё не готов. Выберите проект в композере и проверьте привязку."}
+            Проект не определён или AKS ещё не готов. Выберите проект в композере и проверьте привязку.
           </p>
         )}
       </section>

@@ -24,7 +24,7 @@ AKS (Agent Knowledge System) is a local SQLite-based knowledge layer for AI agen
 
 `memoryHostId` selects one connected host that owns the AKS runtime and SQLite database; BB desktop, web, mobile clients and threads on any machine reach that same store through the BB server and host RPC. Remote devices need no AKS install. SQLite stays local to that host — do not share one `aks.db` across independent BB servers over a network filesystem.
 
-Global skills are linked into agent skill directories and shared through AKS; project skills are linked into `<project>/.agents/skills`. Project docs, tasks, reports and memory let another agent continue the previous agent's work.
+Global skills are linked into agent skill directories and shared through AKS; project skills are linked into `<project>/.agents/skills`. The Skills router toggle replaces those links with a single generated `skill-router` router: the full catalog is hidden and browsed lazily through fixed categories in `aks_skills` (`categories`, `list category=...`, `get name=...`); disabling the toggle restores the original links. Project docs, tasks, reports and memory let another agent continue the previous agent's work.
 
 ## Data and requirements
 

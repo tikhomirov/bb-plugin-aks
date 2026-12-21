@@ -45,6 +45,7 @@ function dashboard(overrides: Record<string, unknown> = {}) {
       memoryHostId: "",
       aksHome: "",
       autoHealProjects: true,
+      skillsRouterEnabled: false,
       modeExecutionDefaults: "",
     },
     loadError: null,
@@ -659,6 +660,64 @@ describe("AKS Memory page", () => {
     slot.lifecycle.unmount();
   });
 
+  it("shows a project skeleton while the composer project state is loading", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const customization = loaded.composerCustomizations[0]!;
+    const popup = customization.experimental_popups![0]!;
+    let resolveState: (value: Record<string, unknown>) => void = () => {};
+    const pendingState = new Promise<Record<string, unknown>>((resolve) => {
+      resolveState = resolve;
+    });
+    const composer = {
+      scope: {
+        kind: "thread" as const,
+        threadId: "thr_skeleton",
+        projectId: "proj_demo",
+        environmentId: null,
+      },
+      text: "",
+    };
+    const slot = renderSlot({ component: popup.component }, {}, {
+      context: { projectId: "proj_demo", threadId: "thr_skeleton" },
+      composer,
+      rpc: { aks_thread_state: vi.fn(() => pendingState) },
+    });
+    await slot.findByTestId("aks-project-skeleton");
+    const projectSection = slot.getByRole("region", { name: "Проект" });
+    expect(projectSection.getAttribute("aria-busy")).toBe("true");
+    expect(within(projectSection).getByText("Загрузка проекта…")).toBeTruthy();
+
+    resolveState({
+      threadId: "thr_skeleton",
+      mode: "off",
+      role: null,
+      taskId: null,
+      project: {
+        id: "proj_demo",
+        name: "Demo BB",
+        aksProjectId: "p_demo",
+        code: "DEM",
+        path: "/tmp/demo",
+        hostId: "host_primary",
+        quality: {
+          hasQualityFile: true,
+          qualityFile: "/tmp/demo/.ai/quality.yml",
+          adopted: true,
+          gates: { tdd: true, dor: true, dod: true },
+          warnings: [],
+        },
+      },
+      activeTasks: [],
+      workerThreads: [],
+      executionDefaults: null,
+      currentExecution: null,
+    });
+    await slot.findByText("Demo BB");
+    expect(slot.queryByTestId("aks-project-skeleton")).toBeNull();
+    expect(projectSection.getAttribute("aria-busy")).toBeNull();
+    slot.lifecycle.unmount();
+  });
+
   it("offers the duplicate fix from the composer project card", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const customization = loaded.composerCustomizations[0]!;
@@ -924,6 +983,7 @@ describe("AKS Memory page", () => {
     };
     const transition = vi.fn(async () => ({ ok: true, message: "Проектный навык project-check активирован" }));
     const syncProject = vi.fn(async () => ({ ok: true, message: "Навыки проекта синхронизированы" }));
+    const routerUpdate = vi.fn(async () => ({ ok: true, enabled: true, message: "Роутер навыков включён" }));
     const slot = renderSlot(
       loaded.navPanels[0]!,
       { subPath: "" },
@@ -933,6 +993,7 @@ describe("AKS Memory page", () => {
           settings_update: vi.fn(),
           activation_refresh: () => base.activation,
           skills_sync: vi.fn(),
+          skills_router_update: routerUpdate,
           project_skills_transition: transition,
           project_skills_sync: syncProject,
         },
@@ -943,6 +1004,7 @@ describe("AKS Memory page", () => {
     await slot.findByText("AKS Memory");
     fireEvent.click(slot.getByRole("tab", { name: /Навыки/ }));
     await slot.findByText("project-check");
+    expect(slot.getByText("Умный роутер навыков")).toBeTruthy();
     expect(slot.getByText("project")).toBeTruthy();
     expect(slot.getAllByText("Demo").length).toBeGreaterThan(0);
     fireEvent.click(slot.getByRole("button", { name: "Активировать" }));
@@ -958,6 +1020,8 @@ describe("AKS Memory page", () => {
     await vi.waitFor(() => expect(projectSyncButton.disabled).toBe(false));
     fireEvent.click(projectSyncButton);
     await vi.waitFor(() => expect(syncProject).toHaveBeenCalledWith({ projectId: "proj_demo" }));
+    fireEvent.click(slot.getByRole("switch", { name: "Умный роутер навыков" }));
+    await vi.waitFor(() => expect(routerUpdate).toHaveBeenCalledWith({ enabled: true }));
     slot.lifecycle.unmount();
   });
 
