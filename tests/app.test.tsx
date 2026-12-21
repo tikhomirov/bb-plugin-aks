@@ -293,14 +293,18 @@ describe("AKS Memory page", () => {
     }
   });
 
-  it("renders thread mode help from settings search with mode and worker role descriptions", async () => {
+  it("renders thread mode help with default model pickers and saves a mode default from the tab", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const base = dashboard();
+    const settingsUpdate = vi.fn(async (input: Record<string, unknown>) => ({
+      settings: { ...base.settings, ...input },
+      activation: base.activation,
+    }));
     const slot = renderSlot(
       loaded.navPanels[0]!,
       { subPath: "", experimental_search: "?tab=modes" },
       {
-        rpc: { dashboard: () => base },
+        rpc: { dashboard: () => base, settings_update: settingsUpdate },
         context: { projectId: null, threadId: null },
         realtimeConnectionState: "connected",
       },
@@ -318,7 +322,26 @@ describe("AKS Memory page", () => {
       for (const role of ["planner", "test-writer", "implementer", "verifier", "researcher"]) {
         expect(slot.getByText(role, { selector: "span" })).toBeTruthy();
       }
+      for (const mode of ["off", "strategist", "orchestrator", "worker"]) {
+        expect(slot.getByRole("button", { name: `Выбрать модель для режима ${mode}` })).toBeTruthy();
+      }
       expect(slot.queryByText(/ворот/)).toBeNull();
+
+      fireEvent.click(slot.getByRole("button", { name: "Выбрать модель для режима orchestrator" }));
+      const row = slot.container.querySelector('[data-aks-mode-default="orchestrator"]') as HTMLElement;
+      fireEvent.change(within(row).getByLabelText("Provider ID"), { target: { value: "claude" } });
+      fireEvent.change(within(row).getByLabelText("Model"), { target: { value: "sonnet" } });
+      fireEvent.change(within(row).getByLabelText("Reasoning level"), { target: { value: "high" } });
+      fireEvent.click(within(row).getByRole("button", { name: "Apply execution selection" }));
+      await vi.waitFor(() => expect(settingsUpdate).toHaveBeenCalledTimes(1));
+      expect(JSON.parse(String((settingsUpdate.mock.calls[0]![0] as Record<string, unknown>).modeExecutionDefaults))).toEqual({
+        orchestrator: {
+          providerId: "claude",
+          model: "sonnet",
+          reasoningLevel: "high",
+        },
+      });
+      await slot.findByText("Модели по умолчанию сохранены");
     } finally {
       slot.lifecycle.unmount();
     }

@@ -3944,6 +3944,64 @@ function SemanticSettings() {
   );
 }
 
+function ModeDefaultPicker({
+  mode,
+  value,
+  onChange,
+  onClear,
+}: {
+  mode: AksThreadMode;
+  value: ModeDefaultValue | undefined;
+  onChange: (value: ModeDefaultValue) => void;
+  onClear: () => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  if (value && !editing) {
+    return (
+      <>
+        <ProviderModelPicker
+          value={value}
+          onChange={onChange}
+          className="h-7 max-w-full"
+        />
+        <Button variant="ghost" size="sm" onClick={onClear}>
+          Сбросить
+        </Button>
+      </>
+    );
+  }
+  if (editing) {
+    return (
+      <>
+        <ProviderModelPicker
+          value={value ?? { providerId: "", model: "", reasoningLevel: "medium" }}
+          onChange={(next) => {
+            setEditing(false);
+            onChange(next);
+          }}
+          className="h-7 max-w-full"
+        />
+        <Button variant="ghost" size="sm" onClick={() => setEditing(false)}>
+          Отмена
+        </Button>
+      </>
+    );
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+      <span className="text-xs text-muted-foreground">По умолчанию BB</span>
+      <Button
+        size="sm"
+        variant="outline"
+        aria-label={`Выбрать модель для режима ${mode}`}
+        onClick={() => setEditing(true)}
+      >
+        Выбрать модель
+      </Button>
+    </div>
+  );
+}
+
 function SettingsTab({
   data,
   onSaved,
@@ -3956,7 +4014,6 @@ function SettingsTab({
   const [modeDefaults, setModeDefaults] = useState<ModeDefaultsMap>(() => (
     parseModeDefaults(data.settings.modeExecutionDefaults)
   ));
-  const [editingModeDefaults, setEditingModeDefaults] = useState<Partial<Record<AksThreadMode, boolean>>>({});
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -3967,7 +4024,6 @@ function SettingsTab({
     if (!dirty) {
       setForm(data.settings);
       setModeDefaults(parseModeDefaults(data.settings.modeExecutionDefaults));
-      setEditingModeDefaults({});
     }
   }, [settingsKey, dirty, data.settings]);
 
@@ -4094,7 +4150,6 @@ function SettingsTab({
                 setDirty(false);
                 setForm(data.settings);
                 setModeDefaults(parseModeDefaults(data.settings.modeExecutionDefaults));
-                setEditingModeDefaults({});
                 setError(null);
                 setMessage(null);
               }}
@@ -4112,72 +4167,26 @@ function SettingsTab({
         hint="Провайдер, модель и reasoning из общего каталога BB. Пусто — стандартные настройки BB. Выбор применяется при переключении режима в новом диалоге и для дочерних worker-диалогов."
       >
         <div className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/70 bg-background/30">
-          {MODE_DEFAULT_ROWS.map((mode) => {
-            const selected = modeDefaults[mode.id];
-            const editing = editingModeDefaults[mode.id] === true;
-            return (
-              <SettingRow key={mode.id} label={mode.label} hint={mode.hint}>
-                <div className="flex min-w-0 flex-col gap-2 sm:items-end" data-aks-mode-default={mode.id}>
-                  {selected && !editing ? (
-                    <>
-                      <ProviderModelPicker
-                        value={selected}
-                        onChange={(value) => {
-                          setDirty(true);
-                          setModeDefaults({ ...modeDefaults, [mode.id]: value });
-                        }}
-                        className="h-7 max-w-full"
-                      />
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => {
-                          setDirty(true);
-                          const next = { ...modeDefaults };
-                          delete next[mode.id];
-                          setModeDefaults(next);
-                          setEditingModeDefaults({ ...editingModeDefaults, [mode.id]: false });
-                        }}
-                      >
-                        Сбросить
-                      </Button>
-                    </>
-                  ) : editing ? (
-                    <>
-                      <ProviderModelPicker
-                        value={selected ?? { providerId: "", model: "", reasoningLevel: "medium" }}
-                        onChange={(value) => {
-                          setDirty(true);
-                          setModeDefaults({ ...modeDefaults, [mode.id]: value });
-                          setEditingModeDefaults({ ...editingModeDefaults, [mode.id]: false });
-                        }}
-                        className="h-7 max-w-full"
-                      />
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setEditingModeDefaults({ ...editingModeDefaults, [mode.id]: false })}
-                      >
-                        Отмена
-                      </Button>
-                    </>
-                  ) : (
-                    <div className="flex flex-wrap items-center gap-2 sm:justify-end">
-                      <span className="text-xs text-muted-foreground">По умолчанию BB</span>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        aria-label={`Выбрать модель для режима ${mode.id}`}
-                        onClick={() => setEditingModeDefaults({ ...editingModeDefaults, [mode.id]: true })}
-                      >
-                        Выбрать модель
-                      </Button>
-                    </div>
-                  )}
-                </div>
-              </SettingRow>
-            );
-          })}
+          {MODE_DEFAULT_ROWS.map((mode) => (
+            <SettingRow key={mode.id} label={mode.label} hint={mode.hint}>
+              <div className="flex min-w-0 flex-col gap-2 sm:items-end" data-aks-mode-default={mode.id}>
+                <ModeDefaultPicker
+                  mode={mode.id}
+                  value={modeDefaults[mode.id]}
+                  onChange={(value) => {
+                    setDirty(true);
+                    setModeDefaults({ ...modeDefaults, [mode.id]: value });
+                  }}
+                  onClear={() => {
+                    setDirty(true);
+                    const next = { ...modeDefaults };
+                    delete next[mode.id];
+                    setModeDefaults(next);
+                  }}
+                />
+              </div>
+            </SettingRow>
+          ))}
         </div>
       </SectionCard>
 
@@ -4196,7 +4205,41 @@ function SettingsTab({
   );
 }
 
-function ModesTab() {
+function ModesTab({
+  data,
+  onChanged,
+}: {
+  data: DashboardData;
+  onChanged: () => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [modeDefaults, setModeDefaults] = useState<ModeDefaultsMap>(() => (
+    parseModeDefaults(data.settings.modeExecutionDefaults)
+  ));
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const settingsKey = data.settings.modeExecutionDefaults;
+
+  useEffect(() => {
+    setModeDefaults(parseModeDefaults(settingsKey));
+  }, [settingsKey]);
+
+  const persist = (next: ModeDefaultsMap) => {
+    setModeDefaults(next);
+    setSaving(true);
+    setError(null);
+    setMessage(null);
+    rpc.call("settings_update", {
+      modeExecutionDefaults: serializeModeDefaults(next),
+    }).then(() => {
+      setMessage("Модели по умолчанию сохранены");
+      onChanged();
+    }, (cause: unknown) => {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }).finally(() => setSaving(false));
+  };
+
   return (
     <div className="space-y-4">
       <SectionCard
@@ -4207,7 +4250,10 @@ function ModesTab() {
           <li>Read-only режимы и роли (strategist, orchestrator, planner, verifier, researcher) требуют Plan mode провайдера: код и файлы меняются только в ролях test-writer и implementer.</li>
           <li>Оркестратор и стратег не выполняют пользовательские действия сами — они превращают запрос в задачи и делегируют работу worker-диалогам.</li>
           <li>Новый диалог стартует в режиме off; выбранный режим можно сменить в панели AKS в composer.</li>
+          <li>Модель по умолчанию для каждого режима можно выбрать прямо в его карточке ниже: провайдер, модель и reasoning берутся из общего каталога BB.</li>
         </ul>
+        {message ? <p role="status" className="mt-2 text-xs text-emerald-600 dark:text-emerald-400">{message}</p> : null}
+        {error ? <p role="alert" className="mt-2 text-xs text-destructive">{error}</p> : null}
       </SectionCard>
       {THREAD_MODE_HELP.map((mode) => (
         <SectionCard
@@ -4216,6 +4262,27 @@ function ModesTab() {
           hint={mode.summary}
           actions={<Badge tone={mode.tone}>{mode.id}</Badge>}
         >
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/60 bg-background/30 px-3 py-2">
+            <div className="min-w-0">
+              <div className="text-xs font-medium">Модель по умолчанию</div>
+              <div className="text-[11px] text-muted-foreground">
+                Провайдер, модель и reasoning из общего каталога BB; пусто — стандартные настройки BB.
+              </div>
+            </div>
+            <div className="flex min-w-0 flex-col gap-1.5 sm:items-end" data-aks-mode-default={mode.id}>
+              <ModeDefaultPicker
+                mode={mode.id}
+                value={modeDefaults[mode.id]}
+                onChange={(value) => persist({ ...modeDefaults, [mode.id]: value })}
+                onClear={() => {
+                  const next = { ...modeDefaults };
+                  delete next[mode.id];
+                  persist(next);
+                }}
+              />
+              {saving ? <span className="text-[11px] text-muted-foreground">Сохранение…</span> : null}
+            </div>
+          </div>
           <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
             {mode.points.map((point) => <li key={point}>{point}</li>)}
           </ul>
@@ -4458,7 +4525,9 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
                 <SkillsTab data={data} onChanged={() => { void load({ silent: true }); }} />
               ) : null}
               {tab === "context" ? <ContextTab data={data} /> : null}
-              {tab === "modes" ? <ModesTab /> : null}
+              {tab === "modes" ? (
+                <ModesTab data={data} onChanged={() => { void load({ silent: true }); }} />
+              ) : null}
               {tab === "settings" ? (
                 <SettingsTab
                   data={data}
