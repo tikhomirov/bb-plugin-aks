@@ -869,6 +869,7 @@ export const rpcContract = defineRpcContract({
   skills_get: {
     input: z.object({
       name: z.string().trim().min(1).max(200),
+      includeDraft: z.boolean().optional(),
     }).strict(),
     output: z.object({
       ok: z.boolean(),
@@ -876,6 +877,27 @@ export const rpcContract = defineRpcContract({
       content: z.string().optional(),
       message: z.string().optional(),
     }),
+  },
+  project_skills_get: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(512),
+      name: z.string().trim().min(1).max(200),
+    }).strict(),
+    output: z.object({
+      ok: z.boolean(),
+      skill: z.unknown().optional(),
+      content: z.string().optional(),
+      message: z.string().optional(),
+    }),
+  },
+  project_skills_draft: {
+    input: z.object({
+      projectId: z.string().trim().min(1).max(512),
+      name: z.string().trim().min(1).max(200),
+      description: z.string().trim().min(1).max(1000),
+      body: z.string().trim().min(1).max(20000),
+    }).strict(),
+    output: z.object({ ok: z.boolean(), message: z.string() }),
   },
   skills_search_online: {
     input: z.object({
@@ -3715,7 +3737,7 @@ export default async function plugin(bb: BbPluginApi) {
     skills_get: async (input, context) => {
       try {
         const result = await globalKnowledge(
-          { operation: "skills_get", input: { name: input.name } },
+          { operation: "skills_get", input: { name: input.name, includeDraft: input.includeDraft === true } },
           context?.experimental_signal,
         ) as { skill?: unknown; content?: string } | null;
         if (!result) {
@@ -3725,6 +3747,52 @@ export default async function plugin(bb: BbPluginApi) {
           ok: true,
           ...(result.skill !== undefined ? { skill: result.skill } : {}),
           ...(typeof result.content === "string" ? { content: result.content } : {}),
+        };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
+    project_skills_get: async (input, context) => {
+      try {
+        const result = await knowledge(
+          { operation: "project_skill_get", input: { name: input.name } },
+          { projectId: input.projectId, signal: context?.experimental_signal },
+        ) as { skill?: unknown; content?: string } | null;
+        if (!result) {
+          return { ok: false, message: `Проектный навык не найден: ${input.name}` };
+        }
+        return {
+          ok: true,
+          ...(result.skill !== undefined ? { skill: result.skill } : {}),
+          ...(typeof result.content === "string" ? { content: result.content } : {}),
+        };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
+    project_skills_draft: async (input, context) => {
+      try {
+        const result = await knowledge(
+          {
+            operation: "project_skill_draft",
+            input: {
+              name: input.name,
+              description: input.description,
+              body: input.body,
+              source: "bb-ui",
+            },
+          },
+          { projectId: input.projectId, signal: context?.experimental_signal },
+        ) as { errors?: string[]; skill?: { name?: string }; existed?: boolean } | null;
+        if (result?.errors?.length) {
+          return { ok: false, message: result.errors.join("; ") };
+        }
+        const name = result?.skill?.name ?? input.name;
+        return {
+          ok: true,
+          message: result?.existed
+            ? `Проектный навык ${name} обновлён`
+            : `Проектный навык ${name} сохранён (черновик)`,
         };
       } catch (error) {
         return { ok: false, message: messageOf(error) };

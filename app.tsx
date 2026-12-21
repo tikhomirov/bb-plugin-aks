@@ -2144,6 +2144,9 @@ function SkillsTab({
   const [error, setError] = useState<string | null>(null);
   const [draftOpen, setDraftOpen] = useState(false);
   const [editingName, setEditingName] = useState<string | null>(null);
+  const [editingTarget, setEditingTarget] = useState<
+    { scope: "global" } | { scope: "project"; projectId: string } | null
+  >(null);
   const [draftName, setDraftName] = useState("");
   const [draftDescription, setDraftDescription] = useState("");
   const [draftBody, setDraftBody] = useState("");
@@ -2200,11 +2203,15 @@ function SkillsTab({
     })));
   };
 
+  const projectIdForSkill = (skill: DashboardData["skills"][number]): string | null => (
+    skill.bbProjectId ?? (skill.projectId
+      ? data.projects.find((project) => project.id === skill.projectId)?.bbProjectId ?? null
+      : null)
+  );
+
   const transition = (skill: DashboardData["skills"][number], action: "promote" | "archive") => {
     if (skill.scope === "project") {
-      const projectId = skill.bbProjectId ?? (skill.projectId
-        ? data.projects.find((project) => project.id === skill.projectId)?.bbProjectId
-        : null);
+      const projectId = projectIdForSkill(skill);
       if (!projectId) {
         setError("Проектный навык не привязан к проекту BB: сначала привяжите проект.");
         return;
@@ -2222,6 +2229,7 @@ function SkillsTab({
   const closeDraft = () => {
     setDraftOpen(false);
     setEditingName(null);
+    setEditingTarget(null);
     setDraftName("");
     setDraftDescription("");
     setDraftBody("");
@@ -2233,6 +2241,7 @@ function SkillsTab({
       return;
     }
     setEditingName(null);
+    setEditingTarget(null);
     setDraftName("");
     setDraftDescription("");
     setDraftBody("");
@@ -2240,6 +2249,15 @@ function SkillsTab({
   };
 
   const saveDraft = () => {
+    if (editingName && editingTarget?.scope === "project") {
+      runAction("draft", rpc.call("project_skills_draft", {
+        projectId: editingTarget.projectId,
+        name: editingName,
+        description: draftDescription.trim(),
+        body: draftBody.trim(),
+      }), closeDraft);
+      return;
+    }
     const name = editingName ?? draftName.trim();
     runAction("draft", rpc.call("skills_draft", {
       name,
@@ -2249,17 +2267,19 @@ function SkillsTab({
   };
 
   const editHint = (skill: DashboardData["skills"][number]): string | null => {
-    if (skill.scope === "project") return "Проектные навыки редактируются в проекте";
     if (skill.origin === "agent" || skill.origin === "user") return null;
     return "Управляется источником";
   };
 
-  const openEdit = (skill: DashboardData["skills"][number]) => {
-    if (editHint(skill)) return;
+  const loadEdit = (
+    skill: DashboardData["skills"][number],
+    request: Promise<{ ok: boolean; skill?: unknown; content?: string; message?: string }>,
+    target: { scope: "global" } | { scope: "project"; projectId: string },
+  ) => {
     setBusy(`edit:${skill.name}`);
     setMessage(null);
     setError(null);
-    rpc.call("skills_get", { name: skill.name }).then((result) => {
+    request.then((result) => {
       if (!result.ok) {
         setError(result.message ?? "Не удалось загрузить навык");
         return;
@@ -2273,6 +2293,7 @@ function SkillsTab({
       const raw = result.content ?? "";
       const frontmatter = raw.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/);
       setEditingName(skill.name);
+      setEditingTarget(target);
       setDraftName(skill.name);
       setDraftDescription(description);
       setDraftBody((frontmatter ? raw.slice(frontmatter[0].length) : raw).trim());
@@ -2280,6 +2301,28 @@ function SkillsTab({
     }, (cause: unknown) => {
       setError(cause instanceof Error ? cause.message : String(cause));
     }).finally(() => setBusy(null));
+  };
+
+  const openEdit = (skill: DashboardData["skills"][number]) => {
+    if (editHint(skill)) return;
+    if (skill.scope === "project") {
+      const projectId = projectIdForSkill(skill);
+      if (!projectId) {
+        setError("Проектный навык не привязан к проекту BB: сначала привяжите проект.");
+        return;
+      }
+      loadEdit(
+        skill,
+        rpc.call("project_skills_get", { projectId, name: skill.name }),
+        { scope: "project", projectId },
+      );
+      return;
+    }
+    loadEdit(
+      skill,
+      rpc.call("skills_get", { name: skill.name, includeDraft: true }),
+      { scope: "global" },
+    );
   };
 
   const searchOnline = () => {

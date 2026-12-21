@@ -599,7 +599,10 @@ function handleSkills(request) {
       case 'skills_get': {
         const name = slugify(input.name);
         if (!name) throw new Error('Skill name is required');
-        const row = db.prepare("SELECT * FROM skills WHERE name = ? AND status = 'active'").get(name);
+        let row = db.prepare("SELECT * FROM skills WHERE name = ? AND status = 'active'").get(name);
+        if (!row && input.includeDraft === true) {
+          row = db.prepare("SELECT * FROM skills WHERE name = ? AND status = 'draft'").get(name);
+        }
         if (!row) return null;
         const content = fs.readFileSync(row.path, 'utf8');
         const parsed = parseSkillFile(row.path);

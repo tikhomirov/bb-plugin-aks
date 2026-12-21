@@ -1299,12 +1299,11 @@ describe("AKS Memory page", () => {
     expect(within(managedCard).getByText("Управляется источником")).toBeTruthy();
     const projectCard = slot.getByText("project-check").closest("li")!;
     const projectEdit = within(projectCard).getByRole("button", { name: "Редактировать" }) as HTMLButtonElement;
-    expect(projectEdit.disabled).toBe(true);
-    expect(within(projectCard).getByText(/редактируются в проекте/)).toBeTruthy();
+    expect(projectEdit.disabled).toBe(false);
 
     const editableCard = slot.getByText("release-check").closest("li")!;
     fireEvent.click(within(editableCard).getByRole("button", { name: "Редактировать" }));
-    await vi.waitFor(() => expect(skillsGet).toHaveBeenCalledWith({ name: "release-check" }));
+    await vi.waitFor(() => expect(skillsGet).toHaveBeenCalledWith({ name: "release-check", includeDraft: true }));
     await slot.findByText("Редактирование навыка release-check");
     const nameInput = slot.getByLabelText("Имя (slug)") as HTMLInputElement;
     expect(nameInput.value).toBe("release-check");
@@ -1387,6 +1386,217 @@ describe("AKS Memory page", () => {
     fireEvent.click(slot.getByRole("button", { name: "Новый глобальный черновик" }));
     expect(slot.getByLabelText("Имя (slug)")).toBeTruthy();
     expect((slot.getByLabelText("Имя (slug)") as HTMLInputElement).value).toBe("");
+    slot.lifecycle.unmount();
+  });
+
+  it("edits a global draft skill by requesting includeDraft and saving through skills_draft", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const data = {
+      ...base,
+      counts: { ...base.counts, skills: 1, skillsActive: 0, skillsDraft: 1 },
+      skills: [
+        {
+          name: "draft-check",
+          status: "draft",
+          scope: "global",
+          origin: "agent",
+          description: "Use when checking a global draft.",
+          usageCount: 0,
+          successCount: 0,
+          failureCount: 0,
+          lastUsedAt: null,
+          updatedAt: 2000,
+        },
+      ],
+    };
+    const skillsGet = vi.fn(async () => ({
+      ok: true,
+      skill: { description: "Use when checking a global draft." },
+      content: "---\nname: draft-check\n---\n\nOld draft body that is long enough for validation.",
+    }));
+    const skillsDraft = vi.fn(async () => ({ ok: true, message: "Черновик навыка draft-check обновлён" }));
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: {
+          dashboard: () => data,
+          settings_update: vi.fn(),
+          activation_refresh: () => base.activation,
+          skills_sync: vi.fn(),
+          skills_get: skillsGet,
+          skills_draft: skillsDraft,
+        },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    await slot.findByText("AKS Memory");
+    fireEvent.click(slot.getByRole("tab", { name: /Skills/ }));
+    await slot.findByText("draft-check");
+    fireEvent.click(slot.getByRole("button", { name: "Редактировать" }));
+    await vi.waitFor(() => expect(skillsGet).toHaveBeenCalledWith({
+      name: "draft-check",
+      includeDraft: true,
+    }));
+    await slot.findByText("Редактирование навыка draft-check");
+    expect((slot.getByLabelText("Процедура") as HTMLTextAreaElement).value)
+      .toBe("Old draft body that is long enough for validation.");
+    fireEvent.change(slot.getByLabelText("Процедура"), {
+      target: { value: "Updated draft body that is still long enough for validation." },
+    });
+    fireEvent.click(slot.getByRole("button", { name: "Сохранить изменения" }));
+    await vi.waitFor(() => expect(skillsDraft).toHaveBeenCalledWith({
+      name: "draft-check",
+      description: "Use when checking a global draft.",
+      body: "Updated draft body that is still long enough for validation.",
+    }));
+    await slot.findByText("Черновик навыка draft-check обновлён");
+    slot.lifecycle.unmount();
+  });
+
+  it("edits a project skill through project RPC, refreshes and cancels without saving", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const data = {
+      ...base,
+      counts: { ...base.counts, skills: 1, skillsActive: 1, skillsDraft: 0 },
+      skills: [
+        {
+          name: "project-edit",
+          status: "active",
+          scope: "project",
+          origin: "agent",
+          description: "Use when editing a project skill.",
+          usageCount: 0,
+          successCount: 0,
+          failureCount: 0,
+          lastUsedAt: null,
+          updatedAt: 2000,
+          projectId: "p_demo",
+          projectName: "Demo",
+        },
+      ],
+    };
+    const dashboardCall = vi.fn(() => data);
+    const projectGet = vi.fn(async () => ({
+      ok: true,
+      skill: { description: "Use when editing a project skill." },
+      content: "---\nname: project-edit\n---\n\nOriginal project procedure body.",
+    }));
+    const projectDraft = vi.fn(async () => ({
+      ok: true,
+      message: "Проектный навык project-edit обновлён",
+    }));
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: {
+          dashboard: dashboardCall,
+          settings_update: vi.fn(),
+          activation_refresh: () => base.activation,
+          skills_sync: vi.fn(),
+          project_skills_get: projectGet,
+          project_skills_draft: projectDraft,
+        },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    await slot.findByText("AKS Memory");
+    fireEvent.click(slot.getByRole("tab", { name: /Skills/ }));
+    await slot.findByText("project-edit");
+    fireEvent.click(slot.getByRole("button", { name: "Редактировать" }));
+    await vi.waitFor(() => expect(projectGet).toHaveBeenCalledWith({
+      projectId: "proj_demo",
+      name: "project-edit",
+    }));
+    await slot.findByText("Редактирование навыка project-edit");
+    expect((slot.getByLabelText("Имя (slug)") as HTMLInputElement).readOnly).toBe(true);
+    expect((slot.getByLabelText("Когда использовать") as HTMLInputElement).value)
+      .toBe("Use when editing a project skill.");
+    expect((slot.getByLabelText("Процедура") as HTMLTextAreaElement).value)
+      .toBe("Original project procedure body.");
+
+    fireEvent.change(slot.getByLabelText("Когда использовать"), {
+      target: { value: "Use when updating a project skill safely." },
+    });
+    fireEvent.change(slot.getByLabelText("Процедура"), {
+      target: { value: "Updated project procedure body with enough details for validation." },
+    });
+    fireEvent.click(slot.getByRole("button", { name: "Сохранить изменения" }));
+    await vi.waitFor(() => expect(projectDraft).toHaveBeenCalledWith({
+      projectId: "proj_demo",
+      name: "project-edit",
+      description: "Use when updating a project skill safely.",
+      body: "Updated project procedure body with enough details for validation.",
+    }));
+    await slot.findByText("Проектный навык project-edit обновлён");
+    expect(slot.queryByText("Редактирование навыка project-edit")).toBeNull();
+    expect(dashboardCall.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(projectDraft).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(slot.getByRole("button", { name: "Редактировать" }));
+    await slot.findByText("Редактирование навыка project-edit");
+    fireEvent.change(slot.getByLabelText("Процедура"), {
+      target: { value: "Cancelled project procedure body that must not be saved." },
+    });
+    fireEvent.click(slot.getByRole("button", { name: "Отмена" }));
+    expect(slot.queryByText("Редактирование навыка project-edit")).toBeNull();
+    expect(projectDraft).toHaveBeenCalledTimes(1);
+    slot.lifecycle.unmount();
+  });
+
+  it("reports a clear error when a project skill has no BB project binding", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const data = {
+      ...base,
+      counts: { ...base.counts, skills: 1, skillsActive: 1, skillsDraft: 0 },
+      skills: [
+        {
+          name: "orphan-project-skill",
+          status: "active",
+          scope: "project",
+          origin: "agent",
+          description: "Use when testing an unbound project skill.",
+          usageCount: 0,
+          successCount: 0,
+          failureCount: 0,
+          lastUsedAt: null,
+          updatedAt: 2000,
+          projectId: "p_missing",
+          projectName: "Missing",
+          bbProjectId: null,
+        },
+      ],
+    };
+    const projectGet = vi.fn(async () => ({ ok: true, content: "unused" }));
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: {
+          dashboard: () => data,
+          settings_update: vi.fn(),
+          activation_refresh: () => base.activation,
+          skills_sync: vi.fn(),
+          project_skills_get: projectGet,
+        },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    await slot.findByText("AKS Memory");
+    fireEvent.click(slot.getByRole("tab", { name: /Skills/ }));
+    await slot.findByText("orphan-project-skill");
+    fireEvent.click(slot.getByRole("button", { name: "Редактировать" }));
+    const alert = await slot.findByRole("alert");
+    expect(alert.textContent).toContain("Проектный навык не привязан к проекту BB");
+    expect(projectGet).not.toHaveBeenCalled();
+    expect(slot.queryByText("Редактирование навыка orphan-project-skill")).toBeNull();
     slot.lifecycle.unmount();
   });
 
