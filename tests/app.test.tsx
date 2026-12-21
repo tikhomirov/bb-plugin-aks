@@ -242,18 +242,14 @@ describe("AKS Memory page", () => {
     slot.lifecycle.unmount();
   });
 
-  it("saves default provider and model per thread mode from settings pickers", async () => {
+  it("opens thread mode settings from the settings tab", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const base = dashboard();
-    const settingsUpdate = vi.fn(async (input: Record<string, unknown>) => ({
-      settings: { ...base.settings, ...input },
-      activation: base.activation,
-    }));
     const slot = renderSlot(
       loaded.navPanels[0]!,
       { subPath: "" },
       {
-        rpc: { dashboard: () => base, settings_update: settingsUpdate },
+        rpc: { dashboard: () => base },
         context: { projectId: null, threadId: null },
         realtimeConnectionState: "connected",
       },
@@ -261,39 +257,15 @@ describe("AKS Memory page", () => {
     try {
       await slot.findByText("AKS Memory");
       fireEvent.click(slot.getByRole("tab", { name: /Настройки/ }));
-      const card = (await slot.findByText("Модели по умолчанию для режимов диалога")).closest("section")!;
-      expect(within(card).getByText("off — обычный BB-агент")).toBeTruthy();
-      expect(within(card).getByText("strategist — стратег")).toBeTruthy();
-      expect(within(card).getByText("orchestrator — оркестратор")).toBeTruthy();
-      expect(within(card).getByText("worker — worker-диалоги")).toBeTruthy();
-
-      fireEvent.click(within(card).getByRole("button", { name: "Выбрать модель для режима strategist" }));
-      const row = card.querySelector('[data-aks-mode-default="strategist"]') as HTMLElement;
-      fireEvent.change(within(row).getByLabelText("Provider ID"), { target: { value: "claude" } });
-      fireEvent.change(within(row).getByLabelText("Model"), { target: { value: "sonnet" } });
-      fireEvent.change(within(row).getByLabelText("Reasoning level"), { target: { value: "high" } });
-      fireEvent.change(within(row).getByLabelText("Service tier"), { target: { value: "fast" } });
-      fireEvent.click(within(row).getByRole("button", { name: "Apply execution selection" }));
-
-      const save = slot.getByRole("button", { name: "Сохранить и проверить" }) as HTMLButtonElement;
-      await vi.waitFor(() => expect(save.disabled).toBe(false));
-      fireEvent.click(save);
-      await vi.waitFor(() => expect(settingsUpdate).toHaveBeenCalledTimes(1));
-      const payload = settingsUpdate.mock.calls[0]![0] as Record<string, unknown>;
-      expect(JSON.parse(String(payload.modeExecutionDefaults))).toEqual({
-        strategist: {
-          providerId: "claude",
-          model: "sonnet",
-          reasoningLevel: "high",
-          serviceTier: "fast",
-        },
-      });
+      fireEvent.click(await slot.findByRole("button", { name: "Настроить модели по умолчанию для режимов диалога" }));
+      expect(slot.getByRole("tab", { name: "Режимы диалога" }).getAttribute("aria-selected")).toBe("true");
+      expect(slot.getByText("Режимы, права и модели по умолчанию")).toBeTruthy();
     } finally {
       slot.lifecycle.unmount();
     }
   });
 
-  it("renders thread mode help with default model pickers and saves a mode default from the tab", async () => {
+  it("renders collapsed thread modes with read-only badges and saves a default model from the row", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const base = dashboard();
     const settingsUpdate = vi.fn(async (input: Record<string, unknown>) => ({
@@ -312,18 +284,22 @@ describe("AKS Memory page", () => {
     try {
       await slot.findByText("AKS Memory");
       expect(slot.getByRole("tab", { name: "Режимы диалога" }).getAttribute("aria-selected")).toBe("true");
-      expect(slot.getByText("Справка по режимам диалога: чем отличаются off, strategist, orchestrator и worker")).toBeTruthy();
-      expect(slot.getByText("Обычный BB-агент")).toBeTruthy();
-      expect(slot.getByText("Стратег (strategist)")).toBeTruthy();
-      expect(slot.getByText("Оркестратор (orchestrator)")).toBeTruthy();
-      expect(slot.getByText("Worker (worker)")).toBeTruthy();
-      expect(slot.getByText(/Отличие от orchestrator: strategist/)).toBeTruthy();
-      expect(slot.getByText(/Отличие от strategist: orchestrator/)).toBeTruthy();
+      expect(slot.getByText("Режимы, права и модели по умолчанию")).toBeTruthy();
+      for (const mode of ["off", "strategist", "orchestrator", "worker"]) {
+        expect(slot.getByRole("button", { name: `Подробнее о режиме ${mode}` })).toBeTruthy();
+        expect(slot.getByRole("button", { name: `Выбрать модель для режима ${mode}` })).toBeTruthy();
+      }
+      expect(slot.getAllByText("read-only")).toHaveLength(2);
+      expect(slot.queryByText(/Отличие от orchestrator:/)).toBeNull();
+      expect(slot.queryByText(/Отличие от strategist:/)).toBeNull();
+
+      fireEvent.click(slot.getByRole("button", { name: "Подробнее о режиме strategist" }));
+      expect(slot.getByText(/Отличие от orchestrator:/)).toBeTruthy();
+      expect(slot.getByRole("button", { name: "Свернуть о режиме strategist" }).getAttribute("aria-expanded")).toBe("true");
+      fireEvent.click(slot.getByRole("button", { name: "Подробнее о режиме worker" }));
+      expect(slot.queryByText(/Отличие от orchestrator:/)).toBeNull();
       for (const role of ["planner", "test-writer", "implementer", "verifier", "researcher"]) {
         expect(slot.getByText(role, { selector: "span" })).toBeTruthy();
-      }
-      for (const mode of ["off", "strategist", "orchestrator", "worker"]) {
-        expect(slot.getByRole("button", { name: `Выбрать модель для режима ${mode}` })).toBeTruthy();
       }
       expect(slot.queryByText(/ворот/)).toBeNull();
 

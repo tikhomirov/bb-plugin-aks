@@ -107,13 +107,6 @@ const TONE_CLASSES: Record<Tone, string> = {
 type ModeDefaultValue = ExperimentalProviderModelPickerValue;
 type ModeDefaultsMap = Partial<Record<AksThreadMode, ModeDefaultValue>>;
 
-const MODE_DEFAULT_ROWS: Array<{ id: AksThreadMode; label: string; hint: string }> = [
-  { id: "off", label: "off — обычный BB-агент", hint: "Провайдер и модель по умолчанию для нового диалога в режиме off." },
-  { id: "strategist", label: "strategist — стратег", hint: "Провайдер и модель по умолчанию для нового диалога и переключения в режим стратега." },
-  { id: "orchestrator", label: "orchestrator — оркестратор", hint: "Провайдер и модель по умолчанию для нового диалога и переключения в режим оркестратора." },
-  { id: "worker", label: "worker — worker-диалоги", hint: "Провайдер и модель по умолчанию для нового worker-диалога и запуска дочерних worker-диалогов." },
-];
-
 function parseModeDefaults(raw: unknown): ModeDefaultsMap {
   let source: unknown;
   if (typeof raw === "string") {
@@ -161,65 +154,61 @@ function serializeModeDefaults(defaults: ModeDefaultsMap): string {
 const THREAD_MODE_HELP: Array<{
   id: AksThreadMode;
   tone: Tone;
-  title: string;
-  summary: string;
+  tagline: string;
+  readOnly?: boolean;
   points: string[];
-  roles?: Array<{ id: string; title: string; summary: string }>;
+  roles?: Array<{ id: string; readOnly?: boolean; summary: string }>;
 }> = [
   {
     id: "off",
     tone: "neutral",
-    title: "Обычный BB-агент",
-    summary: "Обычный BB-агент без цикла AKS: доступна только память AKS, задачи и гейты не создаются.",
+    tagline: "обычный BB-агент",
     points: [
-      "Инструменты: aks_recall, aks_remember, aks_get, aks_history, aks_skills (чтение).",
-      "Не следит за циклом задач, не назначает роли и не запускает worker-диалоги.",
+      "Только память AKS: aks_recall, aks_remember, aks_get, aks_history, aks_skills.",
+      "Без цикла задач, ролей и worker-диалогов.",
       "Код и файлы доступны как в обычном BB-агенте.",
-      "Переключиться в orchestrator можно через /aks или явный запрос «используй AKS».",
+      "Переход в orchestrator: /aks или «используй AKS».",
     ],
   },
   {
     id: "strategist",
     tone: "violet",
-    title: "Стратег (strategist)",
-    summary: "Определяет направление продукта: ценность, стратегии, планы, циклы разработки и решения, затем делегирует декомпозицию и исполнение worker-диалогам.",
+    tagline: "направление и стратегия",
+    readOnly: true,
     points: [
-      "Фокус: направление продукта, ценность, дифференциация, измеримые цели, метрики и guardrails.",
-      "Инструменты стратегии: aks_strategy, aks_plan, aks_cycle, aks_decision; открытые blocking-решения блокируют старт и разблокировку задач.",
-      "Может использовать задачи и worker-диалоги (aks_spawn_worker: planner, test-writer, implementer, verifier, researcher), чтобы проверить и реализовать выбранное направление.",
-      "Код read-only: изменения и прогоны доказательств выполняют worker-диалоги в Plan mode.",
-      "Отличие от orchestrator: strategist отвечает на вопрос «зачем и что делать» и ведёт циклы стратегии; orchestrator отвечает на вопрос «как выполнить конкретную задачу».",
+      "Ценность, стратегии, планы, циклы, метрики и guardrails: aks_strategy, aks_plan, aks_cycle, aks_decision.",
+      "Blocking-решения блокируют старт и разблокировку задач.",
+      "Может запускать worker-диалоги для декомпозиции и проверки направления.",
+      "Отличие от orchestrator: определяет «зачем и что делать», а не исполняет конкретные задачи.",
     ],
   },
   {
     id: "orchestrator",
     tone: "success",
-    title: "Оркестратор (orchestrator)",
-    summary: "Ведёт исполнение конкретных задач AKS: уточняет DoR, декомпозирует, назначает роли, запускает worker-диалоги, проверяет доказательства и закрывает задачи.",
+    tagline: "цикл задач и worker-диалоги",
+    readOnly: true,
     points: [
-      "Фокус: операционный цикл задач — aks_project_status, aks_task_start, aks_task_set_dor, aks_task_assign, aks_spawn_worker, aks_worker_wait/output/send/list, aks_task_done и aks_retro.",
-      "Сам не пишет код и не запускает команды: работу выполняют роли test-writer → implementer → verifier, при необходимости planner и researcher.",
-      "Проверяет, что доказательства относятся к текущей ревизии, и закрывает задачу только после прохождения гейтов TDD/DoR/DoD.",
-      "Код read-only: работает в Plan mode; для выбора направления и стратегии использует режим strategist.",
-      "Отличие от strategist: orchestrator исполняет и закрывает задачи в рамках уже выбранного направления, а не определяет продуктовую стратегию.",
+      "DoR, роли, worker-диалоги и закрытие задач: aks_project_status, aks_task_start, aks_task_set_dor, aks_task_assign, aks_spawn_worker, aks_worker_*, aks_task_done, aks_retro.",
+      "Сам не пишет код и не запускает команды — делегирует ролям.",
+      "Проверяет доказательства на текущей ревизии и закрывает только после гейтов TDD/DoR/DoD.",
+      "Отличие от strategist: исполняет задачи в выбранном направлении, а не задаёт продуктовую стратегию.",
     ],
   },
   {
     id: "worker",
     tone: "warn",
-    title: "Worker (worker)",
-    summary: "Дочерний диалог, которого orchestrator запускает через aks_spawn_worker или который открыт в режиме worker. Получает только инструменты и обязанности своей роли, без оркестрации.",
+    tagline: "дочерний диалог с ролью",
     points: [
-      "Получает aksTaskId из метаданных и работает только с назначенной задачей; доказательства и вердикт оформляет только разрешёнными роли инструментами.",
-      "Не запускает других worker-диалогов, субагентов и фоновые процессы; в конце отчитывается оркестратору.",
-      "Роль по умолчанию — implementer; роль можно выбрать в панели AKS в composer.",
+      "Запускается оркестратором через aks_spawn_worker или открывается в режиме worker.",
+      "Работает только с назначенной задачей из aksTaskId; без оркестрации, субагентов и фоновых процессов.",
+      "Роль по умолчанию — implementer.",
     ],
     roles: [
-      { id: "planner", title: "Планировщик (planner)", summary: "Превращает стратегию в исполнимый план и граф задач, заполняет DoR и план тестов. Код read-only." },
-      { id: "test-writer", title: "Автор тестов (test-writer)", summary: "Пишет только падающий RED-тест и фиксирует реальный RED-прогон через aks_task_run. Production-код не меняет." },
-      { id: "implementer", title: "Исполнитель (implementer)", summary: "Делает минимальное изменение под GREEN, записывает реальные прогоны тестов и проверок, метрики и отчёт Reports/<ID>.md." },
-      { id: "verifier", title: "Проверяющий (verifier)", summary: "Независимо проверяет задачу на той же ревизии и выносит вердикт через aks_task_verify. Код и память read-only, задачу не закрывает." },
-      { id: "researcher", title: "Исследователь (researcher)", summary: "Read-only исследование проекта: возвращает проверенные факты, риски и рекомендации оркестратору." },
+      { id: "planner", readOnly: true, summary: "Строит план и граф задач, заполняет DoR и план тестов." },
+      { id: "test-writer", summary: "Пишет падающий RED-тест и фиксирует реальный прогон." },
+      { id: "implementer", summary: "Делает минимальное изменение под GREEN, запускает проверки, ведёт отчёт." },
+      { id: "verifier", readOnly: true, summary: "Независимо проверяет задачу на той же ревизии и выносит вердикт." },
+      { id: "researcher", readOnly: true, summary: "Read-only исследование проекта: факты, риски и рекомендации." },
     ],
   },
 ];
@@ -4005,15 +3994,14 @@ function ModeDefaultPicker({
 function SettingsTab({
   data,
   onSaved,
+  onOpenModes,
 }: {
   data: DashboardData;
   onSaved: () => void;
+  onOpenModes: () => void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const [form, setForm] = useState<PluginSettingsValues>(data.settings);
-  const [modeDefaults, setModeDefaults] = useState<ModeDefaultsMap>(() => (
-    parseModeDefaults(data.settings.modeExecutionDefaults)
-  ));
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -4021,10 +4009,7 @@ function SettingsTab({
   const settingsKey = JSON.stringify(data.settings);
 
   useEffect(() => {
-    if (!dirty) {
-      setForm(data.settings);
-      setModeDefaults(parseModeDefaults(data.settings.modeExecutionDefaults));
-    }
+    if (!dirty) setForm(data.settings);
   }, [settingsKey, dirty, data.settings]);
 
   const save = () => {
@@ -4037,7 +4022,6 @@ function SettingsTab({
       memoryHostId: form.memoryHostId,
       aksHome: form.aksHome,
       autoHealProjects: form.autoHealProjects,
-      modeExecutionDefaults: serializeModeDefaults(modeDefaults),
     }).then(() => {
       setDirty(false);
       setMessage("Настройки сохранены, активация перепроверена");
@@ -4149,7 +4133,6 @@ function SettingsTab({
               onClick={() => {
                 setDirty(false);
                 setForm(data.settings);
-                setModeDefaults(parseModeDefaults(data.settings.modeExecutionDefaults));
                 setError(null);
                 setMessage(null);
               }}
@@ -4162,33 +4145,15 @@ function SettingsTab({
         </div>
       </SectionCard>
 
-      <SectionCard
-        title="Модели по умолчанию для режимов диалога"
-        hint="Провайдер, модель и reasoning из общего каталога BB. Пусто — стандартные настройки BB. Выбор применяется при переключении режима в новом диалоге и для дочерних worker-диалогов."
-      >
-        <div className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/70 bg-background/30">
-          {MODE_DEFAULT_ROWS.map((mode) => (
-            <SettingRow key={mode.id} label={mode.label} hint={mode.hint}>
-              <div className="flex min-w-0 flex-col gap-2 sm:items-end" data-aks-mode-default={mode.id}>
-                <ModeDefaultPicker
-                  mode={mode.id}
-                  value={modeDefaults[mode.id]}
-                  onChange={(value) => {
-                    setDirty(true);
-                    setModeDefaults({ ...modeDefaults, [mode.id]: value });
-                  }}
-                  onClear={() => {
-                    setDirty(true);
-                    const next = { ...modeDefaults };
-                    delete next[mode.id];
-                    setModeDefaults(next);
-                  }}
-                />
-              </div>
-            </SettingRow>
-          ))}
-        </div>
-      </SectionCard>
+      <div className="-mt-1 flex justify-end">
+        <button
+          type="button"
+          onClick={onOpenModes}
+          className="text-xs font-medium text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:underline"
+        >
+          Настроить модели по умолчанию для режимов диалога
+        </button>
+      </div>
 
       <SemanticSettings />
 
@@ -4219,6 +4184,7 @@ function ModesTab({
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [openMode, setOpenMode] = useState<AksThreadMode | null>(null);
   const settingsKey = data.settings.modeExecutionDefaults;
 
   useEffect(() => {
@@ -4241,66 +4207,82 @@ function ModesTab({
   };
 
   return (
-    <div className="space-y-4">
-      <SectionCard
-        title="Как выбрать режим"
-        hint="Режим диалога выбирается в панели AKS в composer и определяет инструкции агента и доступные инструменты."
-      >
-        <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
-          <li>Read-only режимы и роли (strategist, orchestrator, planner, verifier, researcher) требуют Plan mode провайдера: код и файлы меняются только в ролях test-writer и implementer.</li>
-          <li>Оркестратор и стратег не выполняют пользовательские действия сами — они превращают запрос в задачи и делегируют работу worker-диалогам.</li>
-          <li>Новый диалог стартует в режиме off; выбранный режим можно сменить в панели AKS в composer.</li>
-          <li>Модель по умолчанию для каждого режима можно выбрать прямо в его карточке ниже: провайдер, модель и reasoning берутся из общего каталога BB.</li>
-        </ul>
-        {message ? <p role="status" className="mt-2 text-xs text-emerald-600 dark:text-emerald-400">{message}</p> : null}
-        {error ? <p role="alert" className="mt-2 text-xs text-destructive">{error}</p> : null}
-      </SectionCard>
-      {THREAD_MODE_HELP.map((mode) => (
-        <SectionCard
-          key={mode.id}
-          title={mode.title}
-          hint={mode.summary}
-          actions={<Badge tone={mode.tone}>{mode.id}</Badge>}
-        >
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/60 bg-background/30 px-3 py-2">
-            <div className="min-w-0">
-              <div className="text-xs font-medium">Модель по умолчанию</div>
-              <div className="text-[11px] text-muted-foreground">
-                Провайдер, модель и reasoning из общего каталога BB; пусто — стандартные настройки BB.
-              </div>
-            </div>
-            <div className="flex min-w-0 flex-col gap-1.5 sm:items-end" data-aks-mode-default={mode.id}>
-              <ModeDefaultPicker
-                mode={mode.id}
-                value={modeDefaults[mode.id]}
-                onChange={(value) => persist({ ...modeDefaults, [mode.id]: value })}
-                onClear={() => {
-                  const next = { ...modeDefaults };
-                  delete next[mode.id];
-                  persist(next);
-                }}
-              />
-              {saving ? <span className="text-[11px] text-muted-foreground">Сохранение…</span> : null}
-            </div>
-          </div>
-          <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
-            {mode.points.map((point) => <li key={point}>{point}</li>)}
-          </ul>
-          {mode.roles ? (
-            <div className="mt-3 grid gap-2 md:grid-cols-2">
-              {mode.roles.map((role) => (
-                <div key={role.id} className="rounded-lg border border-border/70 bg-background/30 p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-sm font-medium">{role.title}</span>
-                    <Badge tone="neutral">{role.id}</Badge>
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+        <span className="text-xs text-muted-foreground">
+          Нажмите на режим, чтобы раскрыть детали. Модели сохраняются сразу.
+        </span>
+        {saving ? <span className="text-xs text-muted-foreground">Сохранение…</span> : null}
+        {message ? <span role="status" className="text-xs text-emerald-600 dark:text-emerald-400">{message}</span> : null}
+        {error ? <span role="alert" className="text-xs text-destructive">{error}</span> : null}
+      </div>
+      <div className="overflow-hidden rounded-xl border border-border/80 bg-card/50">
+        {THREAD_MODE_HELP.map((mode, index) => {
+          const open = openMode === mode.id;
+          const detailsId = `aks-mode-details-${mode.id}`;
+          return (
+            <div key={mode.id} className={cn(index > 0 && "border-t border-border/60")}>
+              <div className="flex flex-wrap items-center gap-3 px-3 py-2.5 sm:px-4">
+                <button
+                  type="button"
+                  aria-expanded={open}
+                  aria-controls={detailsId}
+                  aria-label={`${open ? "Свернуть" : "Подробнее"} о режиме ${mode.id}`}
+                  onClick={() => setOpenMode(open ? null : mode.id)}
+                  className="flex min-w-0 flex-1 items-center gap-2 rounded-md text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+                >
+                  <Icon
+                    name={open ? "ChevronDown" : "ChevronRight"}
+                    className="size-4 shrink-0 text-muted-foreground"
+                    aria-hidden
+                  />
+                  <span className="font-mono text-sm font-semibold">{mode.id}</span>
+                  {mode.readOnly ? <Badge tone="warn">read-only</Badge> : null}
+                  <span className="min-w-0 truncate text-xs text-muted-foreground">{mode.tagline}</span>
+                </button>
+                <div
+                  data-aks-mode-default={mode.id}
+                  className="flex min-w-0 flex-1 flex-wrap items-center gap-2 rounded-lg border border-primary/40 bg-primary/10 px-2.5 py-1.5 sm:flex-none sm:justify-end"
+                >
+                  <Icon name="Sparkles" className="size-3.5 shrink-0 text-primary" aria-hidden />
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:justify-end">
+                    <ModeDefaultPicker
+                      mode={mode.id}
+                      value={modeDefaults[mode.id]}
+                      onChange={(value) => persist({ ...modeDefaults, [mode.id]: value })}
+                      onClear={() => {
+                        const next = { ...modeDefaults };
+                        delete next[mode.id];
+                        persist(next);
+                      }}
+                    />
                   </div>
-                  <p className="mt-1 text-xs leading-snug text-muted-foreground">{role.summary}</p>
                 </div>
-              ))}
+              </div>
+              {open ? (
+                <div id={detailsId} className="border-t border-border/50 bg-muted/20 px-4 pb-3 pl-9 pt-2.5">
+                  <ul className="list-disc space-y-1 pl-4 text-xs leading-relaxed text-muted-foreground">
+                    {mode.points.map((point) => <li key={point}>{point}</li>)}
+                  </ul>
+                  {mode.roles ? (
+                    <div className="mt-2.5 grid gap-1.5 md:grid-cols-2">
+                      {mode.roles.map((role) => (
+                        <div key={role.id} className="rounded-md border border-border/60 bg-background/40 px-2.5 py-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-[11px] font-semibold">{role.id}</span>
+                            {role.readOnly ? <Badge tone="warn">read-only</Badge> : null}
+                          </div>
+                          <p className="mt-0.5 text-[11px] leading-snug text-muted-foreground">{role.summary}</p>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
-          ) : null}
-        </SectionCard>
-      ))}
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -4500,7 +4482,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
                   {tab === "cloud" && "Живой граф памяти, задач, решений и стратегий: связи, фильтры по проектам и показатели"}
                   {tab === "skills" && "Реестр навыков AKS и их состояние"}
                   {tab === "context" && "Сколько контекста добавляется агенту и лимиты выборки"}
-                  {tab === "modes" && "Справка по режимам диалога: чем отличаются off, strategist, orchestrator и worker"}
+                  {tab === "modes" && "Режимы, права и модели по умолчанию"}
                   {tab === "settings" && "Живые настройки узла памяти и диагностика"}
                 </p>
               </div>
@@ -4532,6 +4514,7 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
                 <SettingsTab
                   data={data}
                   onSaved={() => { void load({ silent: true }); }}
+                  onOpenModes={() => setTab("modes")}
                 />
               ) : null}
             </main>
