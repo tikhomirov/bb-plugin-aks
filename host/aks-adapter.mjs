@@ -45,7 +45,7 @@ import {
   writeSecrets,
 } from './src/aks/integrations/config.mjs';
 import { KNOWN_PROVIDERS } from './src/aks/integrations/adapter.mjs';
-import { verifyTrackerAccount } from './src/aks/integrations/registry.mjs';
+import { readTrackerCloudObject, verifyTrackerAccount } from './src/aks/integrations/registry.mjs';
 import { runQueuedTrackerSyncJob, runQueuedTrackerSyncJobs } from './src/aks/integrations/sync.mjs';
 
 // Host-side worker role policy. BB thread metadata is trusted host context;
@@ -2591,6 +2591,13 @@ async function handleTrackerOperation(request) {
       return handleTrackerAccountAdd(db, input, request, p);
     case 'tracker_test':
       return await handleTrackerTest(db, input, request, p);
+    case 'tracker_cloud_read': {
+      if (request.role && request.role !== 'human') throw new Error('Role is not allowed to read Cloud records directly');
+      const id = String(input.accountId ?? '').trim();
+      const account = getTrackerAccount(db, id);
+      if (!account) throw new Error(`Tracker account not found: ${id}`);
+      return await readTrackerCloudObject(account, input.reference, { p });
+    }
     case 'numbering_get':
       return handleNumberingGet(db, input, request);
     case 'numbering_set':
@@ -2844,6 +2851,12 @@ try {
         break;
       case 'plan_get':
         result = store.planGet(context, input);
+        break;
+      case 'cycle_budget_set':
+        if ((request.role && request.role !== 'human') || request.agentId || request.threadId) {
+          throw new Error('Only a human can change the cycle budget');
+        }
+        result = store.cycleBudgetSet({ ...context, role: 'human' }, input);
         break;
       case 'cycle_start':
         result = store.cycleStart(context, input);

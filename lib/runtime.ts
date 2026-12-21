@@ -76,6 +76,7 @@ export interface KnowledgeRequest {
     | "plan_create"
     | "plan_list"
     | "plan_get"
+    | "cycle_budget_set"
     | "cycle_start"
     | "cycle_close"
     | "cycle_list"
@@ -92,6 +93,7 @@ export interface KnowledgeRequest {
     | "tracker_bind"
     | "tracker_account_add"
     | "tracker_test"
+    | "tracker_cloud_read"
     | "tracker_sync_worker"
     | "numbering_get"
     | "numbering_set";

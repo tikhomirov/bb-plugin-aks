@@ -295,6 +295,65 @@ describe("AKS Memory page", () => {
     }
   });
 
+  it("loads and saves model overrides in only the selected project's scope", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const getScope = vi.fn(async () => ({ overrides: {}, defaults: {
+      orchestrator: { providerId: "codex", model: "fixture-global" },
+    } }));
+    const save = vi.fn(async (input: { defaults: Record<string, unknown> }) => ({
+      ok: true, defaults: input.defaults,
+    }));
+    const slot = renderSlot(loaded.navPanels[0]!, { subPath: "", experimental_search: "?tab=modes" }, {
+      rpc: { dashboard: () => base, aks_mode_defaults_project: getScope, aks_mode_defaults_update: save },
+      context: { projectId: null, threadId: null }, realtimeConnectionState: "connected",
+    });
+    try {
+      const selector = await slot.findByRole("combobox", { name: "Область настроек моделей" });
+      fireEvent.change(selector, { target: { value: "proj_demo" } });
+      await vi.waitFor(() => expect(getScope).toHaveBeenCalledWith({ projectId: "proj_demo" }));
+      await slot.findByText(/Наследуется: fixture-global/);
+      fireEvent.click(slot.getByRole("button", { name: "Выбрать модель для режима orchestrator" }));
+      const row = slot.container.querySelector('[data-aks-mode-default="orchestrator"]') as HTMLElement;
+      fireEvent.change(within(row).getByLabelText("Provider ID"), { target: { value: "claude" } });
+      fireEvent.change(within(row).getByLabelText("Model"), { target: { value: "fixture-project" } });
+      fireEvent.click(within(row).getByRole("button", { name: "Apply execution selection" }));
+      await vi.waitFor(() => expect(save).toHaveBeenCalledWith({
+        projectId: "proj_demo",
+        defaults: { orchestrator: expect.objectContaining({ providerId: "claude", model: "fixture-project" }) },
+      }));
+      await slot.findByText("Модели по умолчанию сохранены для проекта");
+    } finally { slot.lifecycle.unmount(); }
+  });
+
+  it("saves a dedicated verifier model without replacing the worker default", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    base.modeDefaults = { worker: { providerId: "claude", model: "fixture-worker", reasoningLevel: "medium" } };
+    const update = vi.fn(async (input: { defaults: Record<string, unknown> }) => ({
+      ok: true, defaults: input.defaults,
+    }));
+    const slot = renderSlot(loaded.navPanels[0]!, { subPath: "", experimental_search: "?tab=modes" }, {
+      rpc: { dashboard: () => base, aks_mode_defaults_update: update },
+      context: { projectId: null, threadId: null }, realtimeConnectionState: "connected",
+    });
+    try {
+      fireEvent.click(await slot.findByRole("button", { name: "Подробнее о режиме worker" }));
+      fireEvent.click(slot.getByRole("button", { name: "Выбрать модель для роли verifier" }));
+      const row = slot.container.querySelector('[data-aks-role-default="verifier"]') as HTMLElement;
+      fireEvent.change(within(row).getByLabelText("Provider ID"), { target: { value: "codex" } });
+      fireEvent.change(within(row).getByLabelText("Model"), { target: { value: "fixture-review" } });
+      fireEvent.click(within(row).getByRole("button", { name: "Apply execution selection" }));
+      await vi.waitFor(() => expect(update).toHaveBeenCalledWith({
+        defaults: {
+          worker: expect.objectContaining({ providerId: "claude", model: "fixture-worker" }),
+          "worker:verifier": expect.objectContaining({ providerId: "codex", model: "fixture-review" }),
+        },
+      }));
+      await slot.findByText("Модели по умолчанию сохранены");
+    } finally { slot.lifecycle.unmount(); }
+  });
+
   it("renders collapsed thread modes with optional Plan mode and saves a default model from the row", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const base = dashboard();
@@ -421,6 +480,16 @@ describe("AKS Memory page", () => {
       await slot.findByText("Cycle improves quality");
       await slot.findByText("Choose storage");
       expect(slot.getByText(/blocking-решения/)).toBeTruthy();
+
+      fireEvent.click(slot.getByRole("button", { name: "Лимит циклов" }));
+      fireEvent.change(slot.getByLabelText("Задача для лимита циклов"), { target: { value: "DEM-1" } });
+      fireEvent.change(slot.getByLabelText("Максимум циклов задачи"), { target: { value: "3" } });
+      fireEvent.click(slot.getByRole("button", { name: "Сохранить лимит" }));
+      await vi.waitFor(() => expect(planningAction).toHaveBeenCalledWith({
+        projectId: "proj_demo", action: "cycle_budget_set", input: { taskId: "DEM-1", maxCycles: 3 },
+      }));
+      await slot.findByText("Сохранено");
+
 
       fireEvent.click(slot.getByRole("button", { name: "Новая стратегия" }));
       fireEvent.change(slot.getByLabelText("Название стратегии"), { target: { value: "New direction" } });
@@ -1362,7 +1431,8 @@ describe("AKS Memory page", () => {
       await slot.findByRole("button", { name: "orchestrator" });
       expect(slot.composer.draft.text).toBe("/plan Привет");
 
-      fireEvent.click(slot.getByRole("button", { name: "worker" }));
+      fireEvent.click(slot.getByRole("button", { name: /^Роль worker/ }));
+      fireEvent.click(slot.getByRole("menuitemradio", { name: "implementer" }));
       await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
         threadId: "thr_plan_ui",
         mode: "worker",
@@ -1448,7 +1518,7 @@ describe("AKS Memory page", () => {
       rpc: { aks_thread_state: threadState },
     });
     try {
-      await slot.findByRole("button", { name: /AKS: worker · planner/ });
+      await slot.findByRole("button", { name: /AKS: worker, роль planner/ });
       await vi.waitFor(() => expect(slot.composer.draft.text).toBe("/plan Привет"));
       expect(slot.composer.draft.mentions).toEqual([
         expect.objectContaining({ kind: "command", name: "plan", from: 0, to: 5 }),
@@ -1482,7 +1552,7 @@ describe("AKS Memory page", () => {
       },
     });
     try {
-      await openCodeSlot.findByRole("button", { name: /AKS: worker · planner/ });
+      await openCodeSlot.findByRole("button", { name: /AKS: worker, роль planner/ });
       await vi.waitFor(() => expect(openCodeSlot.composer.draft.text).toBe("/plan Привет"));
       expect(openCodeSlot.composer.draft.mentions).toEqual([
         expect.objectContaining({ kind: "command", name: "plan", from: 0, to: 5 }),

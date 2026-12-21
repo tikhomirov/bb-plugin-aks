@@ -1443,8 +1443,8 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     expect(String(started)).toContain("WSP-1");
     await ctx.harness.behavior.callAgentTool("aks_task_report", { taskId: "WSP-1" }, context);
 
-    expect(await readFile(join(worktree, "Reports", "WSP-1.md"), "utf8")).toContain("# WSP-1");
-    await expect(readFile(join(checkout, "Reports", "WSP-1.md"), "utf8")).rejects.toThrow();
+    expect(await readFile(join(worktree, ".ai", "reports", "WSP-1.md"), "utf8")).toContain("# WSP-1");
+    await expect(readFile(join(checkout, ".ai", "reports", "WSP-1.md"), "utf8")).rejects.toThrow();
     expect(bindingFor(ctx.root, "proj_ws")?.project_id).toBe("p_ws");
   });
 
@@ -1744,8 +1744,8 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
       { taskId },
       context,
     );
-    expect(String(report)).toContain("Reports/LIF-1.md");
-    const reportFile = join(workspace, "Reports", "LIF-1.md");
+    expect(String(report)).toContain(".ai/reports/LIF-1.md");
+    const reportFile = join(workspace, ".ai", "reports", "LIF-1.md");
     expect(await readFile(reportFile, "utf8")).toContain("# LIF-1");
     await writeFile(reportFile, [
       "# LIF-1. Lifecycle task",
@@ -3240,6 +3240,40 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(assignCalls).toHaveLength(1);
   });
 
+  it("reports an interrupted assigned worker on retry, reusing its ID without replaying work", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-interrupted-worker-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    let status = "idle";
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_orch", name: "Orchestrate BB", sources: [{ path: workspace }] }],
+      threadEnvironmentId: "env_orch",
+      threads: { get: async ({ threadId }) => ({
+        id: threadId, projectId: "proj_orch", environmentId: "env_orch",
+        parentThreadId: threadId === "thr_worker_1" ? "thr_orch" : null,
+        status: threadId === "thr_worker_1" ? status : "idle",
+      }) },
+    });
+    ctx.setThreadMode("thr_orch", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_orch", name: "Orchestrate", path: workspace, code: "ORC" });
+    const context = { projectId: "proj_orch", threadId: "thr_orch" };
+    await ctx.harness.behavior.callAgentTool("aks_task_start", {
+      description: "Interrupted worker recovery", kind: "docs", role: "orchestrator", operationId: "interrupted-start",
+    }, context);
+    const input = { taskId: "ORC-1", role: "implementer", attemptId: "interrupted-attempt" };
+    const first = JSON.parse(String(await ctx.harness.behavior.callAgentTool("aks_spawn_worker", input, context)));
+    expect(first.threadId).toBe("thr_worker_1");
+    status = "error";
+    const retry = JSON.parse(String(await ctx.harness.behavior.callAgentTool("aks_spawn_worker", input, context)));
+    expect(retry).toMatchObject({
+      threadId: first.threadId, recoveredExisting: true, workerStatus: "error", resumeRequired: true,
+    });
+    expect(retry.nextAction).toMatch(/inspect.*same worker/i);
+    expect(ctx.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(1);
+    expect(ctx.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(0);
+  });
+
   it("restores an in-flight spawn attempt from storage after a server restart", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-spawn-restart-"));
     cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
@@ -3509,6 +3543,94 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       attemptId: "attempt-kv-invalid-1",
     });
     expect(spawnCount).toBe(1);
+  });
+
+  it("isolates project model overrides and restores inherited defaults on clear", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-project-mode-defaults-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const first = await createWorkspace(tempRoot, "first");
+    const second = await createWorkspace(tempRoot, "second");
+    const ctx = await setup({
+      bbProjects: [
+        { id: "proj_first", name: "First", sources: [{ path: first }] },
+        { id: "proj_second", name: "Second", sources: [{ path: second }] },
+      ],
+    });
+    const global = {
+      worker: { providerId: "claude", model: "sonnet" },
+      orchestrator: { providerId: "codex", model: "gpt-5" },
+    };
+    const custom = { worker: { providerId: "codex", model: "gpt-5-mini" } };
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    await ctx.harness.behavior.callRpc("aks_mode_defaults_update", { defaults: global });
+    expect(await ctx.harness.behavior.callRpc("aks_mode_defaults_update", {
+      projectId: "proj_first", defaults: custom,
+    })).toEqual({ ok: true, defaults: custom });
+    expect(await ctx.harness.behavior.callRpc("aks_mode_defaults_project", {
+      projectId: "proj_first",
+    })).toMatchObject({ overrides: custom, defaults: { ...global, ...custom } });
+    expect(await ctx.harness.behavior.callRpc("aks_mode_defaults_project", {
+      projectId: "proj_second",
+    })).toMatchObject({ overrides: {}, defaults: global });
+    expect(await ctx.harness.behavior.callRpc("project_state", {
+      projectId: "proj_first",
+    })).toMatchObject({ modeDefaults: { ...global, ...custom } });
+    expect(await ctx.harness.behavior.callRpc("project_state", {
+      projectId: "proj_second",
+    })).toMatchObject({ modeDefaults: global });
+    expect(await ctx.harness.behavior.callRpc("dashboard", null)).toMatchObject({ modeDefaults: global });
+    await ctx.harness.behavior.callRpc("aks_mode_defaults_update", { projectId: "proj_first", defaults: {} });
+    expect(await ctx.harness.behavior.callRpc("aks_mode_defaults_project", {
+      projectId: "proj_first",
+    })).toMatchObject({ overrides: {}, defaults: global });
+  });
+
+  it("uses project and role model priority and passes the selected pair to BB spawn", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-role-mode-defaults-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_roles", name: "Roles BB", sources: [{ path: workspace }] }],
+      threadEnvironmentId: "env_roles",
+    });
+    ctx.setThreadMode("thr_roles", "orchestrator");
+    const context = { projectId: "proj_roles", threadId: "thr_roles" };
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    await ctx.harness.behavior.callRpc("aks_mode_defaults_update", { defaults: {
+      worker: { providerId: "claude", model: "fixture-global" },
+      "worker:verifier": { providerId: "codex", model: "fixture-global-review" },
+    } });
+    await ctx.harness.behavior.callRpc("aks_mode_defaults_update", { projectId: "proj_roles", defaults: {
+      worker: { providerId: "claude", model: "fixture-project" },
+      "worker:implementer": { providerId: "codex", model: "fixture-project-build" },
+    } });
+    insertProject(ctx.root, { id: "p_roles", name: "Roles", path: workspace, code: "ROL" });
+    await ctx.harness.behavior.callAgentTool("aks_task_start", {
+      description: "Synthetic role choices", kind: "docs", role: "orchestrator", operationId: "role-model-task",
+    }, context);
+    async function spawn(role: "implementer" | "verifier" | "planner", attemptId: string) {
+      return JSON.parse(String(await ctx.harness.behavior.callAgentTool("aks_spawn_worker", {
+        ...(role === "planner" ? {} : { taskId: "ROL-1" }), role, attemptId,
+      }, context)));
+    }
+    expect(await spawn("implementer", "role-build")).toMatchObject({
+      providerId: "codex", model: "fixture-project-build", executionProfile: "project-role",
+    });
+    expect(await spawn("verifier", "role-review")).toMatchObject({
+      providerId: "claude", model: "fixture-project", executionProfile: "project-mode", readOnlyCode: true,
+    });
+    let calls = ctx.harness.inspection.sdk.callsTo("threads.spawn");
+    expect(calls[0]![0]).toMatchObject({ providerId: "codex", model: "fixture-project-build" });
+    expect(calls[1]![0]).toMatchObject({ providerId: "claude", model: "fixture-project" });
+    const project = await ctx.harness.behavior.callRpc("project_state", { projectId: "proj_roles" }) as Record<string, any>;
+    expect(project.modeDefaults["worker:verifier"]).toEqual({ providerId: "claude", model: "fixture-project" });
+    ctx.setThreadMode("thr_roles", "orchestrator", { aksWorkerExecution: { providerId: "codex" } });
+    expect(await spawn("planner", "role-explicit-provider")).toMatchObject({
+      providerId: "codex", model: null, executionProfile: "thread",
+    });
+    calls = ctx.harness.inspection.sdk.callsTo("threads.spawn");
+    expect(calls[2]![0]).toMatchObject({ providerId: "codex" });
+    expect((calls[2]![0] as Record<string, unknown>).model).toBeUndefined();
   });
 
   it("applies configured default provider/model per mode to spawned worker threads and project state", async () => {

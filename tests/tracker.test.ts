@@ -202,6 +202,53 @@ function jobRow(config: Config, jobId: number) {
 }
 
 describe("vendored AKS tracker runtime", () => {
+  it("reads only a selected Atlassian Cloud issue or published page from the host runtime", async () => {
+    const config = await fixture();
+    const cloud = "12345678-1234-1234-1234-123456789012";
+    const fakeToken = "fixture-cloud-token-only";
+    const preload = join(config.runtimeDir, "..", "cloud-fetch.mjs");
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(preload, `
+      import assert from "node:assert/strict";
+      globalThis.fetch = async (url, opts) => {
+        assert.equal(opts.method, "GET");
+        assert.equal(opts.redirect, "error");
+        assert.equal(opts.headers.authorization, "Basic " + Buffer.from("qa@example.invalid:${fakeToken}").toString("base64"));
+        const root = "https://api.atlassian.com/ex/";
+        if (url === root + "jira/${cloud}/rest/api/3/issue/QA-12?fields=summary,status,description") {
+          return Response.json({ id:"12",key:"QA-12",fields:{summary:"Synthetic Jira item",status:{name:"To Do"}} });
+        }
+        assert.equal(url, root + "confluence/${cloud}/wiki/api/v2/pages/425987?body-format=storage");
+        return Response.json({ id:"425987",title:"Synthetic Confluence page",status:"current",spaceId:"13",version:{number:4} });
+      };
+    `);
+    const previous = process.env.NODE_OPTIONS;
+    process.env.NODE_OPTIONS = "--import=" + pathToFileURL(preload).href;
+    try {
+      for (const [provider, reference, expected] of [
+        ["jira", "QA-12", { key: "QA-12", summary: "Synthetic Jira item" }],
+        ["confluence", "425987", { id: "425987", title: "Synthetic Confluence page" }],
+      ] as const) {
+        const accountId = "qa-" + provider;
+        const setup = await runKnowledge(config, { operation: "tracker_account_add", input: {
+          id: accountId, name: accountId, provider,
+          baseUrl: `https://api.atlassian.com/ex/${provider}/${cloud}`,
+          authKind: "basic", email: "qa@example.invalid", token: fakeToken, confirm: true,
+        } });
+        expect(setup).toMatchObject({ ok: true });
+        const read = await runKnowledge(config, { operation: "tracker_cloud_read", input: { accountId, reference } });
+        expect(read).toMatchObject({ ok: true, provider, item: expected });
+        expect(JSON.stringify(read)).not.toContain(fakeToken);
+        await expect(runKnowledge(config, {
+          operation: "tracker_cloud_read", input: { accountId, reference }, role: "verifier",
+        })).rejects.toThrow(/not allowed/);
+      }
+    } finally {
+      if (previous === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = previous;
+    }
+  });
+
   it("ships a digest-valid core bundle with tracker modules and materializes it", async () => {
     const bundle = coreBundle as { digest: string; files: Record<string, string> };
     const actual = createHash("sha256").update(JSON.stringify(bundle.files)).digest("hex");

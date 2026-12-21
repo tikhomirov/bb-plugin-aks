@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { runKnowledge } from "../lib/runtime";
+import { hostContract } from "../contract";
 
 const dirs: string[] = [];
 async function fixture() {
@@ -14,6 +15,16 @@ async function fixture() {
 afterEach(async () => { await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true }))); });
 
 describe("managed AKS on a clean machine", () => {
+  it("accepts cycle budget and Cloud read on the versioned BB host contract", () => {
+    for (const [operation, input] of [
+      ["cycle_budget_set", { taskId: "QA-1", maxCycles: 3 }],
+      ["tracker_cloud_read", { accountId: "qa-cloud", reference: "QA-1" }],
+    ] as const) {
+      expect(hostContract.knowledge.input.safeParse({ request: { operation, input } }).success).toBe(true);
+    }
+    expect(hostContract.knowledge.input.safeParse({ request: { operation: "not-an-operation" } }).success).toBe(false);
+  });
+
   it("installs without global AKS, reuses data, isolates projects and rejects stale writes", async () => {
     const config = await fixture();
     const call = (operation: string, input = {}, project = "p1") => runKnowledge(config, {
@@ -133,6 +144,29 @@ describe("managed AKS on a clean machine", () => {
     const started = await call("task_start", { description: "Storage task", kind: "docs" }, "orchestrator");
     expect(started.status).toBe("in_progress");
   });
+  it("lets a human set a durable task cycle limit and refuses an additional worker cycle", async () => {
+    const config = await fixture();
+    const workspace = await mkdtemp(join(tmpdir(), "aks-cycle-budget-"));
+    dirs.push(workspace);
+    const base = { serverId: "server", externalProjectId: "budget-project", projectName: "Budget", path: workspace, code: "BUD" };
+    const call = (operation: "task_start" | "cycle_start" | "cycle_close" | "cycle_status" | "cycle_budget_set",
+                  input: Record<string, unknown>, role?: string) =>
+      runKnowledge(config, { ...base, role, operation, input }) as Promise<Record<string, any>>;
+    const task = await call("task_start", { description: "Synthetic cycle budget", kind: "docs" }, "strategist");
+    const taskId = (task.task ?? task).id;
+    const input = { taskId, maxCycles: 2 };
+    await expect(call("cycle_budget_set", input, "strategist")).rejects.toThrow(/not allowed/);
+    expect(await call("cycle_budget_set", input)).toMatchObject({ taskId, maxCycles: 2, used: 0 });
+    for (const [i, kind] of ["implementation", "planning"].entries()) {
+      const { cycle } = await call("cycle_start", { taskId, kind, hypothesis: "Work " + i, baseline: { score: i } }, "strategist");
+      await call("cycle_close", { id: cycle.id, evaluation: { score: i + 1 } }, "strategist");
+    }
+    await expect(call("cycle_start", { taskId, kind: "strategy", hypothesis: "Beyond budget" }, "strategist"))
+      .rejects.toThrow(/budget exhausted/i);
+    expect(await call("cycle_status", { taskId, kind: "strategy" }, "strategist")).toMatchObject({
+      recommended: "stop", budget: { maxCycles: 2, used: 2, remaining: 0 },
+    });
+  }, 30_000);
   it("evaluates lower latency as better and refuses a fourth run in the bundled runtime", async () => {
     const config = await fixture();
     const workspace = await mkdtemp(join(tmpdir(), "aks-cycle-release-"));

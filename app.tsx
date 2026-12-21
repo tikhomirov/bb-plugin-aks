@@ -75,7 +75,14 @@ const TONE_CLASSES: Record<Tone, string> = {
 };
 
 type ModeDefaultValue = ExperimentalProviderModelPickerValue;
-type ModeDefaultsMap = Partial<Record<AksThreadMode, ModeDefaultValue>>;
+type ModeDefaultKey = AksThreadMode | `worker:${WorkerRoleOption}`;
+type ModeDefaultsMap = Partial<Record<ModeDefaultKey, ModeDefaultValue>>;
+
+function workerDefaultKey(role: string | null | undefined): ModeDefaultKey | null {
+  return typeof role === "string" && WORKER_ROLE_OPTIONS.some((value) => value === role)
+    ? `worker:${role as WorkerRoleOption}`
+    : null;
+}
 
 function parseModeDefaults(raw: unknown): ModeDefaultsMap {
   let source: unknown;
@@ -92,7 +99,9 @@ function parseModeDefaults(raw: unknown): ModeDefaultsMap {
   if (!source || typeof source !== "object" || Array.isArray(source)) return {};
   const record = source as Record<string, unknown>;
   const result: ModeDefaultsMap = {};
-  for (const mode of ["off", "strategist", "orchestrator", "worker"] as const) {
+  const keys: ModeDefaultKey[] = ["off", "strategist", "orchestrator", "worker",
+    ...WORKER_ROLE_OPTIONS.map((role): ModeDefaultKey => `worker:${role}`)];
+  for (const mode of keys) {
     const entry = record[mode];
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const value = entry as Record<string, unknown>;
@@ -948,6 +957,7 @@ function TasksTab({
 type PlanningAction =
   | "strategy_create"
   | "plan_create"
+  | "cycle_budget_set"
   | "cycle_start"
   | "cycle_close"
   | "decision_create"
@@ -1010,6 +1020,14 @@ function StrategyTab({
     strategyId: "", title: "", goal: "", scope: "", assumptions: "", risks: "", rollbackPlan: "",
   });
   const [cycleOpen, setCycleOpen] = useState(false);
+  const [budgetOpen, setBudgetOpen] = useState(false);
+  const [budgetForm, setBudgetForm] = useState({ taskId: "", maxCycles: "" });
+  const budgetMax = Number(budgetForm.maxCycles);
+  const budgetValid = Boolean(budgetForm.taskId.trim()) && Number.isInteger(budgetMax) && budgetMax >= 1 && budgetMax <= 1000;
+  useEffect(() => {
+    setBudgetForm({ taskId: "", maxCycles: "" });
+    setBudgetOpen(false);
+  }, [projectId]);
   const [cycleForm, setCycleForm] = useState({
     kind: "implementation", planId: "", strategyId: "", taskId: "",
     hypothesis: "", baseline: "", guardrails: "",
@@ -1387,11 +1405,37 @@ function StrategyTab({
         title="Циклы разработки"
         hint="Гипотеза → baseline → оценка → вердикт и stop-rule"
         actions={(
-          <Button variant="outline" size="sm" onClick={() => setCycleOpen((open) => !open)}>
-            {cycleOpen ? "Скрыть форму" : "Запустить цикл"}
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" onClick={() => setBudgetOpen((open) => !open)}>
+              Лимит циклов
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => setCycleOpen((open) => !open)}>
+              {cycleOpen ? "Скрыть форму" : "Запустить цикл"}
+            </Button>
+          </div>
         )}
       >
+        {budgetOpen ? (
+          <div className="mb-4 space-y-3 rounded-lg border border-border/70 bg-background/40 p-3">
+            <p className="text-xs text-muted-foreground">Общий лимит для задачи действует во всех её планах и типах циклов. Уже начатые циклы тоже считаются.</p>
+            <div className="grid gap-3 md:grid-cols-2">
+              <label className="text-xs font-medium">
+                Задача
+                <Input aria-label="Задача для лимита циклов" className="mt-1" value={budgetForm.taskId}
+                  onChange={(event) => setBudgetForm({ ...budgetForm, taskId: event.target.value })} placeholder="ABC-1" />
+              </label>
+              <label className="text-xs font-medium">
+                Максимум циклов
+                <Input aria-label="Максимум циклов задачи" className="mt-1" type="number" min={1} max={1000} step={1}
+                  value={budgetForm.maxCycles} onChange={(event) => setBudgetForm({ ...budgetForm, maxCycles: event.target.value })} />
+              </label>
+            </div>
+            <Button size="sm" disabled={busy !== null || !budgetValid}
+              onClick={() => act("cycle-budget", "cycle_budget_set", { taskId: budgetForm.taskId.trim(), maxCycles: budgetMax })}>
+              Сохранить лимит
+            </Button>
+          </div>
+        ) : null}
         {cycleOpen ? (
           <div className="mb-4 space-y-3 rounded-lg border border-border/70 bg-background/40 p-3">
             <div className="grid gap-3 md:grid-cols-2">
@@ -3905,7 +3949,7 @@ function ModeDefaultPicker({
   onChange,
   onClear,
 }: {
-  mode: AksThreadMode;
+  mode: ModeDefaultKey;
   value: ModeDefaultValue | undefined;
   onChange: (value: ModeDefaultValue) => void;
   onClear: () => void;
@@ -3948,7 +3992,7 @@ function ModeDefaultPicker({
       <Button
         size="sm"
         variant="outline"
-        aria-label={`Выбрать модель для режима ${mode}`}
+        aria-label={mode.startsWith("worker:") ? `Выбрать модель для роли ${mode.slice(7)}` : `Выбрать модель для режима ${mode}`}
         onClick={() => setEditing(true)}
       >
         Выбрать модель
@@ -4148,25 +4192,51 @@ function ModesTab({
     parseModeDefaults(data.modeDefaults)
   ));
   const [saving, setSaving] = useState(false);
+  const [projectScope, setProjectScope] = useState("");
+  const [loadedScope, setLoadedScope] = useState("");
+  const [scopeLoading, setScopeLoading] = useState(false);
+  const [effectiveDefaults, setEffectiveDefaults] = useState<ModeDefaultsMap>({});
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [openMode, setOpenMode] = useState<AksThreadMode | null>(null);
   const settingsKey = JSON.stringify(data.modeDefaults ?? {});
 
   useEffect(() => {
-    setModeDefaults(parseModeDefaults(data.modeDefaults));
-  }, [settingsKey, data.modeDefaults]);
+    if (!projectScope) setModeDefaults(parseModeDefaults(data.modeDefaults));
+  }, [projectScope, settingsKey, data.modeDefaults]);
+
+  useEffect(() => {
+    if (!projectScope) return;
+    let active = true;
+    rpc.call("aks_mode_defaults_project", { projectId: projectScope }).then((result) => {
+      if (!active) return;
+      setModeDefaults(parseModeDefaults(result.overrides));
+      setEffectiveDefaults(parseModeDefaults(result.defaults));
+      setLoadedScope(projectScope);
+    }, (cause: unknown) => {
+      if (active) setError(cause instanceof Error ? cause.message : String(cause));
+    }).finally(() => { if (active) setScopeLoading(false); });
+    return () => { active = false; };
+  }, [projectScope]);
 
   const persist = (next: ModeDefaultsMap) => {
-    setModeDefaults(next);
+    if (saving || scopeLoading || (projectScope && loadedScope !== projectScope)) return;
     setSaving(true);
     setError(null);
     setMessage(null);
     rpc.call("aks_mode_defaults_update", {
       defaults: next,
-    }).then((result) => {
-      setModeDefaults(parseModeDefaults(result.defaults));
-      setMessage("Модели по умолчанию сохранены");
+      ...(projectScope ? { projectId: projectScope } : {}),
+    }).then(async (result) => {
+      const updated = parseModeDefaults(result.defaults);
+      setModeDefaults(updated);
+      if (projectScope) {
+        try {
+          const scope = await rpc.call("aks_mode_defaults_project", { projectId: projectScope });
+          setEffectiveDefaults(parseModeDefaults(scope.defaults));
+        } catch { setEffectiveDefaults(updated); }
+      }
+      setMessage(projectScope ? "Модели по умолчанию сохранены для проекта" : "Модели по умолчанию сохранены");
       onChanged();
     }, (cause: unknown) => {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -4179,7 +4249,31 @@ function ModesTab({
         <p className="text-xs leading-relaxed text-muted-foreground">
           Режимы задают роль агента и доступные инструменты: strategist выбирает направление и стратегию, orchestrator ведёт задачи AKS и делегирует worker-диалогам, worker выполняет конкретную роль. Модель по умолчанию применяется при выборе режима в новом диалоге и для дочерних worker-диалогов; если она не задана, действуют настройки проекта или раздела и BB.
         </p>
+        <label className="flex flex-wrap items-center gap-2 text-xs">
+          Область настроек моделей
+          <select
+            className="rounded border border-border bg-background px-2 py-1"
+            value={projectScope}
+            disabled={saving}
+            onChange={(event) => {
+              const scope = event.currentTarget.value;
+              setProjectScope(scope);
+              setLoadedScope("");
+              setScopeLoading(Boolean(scope));
+              setModeDefaults(scope ? {} : parseModeDefaults(data.modeDefaults));
+              setEffectiveDefaults({});
+              setError(null);
+              setMessage(null);
+            }}
+          >
+            <option value="">Глобально</option>
+            {data.projects.filter((project) => project.bbProjectId).map((project) => (
+              <option key={project.id} value={project.bbProjectId ?? ""}>{project.name}</option>
+            ))}
+          </select>
+        </label>
         <div className="flex flex-wrap items-center gap-2">
+          {scopeLoading ? <span role="status" className="text-xs text-muted-foreground">Загрузка настроек проекта…</span> : null}
           {saving ? <span className="text-xs text-muted-foreground">Сохранение…</span> : null}
           {message ? <span role="status" className="text-xs text-emerald-600 dark:text-emerald-400">{message}</span> : null}
           {error ? <span role="alert" className="text-xs text-destructive">{error}</span> : null}
@@ -4215,7 +4309,10 @@ function ModesTab({
                 >
                   <Icon name="Sparkles" className="size-3.5 shrink-0 text-primary" aria-hidden />
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:justify-end">
-                    <ModeDefaultPicker
+                    {projectScope && !modeDefaults[mode.id] && effectiveDefaults[mode.id]?.model ? (
+                      <span className="text-xs text-muted-foreground">Наследуется: {effectiveDefaults[mode.id]?.model}</span>
+                    ) : null}
+                    {(!projectScope || loadedScope === projectScope) ? <ModeDefaultPicker
                       mode={mode.id}
                       value={modeDefaults[mode.id]}
                       onChange={(value) => persist({ ...modeDefaults, [mode.id]: value })}
@@ -4224,7 +4321,7 @@ function ModesTab({
                         delete next[mode.id];
                         persist(next);
                       }}
-                    />
+                    /> : null}
                   </div>
                 </div>
               </div>
@@ -4235,15 +4332,36 @@ function ModesTab({
                   </ul>
                   {mode.roles ? (
                     <div className="mt-2.5 grid gap-1.5 md:grid-cols-2">
-                      {mode.roles.map((role) => (
-                        <div key={role.id} className="rounded-md border border-border/60 bg-background/40 px-2.5 py-1.5">
+                      {mode.roles.map((role) => {
+                        const profile = workerDefaultKey(role.id);
+                        const inherited = projectScope
+                          ? (profile ? effectiveDefaults[profile] : undefined) ?? effectiveDefaults.worker
+                          : modeDefaults.worker;
+                        return <div key={role.id} className="rounded-md border border-border/60 bg-background/40 px-2.5 py-1.5">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="font-mono text-[11px] font-semibold">{role.id}</span>
                             {role.readOnly ? <Badge tone="warn">read-only</Badge> : null}
                           </div>
                           <p className="mt-0.5 text-[11px] leading-snug text-muted-foreground">{role.summary}</p>
-                        </div>
-                      ))}
+                          {profile && (!projectScope || loadedScope === projectScope) ? (
+                            <div className="mt-2 flex flex-wrap items-center gap-2" data-aks-role-default={role.id}>
+                              {!modeDefaults[profile] && inherited?.model ? (
+                                <span className="text-xs text-muted-foreground">Наследуется: {inherited.model}</span>
+                              ) : null}
+                              <ModeDefaultPicker
+                                mode={profile}
+                                value={modeDefaults[profile]}
+                                onChange={(value) => persist({ ...modeDefaults, [profile]: value })}
+                                onClear={() => {
+                                  const next = { ...modeDefaults };
+                                  delete next[profile];
+                                  persist(next);
+                                }}
+                              />
+                            </div>
+                          ) : null}
+                        </div>;
+                      })}
                     </div>
                   ) : null}
                 </div>
@@ -4956,11 +5074,12 @@ function AksPanel() {
   const project = state?.project ?? projectState;
   const modeDefaults = parseModeDefaults(project?.modeDefaults);
 
-  const applyModeDefault = async (mode: AksThreadMode) => {
-    const configured = modeDefaults[mode];
+  const applyModeDefault = async (mode: AksThreadMode, role: string | null) => {
+    const profile = mode === "worker" ? workerDefaultKey(role) : null;
+    const configured = (profile ? modeDefaults[profile] : undefined) ?? modeDefaults[mode];
     if (!configured) return;
     const api = composer as unknown as PlanAwareComposer;
-    if (typeof api.setSelection !== "function") return;
+    if (typeof api.setSelection !== "function") throw new Error("эта версия BB не поддерживает выбор модели через composer");
     const selection: Record<string, unknown> = {
       model: configured.model,
       reasoningLevel: configured.reasoningLevel,
@@ -4970,7 +5089,9 @@ function AksPanel() {
       selection.providerId = configured.providerId;
     } else {
       const currentProviderId = api.selection?.providerId;
-      if (!currentProviderId || currentProviderId !== configured.providerId) return;
+      if (!currentProviderId || currentProviderId !== configured.providerId) {
+        throw new Error(`текущий провайдер не совпадает с ${configured.providerId}; выберите провайдер в BB или начните новый диалог`);
+      }
     }
     await api.setSelection(selection);
   };
@@ -5018,7 +5139,7 @@ function AksPanel() {
         const effectiveRole = mode === "worker" ? (workerRole ?? currentRole) : null;
         const needsPlan = modeNeedsPlan(mode, effectiveRole);
         try {
-          await applyModeDefault(mode);
+          await applyModeDefault(mode, effectiveRole);
         } catch (cause) {
           setError(`Режим изменён, но модель по умолчанию не применена: ${errorMessage(cause)}`);
         }

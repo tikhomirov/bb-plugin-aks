@@ -105,7 +105,7 @@ mode/role):
   artifact satisfy gates. `aks_task_record_test` / `aks_task_check` are legacy
   claims and do not satisfy gates.
 - `aks_task_metrics` — record `coveragePercent` and/or `mutationScore`.
-- `aks_task_report` — create/check `Reports/<ID>.md`; fill it with RED/GREEN
+- `aks_task_report` — create/check `.ai/reports/<ID>.md`; fill it with RED/GREEN
   evidence and results before closing.
 - `aks_task_verify` — independent verifier approval/rejection; agents always
   act as `verifier`, never as `human`. A verifier must be a different thread
@@ -200,7 +200,7 @@ direct user request solely because of Plan mode.
    the real GREEN command with `aks_task_run` (`expect: "pass"`), static checks
    with `aks_task_run` (`kind: "check"`), calls `aks_task_metrics` with
    coverage and mutation score, creates the report with `aks_task_report` and
-   fills `Reports/<ID>.md` with RED/GREEN evidence. It must not call verify or
+   fills `.ai/reports/<ID>.md` with RED/GREEN evidence. It must not call verify or
    done.
 8. Spawn a separate **verifier** worker; it independently reads
    `aks_task_get`/`aks_tdd_status`, runs checks, and calls `aks_task_verify`

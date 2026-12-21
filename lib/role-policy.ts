@@ -311,7 +311,7 @@ function instructionsBodyForState(state: ThreadModeState): string {
     ],
     implementer: [
       "Implement the minimal production change in the task working copy that turns the RED test GREEN.",
-      "Record the real GREEN run with aks_task_run kind=\"test\" expect=\"pass\" command=\"<test command>\", metrics with aks_task_metrics, static checks with aks_task_run kind=\"check\" (lint, typecheck, build, security) and the report with aks_task_report. Fill Reports/<ID>.md with RED/GREEN evidence.",
+      "Record the real GREEN run with aks_task_run kind=\"test\" expect=\"pass\" command=\"<test command>\", metrics with aks_task_metrics, static checks with aks_task_run kind=\"check\" (lint, typecheck, build, security) and the report with aks_task_report. Fill .ai/reports/<ID>.md with RED/GREEN evidence.",
       "Do not call aks_task_verify or aks_task_done; an independent verifier and the orchestrator close the task.",
     ],
     verifier: [

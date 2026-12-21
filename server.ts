@@ -623,7 +623,10 @@ type HostDashboard = Omit<
   projects: HostProject[];
 };
 
-const MODE_DEFAULT_KEYS = ["off", "strategist", "orchestrator", "worker"] as const;
+type ModelProfileKey = AksMode | `worker:${WorkerRole}`;
+const MODE_DEFAULT_KEYS: readonly ModelProfileKey[] = [
+  "off", "strategist", "orchestrator", "worker", ...WORKER_ROLES.map((role): ModelProfileKey => `worker:${role}`),
+];
 const MODE_DEFAULTS_STORAGE_KEY = "mode-execution-defaults";
 
 export const projectStateSchema = z.object({
@@ -732,6 +735,7 @@ export const rpcContract = defineRpcContract({
   },
   aks_mode_defaults_update: {
     input: z.object({
+      projectId: z.string().trim().min(1).max(512).optional(),
       defaults: z.record(z.string(), workerExecutionSchema),
     }).strict(),
     output: z.object({
@@ -740,6 +744,13 @@ export const rpcContract = defineRpcContract({
     }),
   },
   modules: { input: moduleRequest, output: moduleResponse },
+  aks_mode_defaults_project: {
+    input: z.object({ projectId: z.string().trim().min(1).max(512) }).strict(),
+    output: z.object({
+      overrides: z.record(z.string(), workerExecutionSchema),
+      defaults: z.record(z.string(), workerExecutionSchema),
+    }),
+  },
   skills_router_update: {
     input: z.object({ enabled: z.boolean() }).strict(),
     output: z.object({
@@ -795,7 +806,7 @@ export const rpcContract = defineRpcContract({
     input: z.object({
       projectId: z.string().trim().min(1).max(512),
       action: z.enum([
-        "strategy_create", "plan_create", "cycle_start", "cycle_close",
+        "strategy_create", "plan_create", "cycle_budget_set", "cycle_start", "cycle_close",
         "decision_create", "decision_resolve", "decision_reopen",
       ]),
       input: z.record(z.string(), z.unknown()),
@@ -957,6 +968,13 @@ export const rpcContract = defineRpcContract({
       limit: z.number().int().min(1).max(500).optional(),
       jql: z.string().max(4000).optional(),
       dryRun: z.boolean().optional(),
+    }).strict(),
+    output: trackerActionResultSchema,
+  },
+  tracker_cloud_read: {
+    input: z.object({
+      accountId: z.string().trim().min(1).max(128),
+      reference: z.string().trim().min(1).max(64),
     }).strict(),
     output: trackerActionResultSchema,
   },
@@ -1311,6 +1329,7 @@ function formatCycleStatus(result: unknown): string {
   return bounded([
     `Recommended: ${String(obj.recommended ?? "iterate")}`,
     `Reason: ${String(obj.reason ?? "—")}`,
+    ...(obj.budget ? [`Task cycle budget: ${String(asRecord(obj.budget).used)}/${String(asRecord(obj.budget).maxCycles)}`] : []),
     `No improvement streak: ${String(obj.no_improvement_streak ?? 0)}/${String(obj.patience ?? 2)} (min delta ${String(obj.min_delta ?? 0.01)})`,
     `Cycles: ${cycles.length}${obj.last_cycle_id ? `, last #${String(obj.last_cycle_id)}` : ""}`,
   ].join("\n"));
@@ -2027,7 +2046,7 @@ export default async function plugin(bb: BbPluginApi) {
     return Object.keys(result).length ? result : null;
   }
 
-  function parseModeExecutionDefaults(raw: unknown): Partial<Record<AksMode, WorkerExecution>> {
+  function parseModeExecutionDefaults(raw: unknown): Partial<Record<ModelProfileKey, WorkerExecution>> {
     let source: unknown = raw;
     if (typeof raw === "string") {
       if (!raw.trim()) return {};
@@ -2039,7 +2058,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (!source || typeof source !== "object" || Array.isArray(source)) return {};
     const record = source as Record<string, unknown>;
-    const result: Partial<Record<AksMode, WorkerExecution>> = {};
+    const result: Partial<Record<ModelProfileKey, WorkerExecution>> = {};
     for (const mode of MODE_DEFAULT_KEYS) {
       const execution = parseExecution(record[mode]);
       if (execution?.providerId && execution.model) result[mode] = execution;
@@ -2047,21 +2066,57 @@ export default async function plugin(bb: BbPluginApi) {
     return result;
   }
 
-  async function modeExecutionDefaults(): Promise<Partial<Record<AksMode, WorkerExecution>>> {
+  function modeDefaultsKey(projectId?: string | null): string {
+    return projectId ? `${MODE_DEFAULTS_STORAGE_KEY}:project:${encodeURIComponent(projectId)}` : MODE_DEFAULTS_STORAGE_KEY;
+  }
+
+  async function readModeExecutionDefaults(projectId?: string | null): Promise<Partial<Record<ModelProfileKey, WorkerExecution>>> {
     try {
-      const stored = await bb.storage.kv.get<unknown>(MODE_DEFAULTS_STORAGE_KEY);
-      return parseModeExecutionDefaults(stored);
+      return parseModeExecutionDefaults(await bb.storage.kv.get<unknown>(modeDefaultsKey(projectId)));
     } catch {
       return {};
     }
   }
 
-  async function saveModeExecutionDefaults(raw: unknown): Promise<Partial<Record<AksMode, WorkerExecution>>> {
+  function mergeModeExecutionDefaults(
+    global: Partial<Record<ModelProfileKey, WorkerExecution>>,
+    scoped: Partial<Record<ModelProfileKey, WorkerExecution>>,
+  ): Partial<Record<ModelProfileKey, WorkerExecution>> {
+    const result = { ...global, ...scoped };
+    // A project-wide worker setting outranks global role-specific defaults.
+    // Publish the same effective role entries the spawn resolver will select.
+    if (scoped.worker) {
+      for (const role of WORKER_ROLES) {
+        const key = `worker:${role}` as const;
+        if (global[key] || scoped[key]) result[key] = scoped[key] ?? scoped.worker;
+      }
+    }
+    return result;
+  }
+
+  async function modeExecutionDefaults(projectId?: string | null): Promise<Partial<Record<ModelProfileKey, WorkerExecution>>> {
+    const global = await readModeExecutionDefaults();
+    return projectId ? mergeModeExecutionDefaults(global, await readModeExecutionDefaults(projectId)) : global;
+  }
+
+  async function workerModelProfile(projectId: string, role: WorkerRole) {
+    const [global, scoped] = await Promise.all([readModeExecutionDefaults(), readModeExecutionDefaults(projectId)]);
+    const key = `worker:${role}` as const;
+    if (scoped[key]) return { value: scoped[key], source: "project-role" };
+    if (scoped.worker) return { value: scoped.worker, source: "project-mode" };
+    if (global[key]) return { value: global[key], source: "global-role" };
+    if (global.worker) return { value: global.worker, source: "global-mode" };
+    return { value: {}, source: "bb-default" };
+  }
+
+  async function saveModeExecutionDefaults(raw: unknown, projectId?: string | null): Promise<Partial<Record<ModelProfileKey, WorkerExecution>>> {
+    if (projectId) await bbProjectContext(projectId);
     const defaults = parseModeExecutionDefaults(raw);
+    const key = modeDefaultsKey(projectId);
     if (Object.keys(defaults).length) {
-      await bb.storage.kv.set(MODE_DEFAULTS_STORAGE_KEY, defaults);
+      await bb.storage.kv.set(key, defaults);
     } else {
-      await bb.storage.kv.delete(MODE_DEFAULTS_STORAGE_KEY);
+      await bb.storage.kv.delete(key);
     }
     return defaults;
   }
@@ -3315,7 +3370,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function buildProjectState(projectId: string, threadId?: string | null, signal?: AbortSignal): Promise<ProjectState> {
-    const modeDefaults = await modeExecutionDefaults();
+    const modeDefaults = await modeExecutionDefaults(projectId);
     let project: ProjectState = { id: projectId, name: projectId, path: null, hostId: null, modeDefaults };
     try {
       const contextProject = await bbProjectContext(projectId);
@@ -3487,11 +3542,16 @@ export default async function plugin(bb: BbPluginApi) {
       };
     },
     aks_mode_defaults_update: async (input) => {
-      const defaults = await saveModeExecutionDefaults(input.defaults);
+      const defaults = await saveModeExecutionDefaults(input.defaults, input.projectId);
       safeRealtimePublish("dashboard-changed", {});
       return { ok: true, defaults };
     },
     modules: manageModules,
+    aks_mode_defaults_project: async (input) => {
+      await bbProjectContext(input.projectId);
+      const overrides = await readModeExecutionDefaults(input.projectId);
+      return { overrides, defaults: mergeModeExecutionDefaults(await modeExecutionDefaults(), overrides) };
+    },
     skills_router_update: async (input) => {
       const next = await settings.experimental_set({ skillsRouterEnabled: input.enabled });
       const report = await globalKnowledge({
@@ -3543,10 +3603,14 @@ export default async function plugin(bb: BbPluginApi) {
     },
     planning_action: async (input, context) => {
       try {
-        await knowledge(
+        const result = await knowledge(
           { operation: input.action, input: input.input },
           { projectId: input.projectId, signal: context?.experimental_signal },
         );
+        if (input.action === "cycle_budget_set") {
+          const budget = asRecord(result);
+          return { ok: true, message: `Лимит сохранён: ${String(budget.taskId)} — ${String(budget.used)}/${String(budget.maxCycles)}, осталось ${String(budget.remaining)}` };
+        }
         const messages: Record<string, string> = {
           strategy_create: "Стратегия создана",
           plan_create: "План создан",
@@ -3822,6 +3886,17 @@ export default async function plugin(bb: BbPluginApi) {
           message: `Синхронизация поставлена в очередь (job #${jobId ?? "—"}); результат появится после обработки${pending}`,
           result,
         };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
+    tracker_cloud_read: async (input, context) => {
+      try {
+        const result = await globalKnowledge(
+          { operation: "tracker_cloud_read", input },
+          context?.experimental_signal,
+        );
+        return { ok: true, message: "Тестовая запись прочитана", result };
       } catch (error) {
         return { ok: false, message: messageOf(error) };
       }
@@ -4929,7 +5004,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   registerAgentTool({
     name: "aks_task_report",
-    description: "Create or check the Reports/<ID>.md report file for an AKS task. Fill it with RED/GREEN evidence and results before closing.",
+    description: "Create or check the .ai/reports/<ID>.md report file for an AKS task. Fill it with RED/GREEN evidence and results before closing.",
     presentation: {
       label: { pending: "Creating AKS report", completed: "Created AKS report" },
     },
@@ -5405,8 +5480,12 @@ export default async function plugin(bb: BbPluginApi) {
       );
       const meta = await readThreadMetadata(ctx.threadId);
       const saved = parseExecution(meta.aksWorkerExecution) ?? {};
-      const configured = (await modeExecutionDefaults()).worker ?? {};
-      const inherited: WorkerExecution = { ...configured, ...saved };
+      const profile = await workerModelProfile(ctx.projectId, input.role);
+      const configured = profile.value;
+      // Changing provider without explicitly choosing a model must not copy
+      // the previous provider's model, reasoning level or service tier.
+      const independent = saved.providerId && saved.providerId !== configured.providerId;
+      const inherited: WorkerExecution = independent ? { ...saved } : { ...configured, ...saved };
       const policy = WORKER_POLICIES[input.role];
       const execution: WorkerExecution & { permissionMode?: string } = {
         providerId: inherited.providerId,
@@ -5442,7 +5521,7 @@ export default async function plugin(bb: BbPluginApi) {
       const duties: Record<WorkerRole, string> = {
         planner: "Turn the strategy into an executable plan and task graph: create a plan with aks_plan (scope, assumptions, risks, rollback), decompose it into small tasks with DoR using aks_task_start/aks_task_set_dor/aks_task_assign, run planning/implementation cycles with aks_cycle and check the stop rule before another cycle. Do not change the strategy and do not close tasks.",
         "test-writer": "Write only the failing RED test in the working copy; never change production code. Record the real RED run with aks_task_run kind=test expect=fail reason=<expected failure text> command=<test command>. Report the test name, command and output path.",
-        implementer: "Implement the minimal change in the working copy that makes the RED test GREEN. Record the real GREEN run with aks_task_run kind=test expect=pass command=<test command>, metrics with aks_task_metrics, checks with aks_task_run kind=check and the report with aks_task_report. Fill Reports/<ID>.md with RED/GREEN evidence. Do not call aks_task_verify or aks_task_done.",
+        implementer: "Implement the minimal change in the working copy that makes the RED test GREEN. Record the real GREEN run with aks_task_run kind=test expect=pass command=<test command>, metrics with aks_task_metrics, checks with aks_task_run kind=check and the report with aks_task_report. Fill .ai/reports/<ID>.md with RED/GREEN evidence. Do not call aks_task_verify or aks_task_done.",
         verifier: "Independently verify the task on the same revision: inspect aks_task_get, aks_tdd_status, the report, the diff and whether runs are current. Call aks_task_verify with fail=true and a note when evidence is missing or stale, otherwise pass. Do not edit code or call aks_task_done. You must be a different thread from the assignee and every run executor. Memory and code are read-only for this role; the only write is aks_task_verify.",
         researcher: "Research the project read-only through aks_project_status, memory and skills. Do not change code, tasks or skills. Return verified facts, risks and recommendations.",
       };
@@ -5497,6 +5576,7 @@ export default async function plugin(bb: BbPluginApi) {
         executionSource: Object.keys(saved).length
           ? "host"
           : Object.keys(configured).length ? "mode-default" : "bb-default",
+        executionProfile: Object.keys(saved).length ? "thread" : profile.source,
         role: input.role,
         taskId,
         parentThreadId: ctx.threadId,
@@ -5559,11 +5639,25 @@ export default async function plugin(bb: BbPluginApi) {
           }
           if (existing.status === "assigned" && existing.threadId) {
             await recheckMessageDispatch();
+            let workerStatus: string | null = null;
+            try {
+              const worker = asRecord(await bb.sdk.threads.get({ threadId: existing.threadId }) as unknown);
+              workerStatus = typeof worker.status === "string" ? worker.status : null;
+            } catch { /* a missing status is not a successful or completed worker */ }
+            const resumeRequired = workerStatus === "error" || workerStatus === "interrupted";
             const result = {
               ...(existing.result ?? buildResult(existing.threadId, existing.title)),
               threadId: existing.threadId,
               attemptId,
               attemptKey,
+              recoveredExisting: true,
+              workerStatus,
+              resumeRequired,
+              ...(resumeRequired ? {
+                nextAction: "Inspect the same worker's last result before sending a resume message. Do not start a duplicate worker or replay side effects.",
+              } : !workerStatus ? {
+                nextAction: "Worker status is unknown; inspect the same worker before deciding what to do next.",
+              } : {}),
             };
             return bounded(JSON.stringify(result, null, 2));
           }

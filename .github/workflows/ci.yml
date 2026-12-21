@@ -1,0 +1,38 @@
+name: BB Plugin AKS CI
+on:
+  pull_request:
+  push:
+    branches: [master, 'rc/**']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.1'
+          cache: npm
+      - name: Read and validate vendored core identity
+        id: vendor
+        run: |
+          sha=$(node -e 'const p=require("./vendor/aks-core.json");if(p.source.repo!=="tikhomirov/aks"|| !/^[0-9a-f]{40}$/.test(p.source.sha)||p.source.apiVersion!==1)process.exit(1);console.log(p.source.sha);')
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+      - name: Check out the exact declared AKS revision
+        uses: actions/checkout@v4
+        with:
+          repository: tikhomirov/aks
+          ref: ${{ steps.vendor.outputs.sha }}
+          path: .ci-aks-core
+          persist-credentials: false
+      - run: npm ci --prefix .ci-aks-core
+      - name: Rebuild and compare the vendored runtime
+        run: |
+          cp vendor/aks-core.json "$RUNNER_TEMP/aks-vendor.json"
+          node scripts/vendor-core.mjs .ci-aks-core
+          cmp "$RUNNER_TEMP/aks-vendor.json" vendor/aks-core.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test

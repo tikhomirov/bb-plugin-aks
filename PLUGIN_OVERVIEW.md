@@ -6,7 +6,7 @@ AKS (Agent Knowledge System) is a local SQLite-based knowledge layer for AI agen
 - **Memory is mixed with history.** Loading entire conversations and files into every prompt is slow and noisy.
 - **Projects and worktrees mix knowledge.** AKS Memory binds BB projects explicitly to AKS projects, sharing knowledge across worktrees and isolating different projects.
 - **There is no task score.** AKS uses Jira-like task IDs `ABC-N` (immutable project code, numbers never reused), reports and configurable quality criteria and pass threshold in `.ai/quality.yml`.
-- **People and agents use the same files.** AKS separates human documentation (`AGENTS.md`, `.ai/`, `Reports/`) from working memory for agents.
+- **People and agents use the same files.** AKS separates human documentation (`AGENTS.md`, `.ai/`, `.ai/reports/`) from working memory for agents.
 - **Memory plugins conflict.** The plugin installs AKS automatically and disables conflicting memory providers safely, with fail-closed writes if a conflict remains.
 - **Different agents lose each other's work.** Memory, skills, tasks and project docs are shared across OpenCode, Claude Code, Codex, Pi and BB providers.
 
