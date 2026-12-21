@@ -20,6 +20,7 @@ async function setup(options: {
   failPrepare?: () => Error | null;
   failKnowledge?: (request: Record<string, any>) => Error | null;
   bbProjects?: unknown[];
+  bbSkills?: Array<{ name: string; description: string }>;
   prompts?: unknown[];
   projects?: {
     promptHistory?: (args: any) => unknown;
@@ -106,6 +107,7 @@ async function setup(options: {
           },
         ],
       },
+      skills: { list: async () => ({ skills: options.bbSkills ?? [] }) },
       plugins: {
         list: async () => ({ plugins }),
         disable,
@@ -745,8 +747,8 @@ describe("AKS agent tools and CLI", () => {
       savingsTokens: expect.any(Number),
     });
     expect(dashboard.skillsRouterStats.managedSkills).toBeGreaterThan(0);
-    expect(dashboard.skillsRouterStats.savingsPercent).toBeGreaterThan(0);
-    expect(dashboard.skillsRouterStats.savingsTokens).toBeGreaterThan(0);
+    expect(dashboard.skillsRouterStats.savingsPercent).toBe(0);
+    expect(dashboard.skillsRouterStats.savingsTokens).toBe(0);
 
     const categories = await ctx.harness.behavior.callAgentTool("aks_skills", { action: "categories" }, context);
     expect(String(categories)).toContain("testing");
@@ -771,6 +773,40 @@ describe("AKS agent tools and CLI", () => {
     expect(disabled.enabled).toBe(false);
     expect(fsSyncExists(join(bbSkills, "skill-router"))).toBe(false);
     expect(fsSyncExists(join(bbSkills, "tdd-protocol"))).toBe(true);
+  });
+
+  it("compares savings against the same large AKS catalog even if BB reports a small filtered list", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-router-stats-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_router_stats", name: "Router stats", sources: [{ path: workspace }] }],
+      bbSkills: [{ name: "third-party", description: "Independent BB skill" }],
+    });
+    const project = "proj_router_stats";
+    ctx.setThreadMode("thr_router_stats", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    await ctx.harness.behavior.callRpc("project_adopt", { projectId: project });
+    const db = new DatabaseSync(join(ctx.root, "aks-home", "data", "aks.db"));
+    try {
+      const insert = db.prepare("INSERT INTO skills(name,path,origin,status,description,category,created_at,updated_at) VALUES(?,?,'agent','active',?,?,0,0)");
+      const categories = ["testing", "backend", "frontend", "documentation", "workflow", "product"];
+      for (let i = 0; i < 56; i++) {
+        const name = "qa-managed-" + i;
+        insert.run(name, join(ctx.root, name, "SKILL.md"),
+          "A synthetic project skill with a moderately sized description to make a comparable catalog using mock data only.",
+          categories[i % categories.length]);
+      }
+    } finally { db.close(); }
+    const result = await ctx.harness.behavior.callRpc("dashboard", null) as Record<string, any>;
+    const n = result.skillsRouterStats;
+    expect(n.managedSkills).toBeGreaterThanOrEqual(56);
+    expect(n.totalSkills).toBe(n.managedSkills + 1);
+    expect(n.baselineTokens).toBe(n.managedTokens);
+    expect(n.savingsTokens).toBeGreaterThan(0);
+    expect(n.savingsPercent).toBe(Math.round(100 * n.savingsTokens / n.managedTokens));
+    expect(n.savingsPercent).toBeGreaterThan(0);
+    expect(n.savingsPercent).toBeLessThanOrEqual(100);
   });
 
   it("exposes the same operations via bb aks CLI with a trusted project context", async () => {

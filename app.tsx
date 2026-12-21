@@ -1912,8 +1912,8 @@ function SkillsTab({
     ? `${routerStats.totalSkills} (AKS: ${routerStats.managedSkills})`
     : `${routerStats.totalSkills}`;
   const routerSavingsText = routerStats.savingsTokens > 0
-    ? `экономия ≈${routerStats.savingsPercent}% (≈${formatNumber(routerStats.savingsTokens)} токенов)`
-    : "экономия появится после добавления активных AKS-навыков";
+    ? `оценка экономии в каталоге AKS ≈${routerStats.savingsPercent}% (≈${formatNumber(routerStats.savingsTokens)} токенов)`
+    : "для этого каталога экономия не ожидается";
 
   return (
     <div className="space-y-4">

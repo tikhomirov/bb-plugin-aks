@@ -165,11 +165,11 @@ function dashboard(overrides: Record<string, unknown> = {}) {
     skillsRouterStats: {
       totalSkills: 125,
       managedSkills: 46,
-      baselineTokens: 6873,
+      baselineTokens: 1990,
       managedTokens: 1990,
       routerOverheadTokens: 794,
-      savingsTokens: 1174,
-      savingsPercent: 17,
+      savingsTokens: 1196,
+      savingsPercent: 60,
       categories: 14,
     },
     context: {
@@ -1035,7 +1035,7 @@ describe("AKS Memory page", () => {
     await slot.findByText("project-check");
     expect(slot.getByText("Умный роутер навыков")).toBeTruthy();
     expect(slot.getByText(/125 \(AKS: 46\)/)).toBeTruthy();
-    expect(slot.getByText(/экономия ≈17%/)).toBeTruthy();
+    expect(slot.getByText(/оценка экономии в каталоге AKS ≈60%/)).toBeTruthy();
     expect(slot.getByText("project")).toBeTruthy();
     expect(slot.getAllByText("Demo").length).toBeGreaterThan(0);
     fireEvent.click(slot.getByRole("button", { name: "Активировать" }));
