@@ -2170,7 +2170,7 @@ it("previews a module profile before applying it globally", async () => {
   const loaded = await loadPluginApp(() => import("../app"));
   const modules = vi.fn(({ args }: { args: string[] }) => ({
     profile: args[1] ?? "Legacy", tools: ["memory_get"],
-    modules: { memory: { active: true, enabled: true, source: "global", blockedBy: [] } },
+    modules: { memory: { name: "Память", description: "Тест", dependencies: [], active: true, enabled: true, source: "global", blockedBy: [] } },
   }));
   const slot = renderSlot(loaded.navPanels[0]!, { subPath: "" }, {
     rpc: { dashboard: () => dashboard(), modules },

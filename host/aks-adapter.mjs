@@ -1,3 +1,4 @@
+import { registry } from './src/aks/registry.mjs';
 import { configureModules, moduleStatus } from './src/aks/modules.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -2600,17 +2601,7 @@ async function handleTrackerOperation(request) {
 }
 
 function requireModule(request, project) {
-  const operation = request.operation;
-  const owner = [
-    [/^(remember|get|recall|forget)$/, 'memory'],
-    [/^history$/, 'history'],
-    [/^(project_)?skills?_/, 'skills'],
-    [/^(strategy|plan|decision)_/, 'strategy'],
-    [/^cycle_/, 'cycles'],
-    [/^tracker_/, 'integrations'],
-    [/^(task_(run|repair|record_test|verify|coverage|mutation|check)|tdd_status)$/, 'quality'],
-    [/^(task_|retro$)/, 'tasks'],
-  ].find(([pattern]) => pattern.test(operation))?.[1];
+  const owner = registry.owner('operations', request.operation);
   if (owner && !moduleStatus(paths({ home: request.home || undefined }), project).modules[owner].active) {
     throw new Error('Module disabled: ' + owner);
   }

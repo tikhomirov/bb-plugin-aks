@@ -3,18 +3,6 @@ import { useRpc } from "@get-bb/plugin-sdk/app";
 import type { DashboardData, ModuleStatus, rpcContract } from "../server";
 import { Button } from "./ui/button";
 
-const labels: Record<string, string> = {
-  memory: "Память", skills: "Навыки", context: "Контекст", tasks: "Задачи",
-  quality: "Проверки", models: "Модели", orchestrator: "Оркестратор",
-  strategy: "Стратегия", cycles: "Циклы", analytics: "Статистика",
-  history: "История", integrations: "Интеграции",
-};
-const description: Record<string, string> = {
-  memory: "Запись и поиск знаний", skills: "Каталог и инструкции", context: "Лимиты контекста",
-  tasks: "Доска и статусы", quality: "Тесты и приёмка", models: "Выбор провайдера",
-  orchestrator: "Распределение работы", strategy: "Планы и решения", cycles: "Повторные запуски",
-  analytics: "Расходы и метрики", history: "Поиск по диалогам", integrations: "Связь с трекерами",
-};
 const sources: Record<string, string> = { legacy: "По умолчанию", global: "Глобально", project: "Проект" };
 
 export function ModulesTab({ projects }: { projects: DashboardData["projects"] }) {
@@ -56,6 +44,7 @@ function Profile({ project }: { project?: string }) {
   }
   const view = draft?.status ?? current;
   const entries = Object.entries(view?.modules ?? {});
+  const labels = Object.fromEntries(entries.map(([id, state]) => [id, state.name]));
   const changed = entries.filter(([id, state]) => current?.modules[id]?.active !== state.active);
   return <div className="space-y-3 text-sm" aria-busy={busy}>
     {error && <p role="alert">{error}</p>}
@@ -80,10 +69,13 @@ function Profile({ project }: { project?: string }) {
       <div className="divide-y divide-border">
         {entries.map(([id, state]) => {
           const label = labels[id] ?? id;
-          if (![label, id, description[id]].join(" ").toLowerCase().includes(query.trim().toLowerCase())) return null;
+          if (![label, id, state.description].join(" ").toLowerCase().includes(query.trim().toLowerCase())) return null;
           return <div key={id} className="flex flex-wrap items-center justify-between gap-2 py-3">
             <div><div className="font-medium">{label}</div>
-              <div className="text-xs text-muted-foreground">{description[id]}</div>
+              <div className="text-xs text-muted-foreground">{state.description}</div>
+              {state.dependencies.length > 0 && <div className="text-xs text-muted-foreground">
+                Зависит от модулей · {state.dependencies.map(dep => labels[dep] ?? dep).join(", ")}
+              </div>}
               <div className="text-xs text-muted-foreground">{sources[state.source]} · {state.active ? "Включён" :
                 state.enabled ? "Требуется " + state.blockedBy.map(dep => labels[dep] ?? dep).join(", ") : "Отключён"}</div>
             </div>

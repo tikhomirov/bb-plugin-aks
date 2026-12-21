@@ -704,6 +704,7 @@ const moduleRequest = z.object({
 const moduleResponse = z.object({
   profile: z.string(), tools: z.array(z.string()),
   modules: z.record(z.string(), z.object({
+    name: z.string(), description: z.string(), dependencies: z.array(z.string()),
     active: z.boolean(), enabled: z.boolean(), source: z.string(), blockedBy: z.array(z.string()),
   })),
 });
