@@ -1,5 +1,6 @@
 import { registry } from './src/aks/registry.mjs';
 import { configureModules, moduleStatus, resolveModules } from './src/aks/modules.mjs';
+import { applySkillsModuleState } from './src/aks/module-lifecycle.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import nodePath from 'node:path';
@@ -2650,9 +2651,15 @@ try {
   } else if (request.operation === 'modules') {
     const { args, project, preview } = request.input ?? {};
     if (request.role || !Array.isArray(args) || args.some(arg => typeof arg !== 'string')) throw new Error('Invalid module request');
-    result = configureModules(paths({ home: request.home || undefined }), args, {
+    const p = paths({ home: request.home || undefined });
+    const skillsBefore = moduleStatus(p, undefined).modules.skills?.active === true;
+    result = configureModules(p, args, {
       ...(project === undefined ? { global: true } : { project }), 'dry-run': preview === true,
     });
+    if (args.length > 0 && preview !== true) {
+      const skillsAfter = moduleStatus(p, undefined).modules.skills?.active === true;
+      if (skillsBefore !== skillsAfter) applySkillsModuleState(p, { home: userHomeFor(request) });
+    }
   } else if (request.operation === 'status') {
     result = { apiVersion: store.version };
   } else if (request.operation === 'dashboard') {

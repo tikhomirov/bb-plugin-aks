@@ -1,6 +1,6 @@
-import { chmod, mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import { runKnowledge } from "../lib/runtime";
@@ -226,6 +226,40 @@ it("previews profiles, enforces module dependencies and restores inherited acces
   await expect(runKnowledge(config, { operation: "skills_categories" })).rejects.toThrow(/disabled/);
   await modules(["reset"]);
   expect((await modules([])).tools).toHaveLength(14);
+});
+
+it("Skills module toggle detaches and restores managed agent links in the bundled runtime", async () => {
+  const config = await fixture();
+  const userHome = await mkdtemp(join(tmpdir(), "aks-runtime-user-home-"));
+  dirs.push(userHome);
+  const opencodeSkills = join(userHome, ".config", "opencode", "skills");
+  await mkdir(opencodeSkills, { recursive: true });
+  const base = { serverId: "server", externalProjectId: "skills-module", projectName: "Skills", threadId: "thread-skills" };
+  const call = (operation: string, input: Record<string, unknown> = {}) => runKnowledge(config, { ...base, operation, input });
+  await call("skills_draft", {
+    name: "runtime-skill",
+    description: "Use when checking managed agent skill links across module toggles",
+    body: "1. Keep the skill file and SQLite row.\n2. Remove and restore the managed symlink.",
+  });
+  await call("skills_transition", { name: "runtime-skill", action: "promote" });
+  const db = new DatabaseSync(join(config.home, "data", "aks.db"), { readOnly: true });
+  const row = db.prepare("SELECT path FROM skills WHERE name = ?").get("runtime-skill") as { path: string } | undefined;
+  db.close();
+  expect(row?.path).toBeTruthy();
+  const source = dirname(row!.path);
+  const link = join(opencodeSkills, "runtime-skill");
+  await symlink(source, link, "dir");
+
+  const disabled = await call("modules", { args: ["disable", "skills"], preview: false, bbHome: userHome }) as Record<string, any>;
+  expect(disabled.modules.skills.active).toBe(false);
+  await expect(lstat(link)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await readFile(row!.path, "utf8")).toContain("Keep the skill file");
+
+  const enabled = await call("modules", { args: ["enable", "skills"], preview: false, bbHome: userHome }) as Record<string, any>;
+  expect(enabled.modules.skills.active).toBe(true);
+  expect((await lstat(link)).isSymbolicLink()).toBe(true);
+  expect(resolve(opencodeSkills, await readlink(link))).toBe(resolve(source));
+  expect(await readFile(row!.path, "utf8")).toContain("Keep the skill file");
 });
 
 it("checks bound project profiles on global skill reads", async () => {
