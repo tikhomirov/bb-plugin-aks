@@ -45,6 +45,7 @@ function dashboard(overrides: Record<string, unknown> = {}) {
       memoryHostId: "",
       aksHome: "",
       autoHealProjects: true,
+      modeExecutionDefaults: "",
     },
     loadError: null,
     storage: {
@@ -238,6 +239,57 @@ describe("AKS Memory page", () => {
     await vi.waitFor(() => expect(settingsUpdate).toHaveBeenCalledTimes(1));
     expect(settingsUpdate.mock.calls[0]![0]).toMatchObject({ autoDisableConflicts: false });
     slot.lifecycle.unmount();
+  });
+
+  it("saves default provider and model per thread mode from settings pickers", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const settingsUpdate = vi.fn(async (input: Record<string, unknown>) => ({
+      settings: { ...base.settings, ...input },
+      activation: base.activation,
+    }));
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: { dashboard: () => base, settings_update: settingsUpdate },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    try {
+      await slot.findByText("AKS Memory");
+      fireEvent.click(slot.getByRole("tab", { name: /Настройки/ }));
+      const card = (await slot.findByText("Модели по умолчанию для режимов диалога")).closest("section")!;
+      expect(within(card).getByText("off — обычный BB-агент")).toBeTruthy();
+      expect(within(card).getByText("strategist — стратег")).toBeTruthy();
+      expect(within(card).getByText("orchestrator — оркестратор")).toBeTruthy();
+      expect(within(card).getByText("worker — worker-диалоги")).toBeTruthy();
+
+      fireEvent.click(within(card).getByRole("button", { name: "Выбрать модель для режима strategist" }));
+      const row = card.querySelector('[data-aks-mode-default="strategist"]') as HTMLElement;
+      fireEvent.change(within(row).getByLabelText("Provider ID"), { target: { value: "claude" } });
+      fireEvent.change(within(row).getByLabelText("Model"), { target: { value: "sonnet" } });
+      fireEvent.change(within(row).getByLabelText("Reasoning level"), { target: { value: "high" } });
+      fireEvent.change(within(row).getByLabelText("Service tier"), { target: { value: "fast" } });
+      fireEvent.click(within(row).getByRole("button", { name: "Apply execution selection" }));
+
+      const save = slot.getByRole("button", { name: "Сохранить и проверить" }) as HTMLButtonElement;
+      await vi.waitFor(() => expect(save.disabled).toBe(false));
+      fireEvent.click(save);
+      await vi.waitFor(() => expect(settingsUpdate).toHaveBeenCalledTimes(1));
+      const payload = settingsUpdate.mock.calls[0]![0] as Record<string, unknown>;
+      expect(JSON.parse(String(payload.modeExecutionDefaults))).toEqual({
+        strategist: {
+          providerId: "claude",
+          model: "sonnet",
+          reasoningLevel: "high",
+          serviceTier: "fast",
+        },
+      });
+    } finally {
+      slot.lifecycle.unmount();
+    }
   });
 
   it("renders thread mode help from settings search with mode and worker role descriptions", async () => {
@@ -1399,6 +1451,19 @@ describe("AKS Memory page", () => {
       aksProjectId: "p_demo",
       code: "DEM",
       path: "/tmp/demo",
+      modeDefaults: {
+        orchestrator: {
+          providerId: "claude",
+          model: "sonnet",
+          reasoningLevel: "high",
+          serviceTier: "fast",
+        },
+        worker: {
+          providerId: "codex",
+          model: "gpt-5",
+          reasoningLevel: "medium",
+        },
+      },
       quality: {
         hasQualityFile: true,
         qualityFile: "/tmp/demo/.ai/quality.yml",
@@ -1482,6 +1547,12 @@ describe("AKS Memory page", () => {
     }));
     await slot.findByText(/Режим нового диалога: orchestrator/);
     expect(submissionApi.calls).toContainEqual({ intentId });
+    expect((slot.composer as unknown as { selections: unknown[] }).selections).toContainEqual({
+      providerId: "claude",
+      model: "sonnet",
+      reasoningLevel: "high",
+      serviceTier: "fast",
+    });
     expect(slot.getByRole("button", { name: "orchestrator" }).getAttribute("aria-pressed")).toBe("true");
 
     fireEvent.click(slot.getByRole("button", { name: "worker" }));

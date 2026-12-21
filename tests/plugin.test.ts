@@ -3378,6 +3378,63 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(spawnCount).toBe(1);
   });
 
+  it("applies configured default provider/model per mode to spawned worker threads and project state", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-mode-defaults-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    const modeExecutionDefaults = {
+      worker: {
+        providerId: "claude",
+        model: "sonnet",
+        reasoningLevel: "high",
+        serviceTier: "fast",
+      },
+      orchestrator: {
+        providerId: "codex",
+        model: "gpt-5",
+        reasoningLevel: "medium",
+      },
+    };
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_orch", name: "Orchestrate BB", sources: [{ path: workspace }] }],
+      threadEnvironmentId: "env_orch",
+      settings: { modeExecutionDefaults: JSON.stringify(modeExecutionDefaults) },
+    });
+    ctx.setThreadMode("thr_orch", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_orch", name: "Orchestrate", path: workspace, code: "ORC" });
+    const context = { projectId: "proj_orch", threadId: "thr_orch" };
+    const projectState = await ctx.harness.behavior.callRpc("project_state", { projectId: "proj_orch" }) as Record<string, any>;
+    expect(projectState.modeDefaults).toEqual(modeExecutionDefaults);
+
+    await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Worker mode defaults", kind: "docs", role: "orchestrator", operationId: "mode-default-start" },
+      context,
+    );
+    const spawnedText = await ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ORC-1", role: "implementer", attemptId: "mode-default-attempt" },
+      context,
+    );
+    const spawned = JSON.parse(String(spawnedText)) as Record<string, any>;
+    expect(spawned).toMatchObject({
+      role: "implementer",
+      providerId: "claude",
+      model: "sonnet",
+      reasoningLevel: "high",
+      serviceTier: "fast",
+      executionSource: "mode-default",
+    });
+    const spawnArgs = ctx.harness.inspection.sdk.callsTo("threads.spawn")[0]![0] as Record<string, any>;
+    expect(spawnArgs).toMatchObject({
+      providerId: "claude",
+      model: "sonnet",
+      reasoningLevel: "high",
+      serviceTier: "fast",
+    });
+  });
+
   it("spawns workers through BB threads.spawn, assigns task roles, waits and messages them", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-orchestrate-"));
     cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));

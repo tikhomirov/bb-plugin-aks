@@ -136,6 +136,7 @@ export const settingsSchema = z.object({
   memoryHostId: z.string(),
   aksHome: z.string(),
   autoHealProjects: z.boolean(),
+  modeExecutionDefaults: z.string(),
 });
 
 const graphNodeSchema = z.object({
@@ -610,6 +611,8 @@ const workerExecutionSchema = z.object({
   serviceTier: z.string().optional(),
 }).strict();
 
+const MODE_DEFAULT_KEYS = ["off", "strategist", "orchestrator", "worker"] as const;
+
 export const projectStateSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -618,6 +621,8 @@ export const projectStateSchema = z.object({
   path: z.string().nullable().optional(),
   /** Host that owns the BB project source path, for opening live files. */
   hostId: z.string().nullable().optional(),
+  /** Configured provider/model defaults per thread mode (empty uses BB defaults). */
+  modeDefaults: z.record(z.string(), workerExecutionSchema).optional(),
   /** BB project bound to this AKS project, when known. */
   bbProjectId: z.string().optional(),
   duplicates: z.array(z.object({
@@ -1615,6 +1620,12 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Automatically repair AKS project bindings and duplicate projects (worktree copies, empty duplicates)",
       default: true,
     },
+    modeExecutionDefaults: {
+      type: "string",
+      label: "Default provider/model/reasoning per thread mode (JSON; empty uses BB defaults)",
+      default: "",
+      experimental_schema: z.string().max(8000),
+    },
   });
 
   const host = bb.hosts.experimental_client({ contract: hostContract });
@@ -1667,6 +1678,7 @@ export default async function plugin(bb: BbPluginApi) {
       memoryHostId: values.memoryHostId,
       aksHome: values.aksHome,
       autoHealProjects: values.autoHealProjects,
+      modeExecutionDefaults: values.modeExecutionDefaults,
     };
   }
 
@@ -1967,6 +1979,32 @@ export default async function plugin(bb: BbPluginApi) {
       if (typeof source[key] === "string" && source[key].trim()) result[key] = source[key].trim();
     }
     return Object.keys(result).length ? result : null;
+  }
+
+  function parseModeExecutionDefaults(raw: unknown): Partial<Record<AksMode, WorkerExecution>> {
+    if (typeof raw !== "string" || !raw.trim()) return {};
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const source = parsed as Record<string, unknown>;
+      const result: Partial<Record<AksMode, WorkerExecution>> = {};
+      for (const mode of MODE_DEFAULT_KEYS) {
+        const execution = parseExecution(source[mode]);
+        if (execution?.providerId && execution.model) result[mode] = execution;
+      }
+      return result;
+    } catch {
+      return {};
+    }
+  }
+
+  async function modeExecutionDefaults(): Promise<Partial<Record<AksMode, WorkerExecution>>> {
+    try {
+      const values = await settings.get();
+      return parseModeExecutionDefaults(values.modeExecutionDefaults);
+    } catch {
+      return {};
+    }
   }
 
   function toolCallId(ctx: PluginAgentToolContext): string {
@@ -3228,7 +3266,8 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function buildProjectState(projectId: string, threadId?: string | null, signal?: AbortSignal): Promise<ProjectState> {
-    let project: ProjectState = { id: projectId, name: projectId, path: null, hostId: null };
+    const modeDefaults = await modeExecutionDefaults();
+    let project: ProjectState = { id: projectId, name: projectId, path: null, hostId: null, modeDefaults };
     try {
       const contextProject = await bbProjectContext(projectId);
       project = {
@@ -3236,6 +3275,7 @@ export default async function plugin(bb: BbPluginApi) {
         name: contextProject.name,
         path: contextProject.path ?? null,
         hostId: contextProject.hostId ?? null,
+        modeDefaults,
       };
     } catch { /* project lookup is best effort */ }
     try {
@@ -3252,6 +3292,7 @@ export default async function plugin(bb: BbPluginApi) {
         aksProjectId: typeof hostProject.id === "string" ? hostProject.id : null,
         code: typeof hostProject.code === "string" ? hostProject.code : null,
         path: typeof hostProject.path === "string" ? hostProject.path : project.path,
+        modeDefaults,
         bbProjectId: projectId,
         duplicates: Array.isArray(statusObj.duplicates)
           ? (statusObj.duplicates as Array<Record<string, unknown>>).map((entry) => ({
@@ -5279,12 +5320,14 @@ export default async function plugin(bb: BbPluginApi) {
       );
       const meta = await readThreadMetadata(ctx.threadId);
       const saved = parseExecution(meta.aksWorkerExecution) ?? {};
+      const configured = (await modeExecutionDefaults()).worker ?? {};
+      const inherited: WorkerExecution = { ...configured, ...saved };
       const policy = WORKER_POLICIES[input.role];
       const execution: WorkerExecution & { permissionMode?: string } = {
-        providerId: saved.providerId,
-        model: saved.model,
-        reasoningLevel: saved.reasoningLevel,
-        serviceTier: saved.serviceTier,
+        providerId: inherited.providerId,
+        model: inherited.model,
+        reasoningLevel: inherited.reasoningLevel,
+        serviceTier: inherited.serviceTier,
         permissionMode: policy.permissionMode,
       };
       let currentThread: Record<string, unknown> = {};
@@ -5374,7 +5417,9 @@ export default async function plugin(bb: BbPluginApi) {
         permissionMode: spawnPermissionMode ?? null,
         readOnlyCode: policy.readOnlyCode,
         readOnlyMemory: policy.readOnlyMemory,
-        executionSource: execution.providerId || execution.model ? "host" : "bb-default",
+        executionSource: Object.keys(saved).length
+          ? "host"
+          : Object.keys(configured).length ? "mode-default" : "bb-default",
         role: input.role,
         taskId,
         parentThreadId: ctx.threadId,

@@ -91,7 +91,7 @@ Full tool list and protocol: [`skills/aks-memory/SKILL.md`](skills/aks-memory/SK
 | `autoHealProjects` | Reconcile duplicate/worktree projects and rebind BB projects (default `true`). |
 | `mirrorBbTasks` | Opt-in one-way mirror of AKS tasks into the BB Tasks tracker. |
 
-Semantic search is optional and configured in **AKS Memory → Settings → Semantic search**. Memory data stays in local `aks.db` / `history.db`; tracker tokens are write-only in `secrets.env` (mode `0600`) on the memory host.
+Semantic search is optional and configured in **AKS Memory → Settings → Semantic search**. The default provider and model for each thread mode are configured in **AKS Memory → Settings → Default models for thread modes**: the picker uses BB's shared provider/model catalog and applies when selecting the mode in a new thread and when spawning child worker threads. Memory data stays in local `aks.db` / `history.db`; tracker tokens are write-only in `secrets.env` (mode `0600`) on the memory host.
 
 ## Development
 

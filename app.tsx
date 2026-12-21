@@ -3,10 +3,12 @@ import type { ReactNode } from "react";
 import {
   definePluginApp,
   experimental_FileLink as FileLink,
+  experimental_ProviderModelPicker as ProviderModelPicker,
   useBbNavigate,
   useComposer,
   useRealtime,
   useRpc,
+  type ExperimentalProviderModelPickerValue,
 } from "@get-bb/plugin-sdk/app";
 import type {
   DashboardData,
@@ -101,6 +103,60 @@ const TONE_CLASSES: Record<Tone, string> = {
   danger: "border-destructive/30 bg-destructive/10 text-destructive",
   violet: "border-violet-500/25 bg-violet-500/10 text-violet-600 dark:text-violet-400",
 };
+
+type ModeDefaultValue = ExperimentalProviderModelPickerValue;
+type ModeDefaultsMap = Partial<Record<AksThreadMode, ModeDefaultValue>>;
+
+const MODE_DEFAULT_ROWS: Array<{ id: AksThreadMode; label: string; hint: string }> = [
+  { id: "off", label: "off — обычный BB-агент", hint: "Провайдер и модель по умолчанию для нового диалога в режиме off." },
+  { id: "strategist", label: "strategist — стратег", hint: "Провайдер и модель по умолчанию для нового диалога и переключения в режим стратега." },
+  { id: "orchestrator", label: "orchestrator — оркестратор", hint: "Провайдер и модель по умолчанию для нового диалога и переключения в режим оркестратора." },
+  { id: "worker", label: "worker — worker-диалоги", hint: "Провайдер и модель по умолчанию для нового worker-диалога и запуска дочерних worker-диалогов." },
+];
+
+function parseModeDefaults(raw: unknown): ModeDefaultsMap {
+  let source: unknown;
+  if (typeof raw === "string") {
+    if (!raw.trim()) return {};
+    try {
+      source = JSON.parse(raw);
+    } catch {
+      return {};
+    }
+  } else {
+    source = raw;
+  }
+  if (!source || typeof source !== "object" || Array.isArray(source)) return {};
+  const record = source as Record<string, unknown>;
+  const result: ModeDefaultsMap = {};
+  for (const mode of ["off", "strategist", "orchestrator", "worker"] as const) {
+    const entry = record[mode];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const value = entry as Record<string, unknown>;
+    if (typeof value.providerId !== "string" || !value.providerId.trim()) continue;
+    if (typeof value.model !== "string" || !value.model.trim()) continue;
+    const reasoningLevel = typeof value.reasoningLevel === "string" && value.reasoningLevel.trim()
+      ? value.reasoningLevel.trim()
+      : "medium";
+    result[mode] = {
+      providerId: value.providerId.trim(),
+      model: value.model.trim(),
+      reasoningLevel: reasoningLevel as ModeDefaultValue["reasoningLevel"],
+      ...(typeof value.serviceTier === "string" && value.serviceTier.trim()
+        ? { serviceTier: value.serviceTier.trim() as ModeDefaultValue["serviceTier"] }
+        : {}),
+    };
+  }
+  return result;
+}
+
+function serializeModeDefaults(defaults: ModeDefaultsMap): string {
+  const ordered: Record<string, ModeDefaultValue> = {};
+  for (const mode of ["off", "strategist", "orchestrator", "worker"] as const) {
+    if (defaults[mode]) ordered[mode] = defaults[mode]!;
+  }
+  return Object.keys(ordered).length ? JSON.stringify(ordered) : "";
+}
 
 const THREAD_MODE_HELP: Array<{
   id: AksThreadMode;
@@ -3876,6 +3932,10 @@ function SettingsTab({
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const [form, setForm] = useState<PluginSettingsValues>(data.settings);
+  const [modeDefaults, setModeDefaults] = useState<ModeDefaultsMap>(() => (
+    parseModeDefaults(data.settings.modeExecutionDefaults)
+  ));
+  const [editingModeDefaults, setEditingModeDefaults] = useState<Partial<Record<AksThreadMode, boolean>>>({});
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -3883,7 +3943,11 @@ function SettingsTab({
   const settingsKey = JSON.stringify(data.settings);
 
   useEffect(() => {
-    if (!dirty) setForm(data.settings);
+    if (!dirty) {
+      setForm(data.settings);
+      setModeDefaults(parseModeDefaults(data.settings.modeExecutionDefaults));
+      setEditingModeDefaults({});
+    }
   }, [settingsKey, dirty, data.settings]);
 
   const save = () => {
@@ -3896,6 +3960,7 @@ function SettingsTab({
       memoryHostId: form.memoryHostId,
       aksHome: form.aksHome,
       autoHealProjects: form.autoHealProjects,
+      modeExecutionDefaults: serializeModeDefaults(modeDefaults),
     }).then(() => {
       setDirty(false);
       setMessage("Настройки сохранены, активация перепроверена");
@@ -4007,6 +4072,8 @@ function SettingsTab({
               onClick={() => {
                 setDirty(false);
                 setForm(data.settings);
+                setModeDefaults(parseModeDefaults(data.settings.modeExecutionDefaults));
+                setEditingModeDefaults({});
                 setError(null);
                 setMessage(null);
               }}
@@ -4016,6 +4083,80 @@ function SettingsTab({
             {message ? <span className="text-xs text-emerald-600 dark:text-emerald-400">{message}</span> : null}
             {error ? <span className="text-xs text-destructive" role="alert">{error}</span> : null}
           </div>
+        </div>
+      </SectionCard>
+
+      <SectionCard
+        title="Модели по умолчанию для режимов диалога"
+        hint="Провайдер, модель и reasoning из общего каталога BB. Пусто — стандартные настройки BB. Выбор применяется при переключении режима в новом диалоге и для дочерних worker-диалогов."
+      >
+        <div className="divide-y divide-border/60 overflow-hidden rounded-lg border border-border/70 bg-background/30">
+          {MODE_DEFAULT_ROWS.map((mode) => {
+            const selected = modeDefaults[mode.id];
+            const editing = editingModeDefaults[mode.id] === true;
+            return (
+              <SettingRow key={mode.id} label={mode.label} hint={mode.hint}>
+                <div className="flex min-w-0 flex-col gap-2 sm:items-end" data-aks-mode-default={mode.id}>
+                  {selected && !editing ? (
+                    <>
+                      <ProviderModelPicker
+                        value={selected}
+                        onChange={(value) => {
+                          setDirty(true);
+                          setModeDefaults({ ...modeDefaults, [mode.id]: value });
+                        }}
+                        className="h-7 max-w-full"
+                      />
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setDirty(true);
+                          const next = { ...modeDefaults };
+                          delete next[mode.id];
+                          setModeDefaults(next);
+                          setEditingModeDefaults({ ...editingModeDefaults, [mode.id]: false });
+                        }}
+                      >
+                        Сбросить
+                      </Button>
+                    </>
+                  ) : editing ? (
+                    <>
+                      <ProviderModelPicker
+                        value={selected ?? { providerId: "", model: "", reasoningLevel: "medium" }}
+                        onChange={(value) => {
+                          setDirty(true);
+                          setModeDefaults({ ...modeDefaults, [mode.id]: value });
+                          setEditingModeDefaults({ ...editingModeDefaults, [mode.id]: false });
+                        }}
+                        className="h-7 max-w-full"
+                      />
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setEditingModeDefaults({ ...editingModeDefaults, [mode.id]: false })}
+                      >
+                        Отмена
+                      </Button>
+                    </>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+                      <span className="text-xs text-muted-foreground">По умолчанию BB</span>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        aria-label={`Выбрать модель для режима ${mode.id}`}
+                        onClick={() => setEditingModeDefaults({ ...editingModeDefaults, [mode.id]: true })}
+                      >
+                        Выбрать модель
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              </SettingRow>
+            );
+          })}
         </div>
       </SectionCard>
 
@@ -4347,6 +4488,13 @@ type PlanAwareComposer = {
   replace?: (next: any) => void;
   onSubmitted?: (listener: () => void) => () => void;
   experimental_setSubmissionData?: (data: Record<string, unknown> | null) => void;
+  selection?: {
+    providerId?: string;
+    model?: string;
+    reasoningLevel?: string;
+    serviceTier?: string;
+  } | null;
+  setSelection?: (selection: Record<string, unknown>) => Promise<Record<string, unknown>>;
 };
 
 function composerSupportsSubmissionData(composer: unknown): boolean {
@@ -4699,6 +4847,27 @@ function AksPanel() {
     : ((pending?.mode as AksThreadMode | undefined) ?? "off");
   const currentRole = threadId ? (state?.role ?? null) : (pending?.role ?? null);
   const active = currentMode !== "off";
+  const project = state?.project ?? projectState;
+  const modeDefaults = parseModeDefaults(project?.modeDefaults);
+
+  const applyModeDefault = async (mode: AksThreadMode) => {
+    const configured = modeDefaults[mode];
+    if (!configured) return;
+    const api = composer as unknown as PlanAwareComposer;
+    if (typeof api.setSelection !== "function") return;
+    const selection: Record<string, unknown> = {
+      model: configured.model,
+      reasoningLevel: configured.reasoningLevel,
+    };
+    if (configured.serviceTier) selection.serviceTier = configured.serviceTier;
+    if (isNewThread) {
+      selection.providerId = configured.providerId;
+    } else {
+      const currentProviderId = api.selection?.providerId;
+      if (!currentProviderId || currentProviderId !== configured.providerId) return;
+    }
+    await api.setSelection(selection);
+  };
 
   const applyMode = (mode: AksThreadMode, role?: WorkerRoleOption) => {
     setWorkerMenuOpen(false);
@@ -4744,6 +4913,11 @@ function AksPanel() {
         const effectiveRole = mode === "worker" ? (workerRole ?? currentRole) : null;
         const needsPlan = modeNeedsPlan(mode, effectiveRole);
         if (!needsPlan) removePlanMention(composer);
+        try {
+          await applyModeDefault(mode);
+        } catch (cause) {
+          setError(`Режим изменён, но модель по умолчанию не применена: ${errorMessage(cause)}`);
+        }
         const readOnlyHint = needsPlan ? " Режим read-only: включите Plan в composer." : "";
         setNotice(`${modeNotice(mode, workerRole ? workerRole : currentRole, isNewThread)}${readOnlyHint}`);
       } catch (cause) {
@@ -4755,7 +4929,6 @@ function AksPanel() {
     void run();
   };
 
-  const project = state?.project ?? projectState;
   const duplicates = project?.duplicates ?? [];
   const hasDuplicates = duplicates.length > 0;
   const [fixPreview, setFixPreview] = useState<string | null>(null);
