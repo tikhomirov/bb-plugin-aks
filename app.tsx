@@ -875,6 +875,7 @@ function TasksTab({
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("all");
   const [projectFilter, setProjectFilter] = useState<string>(initialProjectId ?? "all");
+  const [view, setView] = useState<"list" | "kanban">("list");
 
   useEffect(() => {
     setProjectFilter(initialProjectId ?? "all");
@@ -896,6 +897,28 @@ function TasksTab({
         .some((value) => value.toLowerCase().includes(needle));
     });
   }, [data.tasks, projectFilter, query, status]);
+
+  const statusColumns = useMemo(() => {
+    const ids = Object.keys(TASK_STATUS_LABEL);
+    for (const task of data.tasks) {
+      if (!ids.includes(task.status)) ids.push(task.status);
+    }
+    return ids;
+  }, [data.tasks]);
+
+  const renderTaskCard = (task: DashboardData["tasks"][number]) => (
+    <article key={task.id} className="rounded-lg border border-border/70 bg-background/60 p-3 text-sm shadow-sm">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-mono text-xs text-muted-foreground">{task.id}</span>
+        <span className="text-[11px] text-muted-foreground">{formatDate(task.updatedAt)}</span>
+      </div>
+      <p className="mt-1.5 break-words">{task.description}</p>
+      <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+        <span className="truncate" title={task.projectName}>{task.projectName}</span>
+        {task.score !== null ? <Badge tone="info">Оценка: {task.score}/10</Badge> : null}
+      </div>
+    </article>
+  );
 
   return (
     <div className="space-y-4">
@@ -923,13 +946,33 @@ function TasksTab({
             <option key={id} value={id}>{name}</option>
           ))}
         </select>
+        <div className="inline-flex rounded-lg border border-border p-0.5" role="group" aria-label="Представление задач">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-pressed={view === "list"}
+            onClick={() => setView("list")}
+          >
+            Список
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-pressed={view === "kanban"}
+            onClick={() => setView("kanban")}
+          >
+            Канбан
+          </Button>
+        </div>
       </div>
       <div className="flex flex-wrap gap-1.5">
         {Object.entries(data.counts.tasksByStatus).map(([key, count]) => (
           <Badge key={key} tone={taskTone(key)}>{TASK_STATUS_LABEL[key] ?? key}: {count}</Badge>
         ))}
       </div>
-      {visible.length === 0 ? <EmptyState>Задачи не найдены.</EmptyState> : (
+      {visible.length === 0 ? <EmptyState>Задачи не найдены.</EmptyState> : view === "list" ? (
         <div className="overflow-hidden rounded-xl border border-border/70">
           <div className="hidden grid-cols-[90px_minmax(0,1fr)_140px_120px_90px] gap-3 border-b border-border/60 bg-muted/30 px-3 py-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground md:grid">
             <span>ID</span><span>Описание</span><span>Проект</span><span>Статус</span><span>Обновлено</span>
@@ -949,8 +992,31 @@ function TasksTab({
             ))}
           </ul>
         </div>
+      ) : (
+        <div className="overflow-x-auto pb-2">
+          <div className="flex min-w-full gap-3">
+            {statusColumns.map((columnStatus) => {
+              const tasks = visible.filter((task) => task.status === columnStatus);
+              return (
+                <section key={columnStatus} className="min-w-[220px] flex-1 rounded-xl border border-border/70 bg-muted/20 p-2.5">
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold">{TASK_STATUS_LABEL[columnStatus] ?? columnStatus}</h3>
+                    <Badge tone={taskTone(columnStatus)}>{tasks.length}</Badge>
+                  </div>
+                  {tasks.length === 0 ? (
+                    <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-xs text-muted-foreground">
+                      Нет задач в этом статусе
+                    </p>
+                  ) : (
+                    <div className="space-y-2">{tasks.map(renderTaskCard)}</div>
+                  )}
+                </section>
+              );
+            })}
+          </div>
+        </div>
       )}
-      {visible.length > 300 ? <p className="text-xs text-muted-foreground">Показаны первые 300 задач. Уточните фильтр.</p> : null}
+      {visible.length > 300 && view === "list" ? <p className="text-xs text-muted-foreground">Показаны первые 300 задач. Уточните фильтр.</p> : null}
     </div>
   );
 }
@@ -1752,19 +1818,195 @@ function PromptsTab({ data }: { data: DashboardData }) {
   );
 }
 
+const MEMORY_VIEWS_KEY = "aks-memory-views-v1";
+const MEMORY_COLUMNS = [
+  { id: "id", label: "ID" },
+  { id: "record", label: "Запись" },
+  { id: "project", label: "Проект" },
+  { id: "type", label: "Тип" },
+  { id: "status", label: "Статус" },
+  { id: "scope", label: "Область" },
+  { id: "updated", label: "Обновлено" },
+] as const;
+type MemoryColumnId = (typeof MEMORY_COLUMNS)[number]["id"];
+
+type MemorySavedView = {
+  name: string;
+  query: string;
+  status: string;
+  project: string;
+  type: string;
+  sortDesc: boolean;
+  hiddenColumns: MemoryColumnId[];
+};
+
+function loadMemoryViews(): MemorySavedView[] {
+  try {
+    if (typeof window === "undefined") return [];
+    const raw = window.localStorage.getItem(MEMORY_VIEWS_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+      const record = item as Record<string, unknown>;
+      if (typeof record.name !== "string" || !record.name.trim()) return [];
+      const hidden = Array.isArray(record.hiddenColumns)
+        ? record.hiddenColumns.filter((id): id is MemoryColumnId => (
+          typeof id === "string" && MEMORY_COLUMNS.some((column) => column.id === id)
+        ))
+        : [];
+      return [{
+        name: record.name.trim(),
+        query: typeof record.query === "string" ? record.query : "",
+        status: typeof record.status === "string" ? record.status : "all",
+        project: typeof record.project === "string" ? record.project : "all",
+        type: typeof record.type === "string" ? record.type : "all",
+        sortDesc: typeof record.sortDesc === "boolean" ? record.sortDesc : true,
+        hiddenColumns: [...new Set(hidden)],
+      }];
+    });
+  } catch {
+    return [];
+  }
+}
+
+function saveMemoryViews(views: MemorySavedView[]) {
+  try {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(MEMORY_VIEWS_KEY, JSON.stringify(views));
+  } catch {
+    // localStorage may be unavailable (private mode, quota, jsdom restrictions)
+  }
+}
+
 function MemoryTab({ data }: { data: DashboardData }) {
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("all");
+  const [projectFilter, setProjectFilter] = useState("all");
+  const [typeFilter, setTypeFilter] = useState("all");
+  const [sortDesc, setSortDesc] = useState(true);
+  const [hiddenColumns, setHiddenColumns] = useState<Set<MemoryColumnId>>(() => new Set());
+  const [savedViews, setSavedViews] = useState<MemorySavedView[]>(() => loadMemoryViews());
+
+  const projectOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const project of data.projects) map.set(project.id, project.name);
+    for (const memory of data.memories) {
+      if (memory.projectId && !map.has(memory.projectId)) {
+        map.set(memory.projectId, memory.projectName ?? memory.projectId);
+      }
+    }
+    return [...map.entries()];
+  }, [data.projects, data.memories]);
+
+  const typeOptions = useMemo(() => {
+    const types = new Set<string>();
+    for (const item of data.memoryTypes) if (item.type) types.add(item.type);
+    for (const memory of data.memories) if (memory.type) types.add(memory.type);
+    return [...types];
+  }, [data.memoryTypes, data.memories]);
+
+  const visibleColumns = useMemo(
+    () => MEMORY_COLUMNS.filter((column) => !hiddenColumns.has(column.id)),
+    [hiddenColumns],
+  );
+
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return data.memories.filter((memory) => {
+    const filtered = data.memories.filter((memory) => {
       if (status !== "all" && memory.status !== status) return false;
+      if (projectFilter !== "all" && (memory.projectId ?? "") !== projectFilter) return false;
+      if (typeFilter !== "all" && memory.type !== typeFilter) return false;
       if (!needle) return true;
-      return [memory.title, memory.key, memory.projectName, memory.type, memory.scope]
+      return [memory.title, memory.key, memory.projectName, memory.type, memory.scope, memory.status]
         .filter(Boolean)
         .some((value) => String(value).toLowerCase().includes(needle));
     });
-  }, [data.memories, query, status]);
+    return filtered.sort((a, b) => (sortDesc ? b.updatedAt - a.updatedAt : a.updatedAt - b.updatedAt));
+  }, [data.memories, projectFilter, query, sortDesc, status, typeFilter]);
+
+  const toggleColumn = (id: MemoryColumnId, show: boolean) => {
+    setHiddenColumns((current) => {
+      const next = new Set(current);
+      if (show) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const saveView = () => {
+    let rawName: string | null = null;
+    try {
+      rawName = typeof window !== "undefined" && typeof window.prompt === "function"
+        ? window.prompt("Имя представления")
+        : null;
+    } catch {
+      rawName = null;
+    }
+    const name = rawName?.trim();
+    if (!name) return;
+    const next = [
+      ...savedViews.filter((view) => view.name !== name),
+      {
+        name,
+        query,
+        status,
+        project: projectFilter,
+        type: typeFilter,
+        sortDesc,
+        hiddenColumns: [...hiddenColumns],
+      },
+    ];
+    setSavedViews(next);
+    saveMemoryViews(next);
+  };
+
+  const applyView = (view: MemorySavedView) => {
+    setQuery(view.query);
+    setStatus(view.status);
+    setProjectFilter(view.project);
+    setTypeFilter(view.type);
+    setSortDesc(view.sortDesc);
+    setHiddenColumns(new Set(view.hiddenColumns));
+  };
+
+  const deleteView = (name: string) => {
+    const next = savedViews.filter((view) => view.name !== name);
+    setSavedViews(next);
+    saveMemoryViews(next);
+  };
+
+  const renderCell = (memory: DashboardData["memories"][number], column: MemoryColumnId) => {
+    if (column === "id") {
+      return <span className="font-mono text-xs text-muted-foreground">m_{memory.id}</span>;
+    }
+    if (column === "record") {
+      return (
+        <div className="min-w-[220px] max-w-sm">
+          <div className="break-words font-medium">{memory.title}</div>
+          <div className="mt-0.5 break-all font-mono text-[11px] text-muted-foreground">{memory.key}</div>
+          <div className="mt-0.5 text-[11px] text-muted-foreground">
+            rev {memory.revision} · conf {memory.confidence.toFixed(2)}
+            {memory.source ? ` · ${memory.source}` : ""}
+          </div>
+        </div>
+      );
+    }
+    if (column === "project") {
+      return <span className="text-xs text-muted-foreground">{memory.projectName ?? "—"}</span>;
+    }
+    if (column === "type") {
+      return <Badge tone="neutral">{memory.type}</Badge>;
+    }
+    if (column === "status") {
+      return <Badge tone={memoryTone(memory.status)}>{MEMORY_STATUS_LABEL[memory.status] ?? memory.status}</Badge>;
+    }
+    if (column === "scope") {
+      return <Badge tone="info">{SCOPE_LABEL[memory.scope] ?? memory.scope}</Badge>;
+    }
+    return <span className="whitespace-nowrap text-xs text-muted-foreground">{formatDate(memory.updatedAt)}</span>;
+  };
 
   return (
     <div className="space-y-4">
@@ -1781,7 +2023,79 @@ function MemoryTab({ data }: { data: DashboardData }) {
             <option key={key} value={key}>{MEMORY_STATUS_LABEL[key]}</option>
           ))}
         </select>
+        <select
+          value={projectFilter}
+          onChange={(event) => setProjectFilter(event.target.value)}
+          aria-label="Фильтр памяти по проекту"
+          className="h-9 max-w-[220px] rounded-md border border-input bg-background px-2 text-sm"
+        >
+          <option value="all">Все проекты</option>
+          {projectOptions.map(([id, name]) => (
+            <option key={id} value={id}>{name}</option>
+          ))}
+        </select>
+        <select
+          value={typeFilter}
+          onChange={(event) => setTypeFilter(event.target.value)}
+          aria-label="Фильтр памяти по типу"
+          className="h-9 max-w-[180px] rounded-md border border-input bg-background px-2 text-sm"
+        >
+          <option value="all">Все типы</option>
+          {typeOptions.map((type) => (
+            <option key={type} value={type}>{type}</option>
+          ))}
+        </select>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => setSortDesc((current) => !current)}
+        >
+          <Icon name="Clock" className="size-3.5" aria-hidden />
+          {sortDesc ? "Сначала новые" : "Сначала старые"}
+        </Button>
+        <Button type="button" variant="outline" size="sm" onClick={saveView}>
+          Сохранить вид
+        </Button>
       </div>
+      {savedViews.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-2" aria-label="Сохранённые виды">
+          <span className="text-xs text-muted-foreground">Сохранённые виды:</span>
+          {savedViews.map((view) => (
+            <span key={view.name} className="inline-flex items-center gap-0.5 rounded-full border border-border bg-muted/40 p-0.5">
+              <Button type="button" variant="ghost" size="sm" className="h-7 rounded-full px-2.5" onClick={() => applyView(view)}>
+                {view.name}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 rounded-full px-2"
+                aria-label={`Удалить вид ${view.name}`}
+                onClick={() => deleteView(view.name)}
+              >
+                ×
+              </Button>
+            </span>
+          ))}
+        </div>
+      ) : null}
+      <details className="rounded-lg border border-border/70 bg-card/40 px-3 py-2 text-xs">
+        <summary className="cursor-pointer select-none font-medium text-muted-foreground">Поля таблицы</summary>
+        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1.5">
+          {MEMORY_COLUMNS.map((column) => (
+            <label key={column.id} className="inline-flex cursor-pointer items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={!hiddenColumns.has(column.id)}
+                onChange={(event) => toggleColumn(column.id, event.target.checked)}
+                className="accent-primary"
+              />
+              {column.label}
+            </label>
+          ))}
+        </div>
+      </details>
       <div className="flex flex-wrap gap-1.5">
         {data.memoryTypes.map((item) => (
           <Badge key={item.type} tone="neutral">{item.type}: {item.count}</Badge>
@@ -1791,31 +2105,30 @@ function MemoryTab({ data }: { data: DashboardData }) {
         ))}
       </div>
       {visible.length === 0 ? <EmptyState>Записи памяти не найдены.</EmptyState> : (
-        <ul className="space-y-2">
-          {visible.map((memory) => (
-            <li key={memory.id} className="rounded-xl border border-border/70 bg-background/40 p-3">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-xs text-muted-foreground">m_{memory.id}</span>
-                    <span className="font-mono text-xs">{memory.key}</span>
-                    <Badge tone={memoryTone(memory.status)}>{MEMORY_STATUS_LABEL[memory.status] ?? memory.status}</Badge>
-                    <Badge tone="neutral">{memory.type}</Badge>
-                    <Badge tone="info">{SCOPE_LABEL[memory.scope] ?? memory.scope}</Badge>
-                  </div>
-                  <div className="mt-1 break-words text-sm font-medium">{memory.title}</div>
-                  <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-                    {memory.projectName ? <span>проект: {memory.projectName}</span> : null}
-                    <span>rev {memory.revision}</span>
-                    <span>conf {memory.confidence.toFixed(2)}</span>
-                    {memory.source ? <span>источник: {memory.source}</span> : null}
-                    <span>{formatDate(memory.updatedAt)}</span>
-                  </div>
-                </div>
-              </div>
-            </li>
-          ))}
-        </ul>
+        <div className="overflow-x-auto rounded-xl border border-border/70">
+          <table className="w-full min-w-[720px] text-left text-sm">
+            <thead className="border-b border-border/60 bg-muted/30 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+              <tr>
+                {visibleColumns.map((column) => (
+                  <th key={column.id} scope="col" className="whitespace-nowrap px-3 py-2">{column.label}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border/50">
+              {visibleColumns.length === 0 ? (
+                <tr>
+                  <td colSpan={1} className="px-3 py-6 text-center text-muted-foreground">Нет выбранных колонок</td>
+                </tr>
+              ) : visible.map((memory) => (
+                <tr key={memory.id} data-aks-memory-id={memory.id} className="align-top">
+                  {visibleColumns.map((column) => (
+                    <td key={column.id} className="px-3 py-2.5">{renderCell(memory, column.id)}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </div>
   );

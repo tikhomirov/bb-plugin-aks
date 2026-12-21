@@ -2556,3 +2556,198 @@ it("hides the Skills tab and content when the skills module is inactive and rest
     slot.lifecycle.unmount();
   }
 });
+
+it("switches tasks between list and kanban while keeping filters and empty states", async () => {
+  const loaded = await loadPluginApp(() => import("../app"));
+  const base = dashboard();
+  const first = { ...base.tasks[0]!, id: "DEM-1", description: "First task", status: "done", score: 9 };
+  const second = {
+    ...base.tasks[0]!,
+    id: "OTH-2",
+    projectId: "p_other",
+    projectName: "Other",
+    description: "Second task",
+    status: "in_progress",
+    score: null,
+  };
+  const slot = renderSlot(loaded.navPanels[0]!, { subPath: "" }, {
+    rpc: { dashboard: () => dashboard({ tasks: [first, second] }) },
+    context: { projectId: null, threadId: null },
+    realtimeConnectionState: "connected",
+  });
+  try {
+    fireEvent.click(await slot.findByRole("tab", { name: /Задачи/ }));
+    await slot.findByText("First task");
+    const listButton = slot.getByRole("button", { name: "Список" });
+    const kanbanButton = slot.getByRole("button", { name: "Канбан" });
+    expect(listButton.getAttribute("aria-pressed")).toBe("true");
+    expect(kanbanButton.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(kanbanButton);
+    expect(kanbanButton.getAttribute("aria-pressed")).toBe("true");
+    expect(listButton.getAttribute("aria-pressed")).toBe("false");
+    for (const label of ["в работе", "заблокирована", "готово", "не выполнено", "отменена"]) {
+      expect(slot.getByRole("heading", { name: label })).toBeTruthy();
+    }
+    expect(slot.getByText("First task")).toBeTruthy();
+    expect(slot.getByText("Second task")).toBeTruthy();
+    expect(slot.getByText("Оценка: 9/10")).toBeTruthy();
+    expect(slot.getAllByText("Other").length).toBeGreaterThan(0);
+    expect(slot.getAllByText("Нет задач в этом статусе")).toHaveLength(3);
+
+    fireEvent.change(slot.getByLabelText("Фильтр по статусу"), { target: { value: "in_progress" } });
+    await vi.waitFor(() => expect(slot.queryByText("First task")).toBeNull());
+    expect(slot.getByText("Second task")).toBeTruthy();
+    expect(slot.getAllByText("Нет задач в этом статусе")).toHaveLength(4);
+
+    fireEvent.change(slot.getByLabelText("Фильтр по проекту"), { target: { value: "p_other" } });
+    expect(slot.getByText("Second task")).toBeTruthy();
+
+    fireEvent.change(slot.getByPlaceholderText("Поиск по задачам"), { target: { value: "nothing" } });
+    await slot.findByText("Задачи не найдены.");
+    fireEvent.change(slot.getByPlaceholderText("Поиск по задачам"), { target: { value: "" } });
+    fireEvent.change(slot.getByLabelText("Фильтр по статусу"), { target: { value: "all" } });
+    fireEvent.change(slot.getByLabelText("Фильтр по проекту"), { target: { value: "all" } });
+    fireEvent.click(slot.getByRole("button", { name: "Список" }));
+    expect(listButton.getAttribute("aria-pressed")).toBe("true");
+    expect(slot.queryByRole("heading", { name: "в работе" })).toBeNull();
+    expect(slot.getByText("First task")).toBeTruthy();
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+it("shows memory as a table with columns, filters, sorting and saved views", async () => {
+  window.localStorage.clear();
+  const promptSpy = vi.spyOn(window, "prompt").mockReturnValue(null);
+  const loaded = await loadPluginApp(() => import("../app"));
+  const base = dashboard();
+  const memoryBase = base.memories[0]!;
+  const memories = [
+    {
+      ...memoryBase,
+      id: 1,
+      projectId: "p_demo",
+      projectName: "Demo",
+      scope: "project",
+      type: "fact",
+      key: "demo.key",
+      title: "Demo memory",
+      status: "active",
+      updatedAt: 2000,
+    },
+    {
+      ...memoryBase,
+      id: 2,
+      projectId: "p_other",
+      projectName: "Other",
+      scope: "global",
+      type: "decision",
+      key: "rules.key",
+      title: "Second memory",
+      status: "proposed",
+      updatedAt: 3000,
+    },
+    {
+      ...memoryBase,
+      id: 3,
+      projectId: null,
+      projectName: null,
+      scope: "task",
+      type: "fact",
+      key: "orphan.key",
+      title: "Orphan memory",
+      status: "archived",
+      updatedAt: 1000,
+    },
+  ];
+  const slot = renderSlot(loaded.navPanels[0]!, { subPath: "" }, {
+    rpc: { dashboard: () => dashboard({ memories }) },
+    context: { projectId: null, threadId: null },
+    realtimeConnectionState: "connected",
+  });
+  const headers = () => within(slot.getByRole("table")).getAllByRole("columnheader").map((item) => item.textContent);
+  const rowIds = () => Array.from(slot.getByRole("table").querySelectorAll("tbody tr[data-aks-memory-id]"))
+    .map((row) => row.getAttribute("data-aks-memory-id"));
+  try {
+    fireEvent.click(await slot.findByRole("tab", { name: /Память/ }));
+    await slot.findByRole("table");
+    expect(headers()).toEqual(["ID", "Запись", "Проект", "Тип", "Статус", "Область", "Обновлено"]);
+    expect(rowIds()).toEqual(["2", "1", "3"]);
+    expect(slot.getByText("demo.key")).toBeTruthy();
+    expect(within(slot.getByRole("table")).getByText("Other")).toBeTruthy();
+
+    fireEvent.click(slot.getByRole("button", { name: "Сначала новые" }));
+    expect(rowIds()).toEqual(["3", "1", "2"]);
+    fireEvent.click(slot.getByRole("button", { name: "Сначала старые" }));
+    expect(rowIds()).toEqual(["2", "1", "3"]);
+
+    fireEvent.change(slot.getByLabelText("Фильтр памяти по статусу"), { target: { value: "proposed" } });
+    expect(rowIds()).toEqual(["2"]);
+    fireEvent.change(slot.getByLabelText("Фильтр памяти по статусу"), { target: { value: "all" } });
+
+    fireEvent.change(slot.getByLabelText("Фильтр памяти по проекту"), { target: { value: "p_other" } });
+    expect(rowIds()).toEqual(["2"]);
+    fireEvent.change(slot.getByLabelText("Фильтр памяти по проекту"), { target: { value: "all" } });
+
+    fireEvent.change(slot.getByLabelText("Фильтр памяти по типу"), { target: { value: "fact" } });
+    expect(rowIds()).toEqual(["1", "3"]);
+    fireEvent.change(slot.getByLabelText("Фильтр памяти по типу"), { target: { value: "all" } });
+
+    fireEvent.change(slot.getByPlaceholderText("Поиск по памяти"), { target: { value: "orphan" } });
+    expect(rowIds()).toEqual(["3"]);
+    fireEvent.change(slot.getByPlaceholderText("Поиск по памяти"), { target: { value: "nothing" } });
+    await slot.findByText("Записи памяти не найдены.");
+    fireEvent.change(slot.getByPlaceholderText("Поиск по памяти"), { target: { value: "" } });
+
+    fireEvent.click(slot.getByLabelText("Проект"));
+    expect(headers()).toEqual(["ID", "Запись", "Тип", "Статус", "Область", "Обновлено"]);
+    fireEvent.click(slot.getByLabelText("Проект"));
+    expect(headers()).toContain("Проект");
+
+    promptSpy.mockReturnValueOnce("Активные Demo");
+    fireEvent.change(slot.getByLabelText("Фильтр памяти по статусу"), { target: { value: "active" } });
+    fireEvent.change(slot.getByLabelText("Фильтр памяти по проекту"), { target: { value: "p_demo" } });
+    fireEvent.click(slot.getByLabelText("Проект"));
+    fireEvent.click(slot.getByLabelText("Тип"));
+    fireEvent.click(slot.getByRole("button", { name: "Сначала новые" }));
+    fireEvent.click(slot.getByRole("button", { name: "Сохранить вид" }));
+    expect(slot.getByRole("button", { name: "Активные Demo" })).toBeTruthy();
+    const stored = JSON.parse(window.localStorage.getItem("aks-memory-views-v1") ?? "[]") as Array<Record<string, unknown>>;
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({
+      name: "Активные Demo",
+      status: "active",
+      project: "p_demo",
+      type: "all",
+      sortDesc: false,
+      hiddenColumns: expect.arrayContaining(["project", "type"]),
+    });
+
+    fireEvent.change(slot.getByLabelText("Фильтр памяти по статусу"), { target: { value: "all" } });
+    fireEvent.change(slot.getByLabelText("Фильтр памяти по проекту"), { target: { value: "all" } });
+    fireEvent.click(slot.getByLabelText("Проект"));
+    fireEvent.click(slot.getByLabelText("Тип"));
+    fireEvent.click(slot.getByRole("button", { name: "Сначала старые" }));
+    expect(headers()).toEqual(["ID", "Запись", "Проект", "Тип", "Статус", "Область", "Обновлено"]);
+
+    fireEvent.click(slot.getByRole("button", { name: "Активные Demo" }));
+    expect((slot.getByLabelText("Фильтр памяти по статусу") as HTMLSelectElement).value).toBe("active");
+    expect((slot.getByLabelText("Фильтр памяти по проекту") as HTMLSelectElement).value).toBe("p_demo");
+    expect(slot.getByRole("button", { name: "Сначала старые" })).toBeTruthy();
+    expect(headers()).toEqual(["ID", "Запись", "Статус", "Область", "Обновлено"]);
+    expect(rowIds()).toEqual(["1"]);
+
+    promptSpy.mockReturnValueOnce(null);
+    fireEvent.click(slot.getByRole("button", { name: "Сохранить вид" }));
+    expect(slot.getAllByRole("button", { name: "Активные Demo" })).toHaveLength(1);
+
+    fireEvent.click(slot.getByRole("button", { name: "Удалить вид Активные Demo" }));
+    expect(slot.queryByRole("button", { name: "Активные Demo" })).toBeNull();
+    expect(JSON.parse(window.localStorage.getItem("aks-memory-views-v1") ?? "[]")).toEqual([]);
+  } finally {
+    promptSpy.mockRestore();
+    window.localStorage.clear();
+    slot.lifecycle.unmount();
+  }
+});
