@@ -2427,6 +2427,10 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(strategistViaRpc.ok).toBe(true);
     expect(strategistViaRpc.state).toMatchObject({ threadId: "thr_rpc_strategist", mode: "strategist", role: null });
     expect(ctx.threadMetadata.get("thr_rpc_strategist")).toMatchObject({ aksMode: "strategist" });
+    ctx.setThreadMode("thr_rpc", "orchestrator");
+    const switched = await ctx.harness.behavior.callRpc("aks_thread_mode", { threadId: "thr_rpc", mode: "strategist" });
+    expect(switched).toMatchObject({ ok: true, state: { mode: "strategist", role: null } });
+    expect(ctx.threadMetadata.get("thr_rpc")?.aksMode).toBe("strategist");
     const orchestratorAgain = await ctx.harness.behavior.callRpc("aks_thread_mode", {
       threadId: "thr_rpc",
       mode: "orchestrator",
@@ -4160,5 +4164,13 @@ it("shares module configuration between bb aks CLI and the panel", async () => {
   const result = await api.runCli(["modules", "profile", "Minimal", "--global"]);
   expect(result.exitCode, result.stderr).toBe(0);
   expect(await api.callRpc("modules", { args: [], preview: false })).toMatchObject({ profile: "Minimal" });
+  const minimal = await api.resolveAgentConfiguration(agentConfigContext({ aksMode: "orchestrator" }));
+  expect(minimal.tools.map(tool => tool.name).sort()).toEqual(["aks_get", "aks_recall", "aks_remember"]);
+  expect(minimal.instructions).not.toContain("aks_spawn_worker");
+  expect(minimal.instructions).not.toContain("aks_skills");
+  await api.runCli(["modules", "reset", "--global", "--dry-run"]);
+  expect((await api.resolveAgentConfiguration(agentConfigContext({ aksMode: "orchestrator" }))).tools).toHaveLength(3);
+  await api.runCli(["modules", "reset", "--global"]);
+  expect((await api.resolveAgentConfiguration(agentConfigContext({ aksMode: "orchestrator" }))).tools.length).toBeGreaterThan(3);
   expect((await api.runCli(["modules", "reset"])).exitCode).not.toBe(0);
 });

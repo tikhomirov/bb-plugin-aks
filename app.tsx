@@ -4792,7 +4792,7 @@ function AnchoredComposerMenu({
   open: boolean;
   anchorRef: RefObject<HTMLDivElement | null>;
   label: string;
-  menuId: "worker" | "orchestrator";
+  menuId: "worker";
   widthClass: string;
   children: ReactNode;
 }) {
@@ -4877,27 +4877,21 @@ function AksPanel() {
   const [notice, setNotice] = useState<string | null>(null);
   const [workerMenuOpen, setWorkerMenuOpen] = useState(false);
   const workerMenuRef = useRef<HTMLDivElement | null>(null);
-  const [orchestratorMenuOpen, setOrchestratorMenuOpen] = useState(false);
-  const orchestratorMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!workerMenuOpen && !orchestratorMenuOpen) return;
+    if (!workerMenuOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node;
       const targetElement = target instanceof Element ? target : null;
       const inWorkerMenu = Boolean(targetElement?.closest("[data-aks-role-menu='worker']"));
-      const inOrchestratorMenu = Boolean(targetElement?.closest("[data-aks-role-menu='orchestrator']"));
       if (workerMenuRef.current && !workerMenuRef.current.contains(target) && !inWorkerMenu) {
         setWorkerMenuOpen(false);
       }
-      if (orchestratorMenuRef.current && !orchestratorMenuRef.current.contains(target) && !inOrchestratorMenu) {
-        setOrchestratorMenuOpen(false);
-      }
+
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setWorkerMenuOpen(false);
-        setOrchestratorMenuOpen(false);
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
@@ -4906,7 +4900,7 @@ function AksPanel() {
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [workerMenuOpen, orchestratorMenuOpen]);
+  }, [workerMenuOpen]);
 
   const load = useCallback(() => {
     setError(null);
@@ -4999,7 +4993,6 @@ function AksPanel() {
 
   const applyMode = (mode: AksThreadMode, role?: WorkerRoleOption) => {
     setWorkerMenuOpen(false);
-    setOrchestratorMenuOpen(false);
     setBusy(true);
     setNotice(null);
     setError(null);
@@ -5191,7 +5184,7 @@ function AksPanel() {
           </div>
         ) : (
         <>
-            <div className="mt-2 grid grid-cols-2 gap-1 sm:grid-cols-3" role="group" aria-label="Выбор режима AKS">
+            <div className="mt-2 grid grid-cols-2 gap-1" role="group" aria-label="Выбор режима AKS">
               <Button
                 type="button"
                 size="sm"
@@ -5203,68 +5196,21 @@ function AksPanel() {
               >
                 off
               </Button>
-              <div ref={orchestratorMenuRef} className="relative flex min-w-0">
+              {(["orchestrator", "strategist"] as const).map(mode => (
                 <Button
+                  key={mode}
                   type="button"
                   size="sm"
-                  variant={currentMode === "orchestrator" || currentMode === "strategist" ? "default" : "outline"}
-                  aria-pressed={currentMode === "orchestrator" || currentMode === "strategist"}
-                  className="min-w-0 flex-1 rounded-r-none px-2"
+                  variant={currentMode === mode ? "default" : "outline"}
+                  aria-pressed={currentMode === mode}
+                  className="min-w-0 px-1"
                   disabled={busy || loading}
-                  onClick={() => applyMode("orchestrator")}
+                  onClick={() => applyMode(mode)}
                 >
-                  orchestrator
+                  {mode}
                 </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={currentMode === "orchestrator" || currentMode === "strategist" ? "default" : "outline"}
-                  aria-label={`Режим оркестратора${currentMode === "strategist" || currentMode === "orchestrator" ? `: ${currentMode}` : ""}`}
-                  aria-haspopup="menu"
-                  aria-expanded={orchestratorMenuOpen}
-                  className={cn(
-                    "w-7 shrink-0 rounded-l-none px-0",
-                    currentMode === "orchestrator" || currentMode === "strategist"
-                      ? "border-l border-l-background/25"
-                      : "border-l-0",
-                  )}
-                  disabled={busy || loading}
-                  onClick={() => {
-                    setWorkerMenuOpen(false);
-                    setOrchestratorMenuOpen((open) => !open);
-                  }}
-                >
-                  <Icon name="ChevronDown" className="size-3.5" aria-hidden />
-                </Button>
-                <AnchoredComposerMenu
-                  open={orchestratorMenuOpen}
-                  anchorRef={orchestratorMenuRef}
-                  label="Режим оркестратора"
-                  menuId="orchestrator"
-                  widthClass="w-40"
-                >
-                  {(["orchestrator", "strategist"] as const).map((mode) => {
-                    const selected = currentMode === mode;
-                    return (
-                      <button
-                        key={mode}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={selected}
-                        className={cn(
-                          "flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-1.5 py-1.5 text-left transition-colors hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none",
-                          selected ? "font-medium text-foreground" : "text-muted-foreground",
-                        )}
-                        onClick={() => applyMode(mode)}
-                      >
-                        <span>{mode}</span>
-                        {selected ? <Icon name="Check" className="size-3.5" aria-hidden /> : null}
-                      </button>
-                    );
-                  })}
-                </AnchoredComposerMenu>
-              </div>
-              <div ref={workerMenuRef} className="relative col-span-2 flex min-w-0 sm:col-span-1">
+              ))}
+              <div ref={workerMenuRef} className="relative flex min-w-0">
                 <Button
                   type="button"
                   size="sm"
@@ -5291,7 +5237,6 @@ function AksPanel() {
                   )}
                   disabled={busy || loading}
                   onClick={() => {
-                    setOrchestratorMenuOpen(false);
                     setWorkerMenuOpen((open) => !open);
                   }}
                 >

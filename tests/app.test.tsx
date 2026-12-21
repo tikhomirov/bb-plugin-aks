@@ -1238,17 +1238,14 @@ describe("AKS Memory page", () => {
     expect(modeSection.parentElement?.parentElement?.className).toContain("w-full");
     expect(modeSection.parentElement?.parentElement?.className).not.toContain("460px");
 
-    const orchestratorMenuTrigger = popupSlot.getByRole("button", { name: /^Режим оркестратора/ });
-    expect(orchestratorMenuTrigger.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(orchestratorMenuTrigger);
-    expect(popupSlot.getByRole("menu", { name: "Режим оркестратора" })).toBeTruthy();
-    fireEvent.click(popupSlot.getByRole("menuitemradio", { name: "strategist" }));
+    fireEvent.click(popupSlot.getByRole("button", { name: "strategist" }));
     await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
       threadId: "thr_ui",
       mode: "strategist",
     }));
     await popupSlot.findByText(/Режим диалога: strategist/);
-    expect(popupSlot.getByRole("button", { name: "orchestrator" }).getAttribute("aria-pressed")).toBe("true");
+    expect(popupSlot.getByRole("button", { name: "strategist" }).getAttribute("aria-pressed")).toBe("true");
+    expect(popupSlot.getByRole("button", { name: "orchestrator" }).getAttribute("aria-pressed")).toBe("false");
 
     fireEvent.click(popupSlot.getByRole("button", { name: "orchestrator" }));
     await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
@@ -1257,6 +1254,9 @@ describe("AKS Memory page", () => {
     }));
     await popupSlot.findByText(/Режим диалога: orchestrator/);
     expect(popupSlot.getByRole("button", { name: "orchestrator" }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(popupSlot.getByRole("button", { name: "strategist" }));
+    await vi.waitFor(() => expect(threadMode).toHaveBeenLastCalledWith({ threadId: "thr_ui", mode: "strategist" }));
+    await popupSlot.findByText(/Режим диалога: strategist/);
 
     fireEvent.click(popupSlot.getByRole("button", { name: "worker" }));
     await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
@@ -1368,8 +1368,7 @@ describe("AKS Memory page", () => {
         mention.kind === "command" && mention.name === "plan"
       ))).toBe(false);
 
-      fireEvent.click(slot.getByRole("button", { name: /^Режим оркестратора/ }));
-      fireEvent.click(slot.getByRole("menuitemradio", { name: "strategist" }));
+      fireEvent.click(slot.getByRole("button", { name: "strategist" }));
       await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
         threadId: "thr_plan_ui",
         mode: "strategist",

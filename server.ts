@@ -3093,8 +3093,40 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
+  // BB calls agents.configure synchronously. Refresh the host snapshot on
+  // activation, after writes and periodically for external CLI changes.
+  const catalogSchema = z.object({
+    disabled: z.array(z.string()),
+    projects: z.array(z.object({ id: z.string(), disabled: z.array(z.string()) })),
+    owners: z.record(z.string(), z.string()),
+  });
+  let catalog: z.infer<typeof catalogSchema> | undefined;
+  let generation = 0;
+  async function refreshModules() {
+    const revision = ++generation;
+    const { serverId } = await bb.sdk.system.config() as { serverId?: string };
+    const next = catalogSchema.parse(await globalKnowledge({ operation: "module_catalog", serverId }));
+    if (revision === generation) catalog = next;
+  }
+
+  function disabledModules(projectId?: string | null) {
+    return new Set(catalog?.projects.find(item => item.id === projectId)?.disabled ?? catalog?.disabled);
+  }
+
+  function toolEnabled(name: string, disabled: Set<string>) {
+    const owner = catalog?.owners[name] ?? ({
+      aks_skills: "skills", aks_strategy: "strategy", aks_plan: "strategy", aks_decision: "strategy",
+      aks_cycle: "cycles", aks_task_metrics: "quality", aks_tracker_resolve_conflict: "integrations",
+      aks_project_status: "tasks", aks_project_adopt: "tasks", aks_project_reconcile: "tasks",
+      aks_mode_enter: "orchestrator",
+    } as Record<string, string>)[name] ?? (name.startsWith("aks_worker_") || name === "aks_spawn_worker" ? "orchestrator" : "");
+    return !disabled.has(owner);
+  }
+
   async function manageModules(input: z.infer<typeof moduleRequest>) {
-    return moduleResponse.parse(await globalKnowledge({ operation: "modules", input: omitUndefined(input) }));
+    const result = moduleResponse.parse(await globalKnowledge({ operation: "modules", input: omitUndefined(input) }));
+    if (!input.preview) await refreshModules();
+    return result;
   }
 
   async function globalKnowledge(
@@ -3888,7 +3920,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.background.service("activation", {
     async start(signal) {
-      await ensureActivation({ force: true });
+      if ((await ensureActivation({ force: true })).state === "ready") await refreshModules().catch(error => bb.log.warn(messageOf(error)));
       while (!signal.aborted) {
         await new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, 60_000);
@@ -3898,7 +3930,7 @@ export default async function plugin(bb: BbPluginApi) {
           }, { once: true });
         });
         if (signal.aborted) break;
-        await ensureActivation({ force: true });
+        if ((await ensureActivation({ force: true })).state === "ready") await refreshModules().catch(error => bb.log.warn(messageOf(error)));
       }
     },
   });
@@ -3913,7 +3945,13 @@ export default async function plugin(bb: BbPluginApi) {
   ): void {
     registeredToolNames.push(definition.name);
     if (definition.instructions) registeredToolInstructions.set(definition.name, definition.instructions);
-    bb.agents.registerTool(definition);
+    bb.agents.registerTool({
+      ...definition,
+      execute(input, ctx) {
+        if (!toolEnabled(definition.name, disabledModules(ctx.projectId))) throw new Error("Module disabled: " + definition.name);
+        return definition.execute(input, ctx);
+      },
+    });
   }
 
   registerAgentTool({
@@ -5776,6 +5814,24 @@ export default async function plugin(bb: BbPluginApi) {
       dataDir = bb.server.experimental_dataDir || null;
     } catch { /* bind-gated before the server is listening */ }
     const existing = collectExistingInstructionTexts(context, dataDir);
+    const disabled = disabledModules(context.project.id);
+    const allowed = toolsForState(state).filter(name => toolEnabled(name, disabled));
+    if (disabled.size) {
+      const blocks = [
+        ...(disabled.has("memory") ? [] : [coreInstructionBlock()]),
+        modeInstructionBlock(state),
+      ].map(block => ({
+        ...block,
+        body: block.body.split("\n").filter(line =>
+          !(line.match(/\baks_[a-z_]+/g) ?? []).some(name => !toolEnabled(name, disabled)),
+        ).join("\n"),
+      }));
+      return {
+        tools: allowed,
+        skills: disabled.has("skills") ? [] : [PLUGIN_SKILL_NAME],
+        instructions: renderMissingInstructionBlocks(existing, blocks),
+      };
+    }
     return {
       tools: toolsForState(state),
       skills: [PLUGIN_SKILL_NAME],
