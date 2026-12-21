@@ -4054,9 +4054,12 @@ export default async function plugin(bb: BbPluginApi) {
     },
     parameters: z.object({}),
     async execute(_input, ctx) {
-      await updateThreadMetadata(ctx.threadId, { set: { aksMode: "orchestrator" }, remove: ["aksRole"] });
+      await updateThreadMetadata(ctx.threadId, {
+        set: { aksMode: "orchestrator" },
+        remove: ["aksRole", "aksReadOnlyMode"],
+      });
       safeRealtimePublish("aks-thread-state", { threadId: ctx.threadId, mode: "orchestrator" });
-      return "AKS orchestrator mode enabled for this thread. Task, skills and worker orchestration tools become available; start with aks_project_status.";
+      return "AKS orchestrator mode enabled for this thread. Task, skills and worker orchestration tools become available on the next message; start with aks_project_status.";
     },
   });
 
@@ -6026,10 +6029,13 @@ export default async function plugin(bb: BbPluginApi) {
 
       if (explicitAks) {
         if (state.mode !== "orchestrator") {
-          const readOnlyMode = "plan-command";
+          const readOnlyMode = readOnlyPlanMode({ mode: "orchestrator", role: null });
+          const remove: string[] = [];
+          if (meta.aksRole !== undefined) remove.push("aksRole");
+          if (meta.aksReadOnlyMode !== undefined) remove.push("aksReadOnlyMode");
           await updateThreadMetadata(threadId, {
-            set: { aksMode: "orchestrator", aksReadOnlyMode: readOnlyMode },
-            ...(meta.aksRole !== undefined ? { remove: ["aksRole"] } : {}),
+            set: { aksMode: "orchestrator" },
+            ...(remove.length ? { remove } : {}),
           });
           meta = await readThreadMetadata(threadId);
           state = parseThreadMetadata(meta);
@@ -6082,6 +6088,11 @@ export default async function plugin(bb: BbPluginApi) {
       }
 
       const activePolicy = policyForState(state);
+      if (!activePolicy.readOnlyCode && meta.aksReadOnlyMode !== undefined) {
+        await updateThreadMetadata(threadId, { remove: ["aksReadOnlyMode"] });
+        meta = await readThreadMetadata(threadId);
+        state = parseThreadMetadata(meta);
+      }
       if (activePolicy.readOnlyCode) {
         const roleLabel = state.mode === "worker" ? `worker role ${state.role}` : state.mode;
         if (!hasPlanCommandMention(blocks)) {

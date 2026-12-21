@@ -25,27 +25,27 @@ AKS is opt-in per BB thread:
   `aks_mode_enter`.
 - **strategist**: selected explicitly in the AKS panel or chosen as the new
   thread's mode after creation. Owns direction, value, strategy, plans, cycles
-  and decisions with orchestrator-level task/worker tools, while remaining
-  read-only for code by starting each message with `/plan`.
+  and decisions with orchestrator-level task/worker tools. Plan mode is not
+  forced for strategist: the user controls the BB mode, switching roles never
+  changes the provider session mode, and delegation to workers remains the
+  preferred path for code changes.
 - **orchestrator**: selected explicitly in the AKS panel (mode buttons
-  `off` / `orchestrator ▾` with `orchestrator` and `strategist` in the menu /
-  `worker ▾` with worker roles), enabled by `/aks` or «используй AKS», or via
-  `aks_mode_enter`.
+  `off` / `orchestrator` / `strategist` / `worker ▾` with worker roles),
+  enabled by `/aks` or «используй AKS», or via `aks_mode_enter`.
   Only this mode follows the full cycle below. Has memory,
-  project/task/skills/retro and worker orchestration tools. The orchestrator
-  is read-only for code: for every provider, including OpenCode, AKS keeps a
-  `/plan` command mention at the start of the message while a read-only mode
-  is active, including after each sent message, instead of switching the
-  provider session mode. Dispatch rejects read-only messages without `/plan`,
-  and switching to a write-capable mode removes the command mention. It never edits files, runs write shell commands or records test evidence; code
-  changes and real RED/GREEN evidence runs (`aks_task_run`) happen only in
-  workers. When the user says «сделай …», «исправь …», «добавь …» or asks for
-  any other action, the orchestrator must not do it itself and must not ask the
-  user to leave Plan mode or switch modes: it turns the request into an AKS
-  task and delegates execution to BB workers via `aks_spawn_worker`. It
-  operates on ready information (memory, history, project/task state, worker
-  reports/evidence); if facts are missing it spawns a researcher/planner worker
-  instead of investigating or performing the action in the orchestrator thread.
+  project/task/skills/retro and worker orchestration tools. Plan mode is not
+  forced for orchestrator: AKS never adds a `/plan` command mention for this
+  role, never rejects its messages for missing `/plan`, and never changes the
+  user's BB mode. Delegation is preferred: when the user says «сделай …»,
+  «исправь …», «добавь …» or asks for an action, prefer turning the request
+  into an AKS task and delegating execution to BB workers via
+  `aks_spawn_worker`; code changes and real RED/GREEN evidence runs
+  (`aks_task_run`) normally happen in workers. When the user explicitly asks
+  for direct work in this thread, do it with the tools available in the
+  current BB mode instead of refusing or asking to leave Plan mode. Operate on
+  ready information (memory, history, project/task state, worker
+  reports/evidence); delegate missing facts to a researcher/planner worker when
+  appropriate.
 - **worker**: a child BB thread created by the orchestrator via
   `aks_spawn_worker`, or a new thread explicitly started in worker mode from
   the AKS panel, with roles `planner`, `test-writer`, `implementer`,
@@ -142,7 +142,7 @@ mode/role):
   an unknown spawn from BB metadata instead of creating a duplicate thread
   (use a new `attemptId` only for a deliberate new launch). Agent-supplied
   model/permission arguments are ignored; planner, verifier and researcher
-  require a provider with read-only plan mode.
+  start their first message with `/plan` while read-only.
 - `aks_worker_wait`, `aks_worker_output`, `aks_worker_send`, `aks_worker_list` —
   wait for, read, message and list child worker threads (orchestrator only).
 
@@ -169,13 +169,15 @@ task cycle:
 
 ## Full task cycle in BB (orchestrator)
 
-**Delegation rule:** an orchestrator never executes a user action request
-literally, never asks to exit Plan mode and never runs code or shell itself.
-A request like «сделай то-то» is converted into a task and assigned to BB
-worker threads (`aks_spawn_worker`); the orchestrator only consumes ready
-memory, project/task data and worker reports, decides next steps, verifies
-evidence and closes tasks. Missing facts are delegated to a researcher or
-planner worker.
+**Delegation rule:** an orchestrator prefers delegation over doing code
+changes itself and never starts provider-native subagents or shell
+`bb thread spawn`. A request like «сделай то-то» is preferably converted into
+a task and assigned to BB worker threads (`aks_spawn_worker`); the orchestrator
+consumes ready memory, project/task data and worker reports, decides next
+steps, verifies evidence and closes tasks. Missing facts are preferably
+delegated to a researcher or planner worker. Plan mode is user-controlled:
+never force it, never block the user from leaving it, and do not refuse a
+direct user request solely because of Plan mode.
 
 1. **Clarify with `grill-me`** (when the skill is available; otherwise ask the
    same minimum yourself). Do not interrogate the user: a simple task needs at

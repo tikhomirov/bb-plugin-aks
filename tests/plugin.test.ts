@@ -2161,7 +2161,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     );
     const text = String(noFiles.instructions ?? "");
     expect(text.match(/<!-- aks:block:core:v1:start -->/g)).toHaveLength(1);
-    expect(text.match(/<!-- aks:block:mode:orchestrator:v1:start -->/g)).toHaveLength(1);
+    expect(text.match(/<!-- aks:block:mode:orchestrator:v2:start -->/g)).toHaveLength(1);
 
     const again = await ctx.harness.behavior.resolveAgentConfiguration(
       agentConfigContext({ aksMode: "orchestrator" }, { providerId: "provider_default" }),
@@ -2177,7 +2177,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       agentConfigContext({ aksMode: "orchestrator" }, { providerId: "provider_default" }),
     );
     expect(bbRules.instructions).not.toContain("<!-- aks:block:core:v1:start -->");
-    expect(bbRules.instructions).toContain("<!-- aks:block:mode:orchestrator:v1:start -->");
+    expect(bbRules.instructions).toContain("<!-- aks:block:mode:orchestrator:v2:start -->");
     await rm(join(ctx.bbHome, ".bb", "AGENTS.md"));
 
     await mkdir(join(ctx.bbHome, ".claude"), { recursive: true });
@@ -2189,7 +2189,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       agentConfigContext({ aksMode: "orchestrator" }, { providerId: "claude" }),
     );
     expect(claude.instructions).not.toContain("<!-- aks:block:core:v1:start -->");
-    expect(claude.instructions).toContain("<!-- aks:block:mode:orchestrator:v1:start -->");
+    expect(claude.instructions).toContain("<!-- aks:block:mode:orchestrator:v2:start -->");
 
     const manifestRules = join(ctx.bbHome, "custom-agent-rules.md");
     await mkdir(join(ctx.bbHome, ".config", "aks", "agents"), { recursive: true });
@@ -2202,7 +2202,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       agentConfigContext({ aksMode: "strategist" }, { providerId: "custom-agent" }),
     );
     expect(customProvider.instructions).not.toContain("<!-- aks:block:core:v1:start -->");
-    expect(customProvider.instructions).toContain("<!-- aks:block:mode:strategist:v1:start -->");
+    expect(customProvider.instructions).toContain("<!-- aks:block:mode:strategist:v2:start -->");
 
     // A substring match must not steal "pi" from an unrelated provider id.
     await mkdir(join(ctx.bbHome, ".pi"), { recursive: true });
@@ -2226,7 +2226,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     );
     expect(workspaceCore.instructions).not.toContain("<!-- aks:block:core:v1:start -->");
     expect(workspaceCore.instructions).toContain("<!-- aks:block:mode:worker:verifier:v1:start -->");
-    expect(workspaceCore.instructions).not.toContain("<!-- aks:block:mode:orchestrator:v1:start -->");
+    expect(workspaceCore.instructions).not.toContain("<!-- aks:block:mode:orchestrator:v2:start -->");
   });
 
   it("keeps per-tool instructions unique and reports their actual volume", async () => {
@@ -2286,12 +2286,13 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(orchestrator.instructions).toMatch(/grill-me/);
     expect(orchestrator.instructions).toMatch(/aks_spawn_worker/);
     expect(orchestrator.instructions).toMatch(/субагент|subagent/i);
-    expect(orchestrator.instructions).toMatch(/read-only|plan mode/i);
-    expect(orchestrator.instructions).toMatch(/NEVER ask the user to leave Plan mode/i);
+    expect(orchestrator.instructions).toMatch(/does not force Plan mode/i);
+    expect(orchestrator.instructions).toMatch(/never force Plan mode/i);
+    expect(orchestrator.instructions).not.toMatch(/NEVER ask the user to leave Plan mode/i);
     expect(orchestrator.instructions).toMatch(/«сделай/);
     expect(orchestrator.instructions).toMatch(/aks_spawn_worker/);
     expect(orchestrator.instructions).toMatch(/ready information/i);
-    expect(orchestrator.instructions).toMatch(/Do not investigate by editing|never perform a requested action/i);
+    expect(orchestrator.instructions).toMatch(/delegation remains the preferred/i);
     expect(orchestrator.instructions).not.toMatch(/write the production code/i);
 
     const testWriter = await ctx.harness.behavior.resolveAgentConfiguration(
@@ -2357,8 +2358,8 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     ]));
     expect(strategist.instructions).toMatch(/strategist|стратег/i);
     expect(strategist.instructions).toMatch(/cycle|цикл/i);
-    expect(strategist.instructions).toMatch(/read-only|plan mode/i);
-    expect(strategist.instructions).toMatch(/NEVER ask the user to leave Plan mode/i);
+    expect(strategist.instructions).toMatch(/does not force Plan mode/i);
+    expect(strategist.instructions).not.toMatch(/NEVER ask the user to leave Plan mode/i);
     expect(strategist.instructions).toMatch(/aks_spawn_worker/);
     expect(strategist.instructions).toMatch(/stop-rule|stop/i);
 
@@ -2463,13 +2464,12 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       input: { text, blocks: withPlan ? planBlocks(text) : [] },
       thread: { id: threadId },
     } as never);
-    // Explicit /aks without provider plan mode is rejected fail-closed, but the
-    // mode is still bound to this specific thread before any response.
+    // Explicit /aks binds the mode to this specific thread and does not force
+    // Plan mode or reject a normal message.
     const plainAks = await hook!(hookContext("/aks почини сборку")) as Record<string, any>;
-    expect(plainAks.action).toBe("reject");
-    expect(String(plainAks.message)).toMatch(/read-only|plan mode/i);
+    expect(plainAks).toEqual({ action: "proceed" });
     expect(ctx.threadMetadata.get("thr_hook")?.aksMode).toBe("orchestrator");
-    expect(ctx.threadMetadata.get("thr_hook")?.aksReadOnlyMode).toBe("plan-command");
+    expect(ctx.threadMetadata.get("thr_hook")?.aksReadOnlyMode).toBeUndefined();
     expect(await hook!(hookContext("/aks почини сборку", "user", "thr_hook_ru", true))).toEqual({ action: "proceed" });
     expect(ctx.threadMetadata.get("thr_hook_ru")?.aksMode).toBe("orchestrator");
     expect(await hook!(hookContext("используй AKS и покажи задачи", "user", "thr_hook_ru2", true))).toEqual({ action: "proceed" });
@@ -2480,14 +2480,14 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(await hook!(hookContext("В документации написано \"используй AKS\" и `/aks`", "user", "thr_quoted")))
       .toEqual({ action: "proceed" });
     expect(ctx.threadMetadata.has("thr_quoted")).toBe(false);
-    // An active orchestrator rejects a non-plan dispatch (editor/shell writes
-    // would otherwise be possible outside provider plan mode).
-    const blockedTurn = await hook!(hookContext("поменяй файл", "user", "thr_hook_ru")) as Record<string, any>;
-    expect(blockedTurn.action).toBe("reject");
-    expect(String(blockedTurn.message)).toMatch(/read-only|plan mode/i);
-    expect(await hook!(hookContext("поменяй файл", "user", "thr_hook_ru", true))).toEqual({ action: "proceed" });
+    // An active orchestrator allows normal messages: Plan mode is optional and
+    // controlled by the user in BB.
+    expect(await hook!(hookContext("поменяй файл", "user", "thr_hook_ru"))).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.get("thr_hook_ru")?.aksReadOnlyMode).toBeUndefined();
 
-    // aks_mode_enter is an always-available fallback tool.
+    // aks_mode_enter is an always-available fallback tool and clears stale
+    // read-only metadata when switching to orchestrator.
+    ctx.setThreadMode("thr_fallback", "off", { aksReadOnlyMode: "plan-command" });
     const entered = await ctx.harness.behavior.callAgentTool(
       "aks_mode_enter",
       {},
@@ -2495,9 +2495,10 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     );
     expect(String(entered)).toMatch(/orchestrator mode enabled/i);
     expect(ctx.threadMetadata.get("thr_fallback")?.aksMode).toBe("orchestrator");
+    expect(ctx.threadMetadata.get("thr_fallback")?.aksReadOnlyMode).toBeUndefined();
   });
 
-  it("switches read-only metadata without forcing provider session plan mode", async () => {
+  it("does not force plan mode metadata for orchestrator or strategist", async () => {
     const ctx = await setup({
       threads: {
         get: async ({ threadId }: { threadId: string }) => ({
@@ -2518,12 +2519,36 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     }) as Record<string, any>;
     expect(strategist.ok).toBe(true);
     expect(strategist.state).toMatchObject({
-      threadId: "thr_plan_sync", mode: "strategist", role: null, readOnlyCode: true,
+      threadId: "thr_plan_sync", mode: "strategist", role: null, readOnlyCode: false,
     });
     expect(ctx.threadMetadata.get("thr_plan_sync")).toMatchObject({
-      aksMode: "strategist", aksReadOnlyMode: "plan-command",
+      aksMode: "strategist",
     });
+    expect(ctx.threadMetadata.get("thr_plan_sync")?.aksReadOnlyMode).toBeUndefined();
     expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
+
+    const orchestrator = await ctx.harness.behavior.callRpc("aks_thread_mode", {
+      threadId: "thr_plan_sync",
+      mode: "orchestrator",
+    }) as Record<string, any>;
+    expect(orchestrator.ok).toBe(true);
+    expect(orchestrator.state).toMatchObject({
+      threadId: "thr_plan_sync", mode: "orchestrator", role: null, readOnlyCode: false,
+    });
+    expect(ctx.threadMetadata.get("thr_plan_sync")?.aksReadOnlyMode).toBeUndefined();
+
+    const planner = await ctx.harness.behavior.callRpc("aks_thread_mode", {
+      threadId: "thr_plan_sync",
+      mode: "worker",
+      role: "planner",
+    }) as Record<string, any>;
+    expect(planner.ok).toBe(true);
+    expect(planner.state).toMatchObject({
+      threadId: "thr_plan_sync", mode: "worker", role: "planner", readOnlyCode: true,
+    });
+    expect(ctx.threadMetadata.get("thr_plan_sync")).toMatchObject({
+      aksMode: "worker", aksRole: "planner", aksReadOnlyMode: "plan-command",
+    });
 
     const worker = await ctx.harness.behavior.callRpc("aks_thread_mode", {
       threadId: "thr_plan_sync",
@@ -2540,7 +2565,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
   });
 
-  it("requires /plan on OpenCode dispatch without changing session options", async () => {
+  it("requires /plan for read-only worker roles on OpenCode dispatch without changing session options", async () => {
     const ctx = await setup({
       threads: {
         get: async ({ threadId }: { threadId: string }) => ({
@@ -2555,7 +2580,10 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       },
     });
     expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
-    ctx.setThreadMode("thr_plan_guard", "strategist", { aksReadOnlyMode: "plan-command" });
+    ctx.setThreadMode("thr_plan_guard", "worker", {
+      aksRole: "planner",
+      aksReadOnlyMode: "plan-command",
+    });
     const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
     expect(hook).toBeTruthy();
     const dispatch = (blocks: unknown[]) => hook!({
@@ -2672,9 +2700,9 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(await dispatch("thr_bound", { createdAt: 1, intentId: "intent-a" })).toEqual({ action: "proceed" });
     expect(ctx.threadMetadata.get("thr_bound")).toMatchObject({
       aksMode: "orchestrator",
-      aksReadOnlyMode: "plan-command",
     });
     expect(ctx.threadMetadata.get("thr_bound")?.aksRole).toBeUndefined();
+    expect(ctx.threadMetadata.get("thr_bound")?.aksReadOnlyMode).toBeUndefined();
     const boundMetadata = { ...ctx.threadMetadata.get("thr_bound") };
 
     // Repeating the dispatch for the same thread is idempotent.
@@ -2748,8 +2776,8 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(b).toEqual({ action: "proceed" });
     expect(ctx.threadMetadata.get("thr_race_a")).toMatchObject({
       aksMode: "orchestrator",
-      aksReadOnlyMode: "plan-command",
     });
+    expect(ctx.threadMetadata.get("thr_race_a")?.aksReadOnlyMode).toBeUndefined();
     expect(ctx.threadMetadata.get("thr_race_b")).toMatchObject({
       aksMode: "worker",
       aksRole: "implementer",
@@ -2764,7 +2792,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(ctx.threadMetadata.get("thr_race_b")).toEqual(bBefore);
   });
 
-  it("allows read-only orchestrator mode on any provider and hides write/evidence tools", async () => {
+  it("allows orchestrator mode on any provider without forcing plan mode and hides evidence tools", async () => {
     const ctx = await setup({
       providers: [{ id: "plain-provider", available: true, capabilities: { permissionModes: ["full"] }, composerActions: [] }],
       threads: {
@@ -2786,8 +2814,9 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     }) as Record<string, any>;
     expect(switched.ok).toBe(true);
     expect(ctx.threadMetadata.get("thr_plain")).toMatchObject({
-      aksMode: "orchestrator", aksReadOnlyMode: "plan-command",
+      aksMode: "orchestrator",
     });
+    expect(ctx.threadMetadata.get("thr_plain")?.aksReadOnlyMode).toBeUndefined();
     expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
 
     const orchestrator = await ctx.harness.behavior.resolveAgentConfiguration(
@@ -2800,7 +2829,9 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(tools).not.toContain("aks_task_metrics");
     expect(tools).not.toContain("aks_task_check");
     expect(tools).not.toContain("aks_task_verify");
-    expect(orchestrator.instructions).toMatch(/read-only|plan mode/i);
+    expect(orchestrator.instructions).toMatch(/does not force Plan mode/i);
+    expect(orchestrator.instructions).toMatch(/never force Plan mode/i);
+    expect(orchestrator.instructions).not.toMatch(/NEVER ask the user to leave Plan mode/i);
     expect(orchestrator.instructions).not.toMatch(/write the production code/i);
 
     ctx.setThreadMode("thr_plain_orch", "orchestrator");
@@ -2811,7 +2842,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     )).rejects.toThrow(/not available/i);
   });
 
-  it("requires /plan for orchestrator on any provider without touching session options", async () => {
+  it("does not require /plan for orchestrator on any provider and clears stale read-only metadata", async () => {
     const ctx = await setup({
       providers: [{
         id: "plain-provider",
@@ -2838,34 +2869,18 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     }) as Record<string, any>;
     expect(switched.ok).toBe(true);
     expect(ctx.threadMetadata.get("thr_plain")?.aksMode).toBe("orchestrator");
+    expect(ctx.threadMetadata.get("thr_plain")?.aksReadOnlyMode).toBeUndefined();
 
-    ctx.setThreadMode("thr_plain", "orchestrator");
+    ctx.setThreadMode("thr_plain", "orchestrator", { aksReadOnlyMode: "plan-command" });
     const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
-    const rejected = await hook!({
+    const accepted = await hook!({
       initiator: "user",
       input: { text: "привет", blocks: [] },
       project: { id: "proj_plain", kind: "standard", name: "Plain", gitRemoteUrl: null },
       thread: { id: "thr_plain", projectId: "proj_plain", providerId: "plain-provider" },
     } as never) as Record<string, any>;
-    expect(rejected.action).toBe("reject");
-    expect(String(rejected.message)).toMatch(/\/plan/i);
-    const accepted = await hook!({
-      initiator: "user",
-      input: {
-        text: "/plan привет",
-        blocks: [{
-          type: "text",
-          text: "/plan привет",
-          mentions: [{
-            start: 0, end: 5,
-            resource: { kind: "command", trigger: "/", name: "plan", source: "command", origin: "builtin", label: "plan", argumentHint: null },
-          }],
-        }],
-      },
-      project: { id: "proj_plain", kind: "standard", name: "Plain", gitRemoteUrl: null },
-      thread: { id: "thr_plain", projectId: "proj_plain", providerId: "plain-provider" },
-    } as never) as Record<string, any>;
     expect(accepted).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.get("thr_plain")?.aksReadOnlyMode).toBeUndefined();
     expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
   });
 

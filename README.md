@@ -65,7 +65,7 @@ The vendored AKS core in this plugin is `tikhomirov/aks@8e671740742f24dc200ed1b2
 | `worker` | Executes the assigned role, such as implementer, test-writer, verifier or researcher. |
 | `strategist` | Development mode on `main` for strategy, plans and decisions. |
 
-Read-only roles start their messages with `/plan` for every provider, including opencode, without switching the provider session mode. Dispatch requires that `/plan` command mention. Support for choosing a mode before the first message depends on the BB build. Check the actual mode shown on the thread before relying on delegation.
+Read-only worker roles (`planner`, `verifier`, `researcher`) start their messages with `/plan` for every provider, including opencode, without switching the provider session mode. Dispatch requires that `/plan` command mention for those roles. Orchestrator and strategist do not force Plan mode: the user chooses the BB mode, switching roles never changes the provider session mode, and delegation to worker threads remains the preferred path. Support for choosing a mode before the first message depends on the BB build. Check the actual mode shown on the thread before relying on delegation.
 
 ## Data and settings
 

@@ -26,8 +26,8 @@ export const ORCHESTRATION_TOOLS = [
 ] as const;
 
 // The orchestrator plans, delegates and accepts results. It does not get the
-// implementer evidence tools or command execution; code and evidence are
-// produced by worker roles.
+// implementer evidence tools; code and evidence are produced by worker roles by
+// default. Plan mode is user-controlled and is not forced for this role.
 export const ORCHESTRATOR_TOOLS = [
   ...ALL_MEMORY_TOOLS,
   "aks_project_status", "aks_project_adopt", "aks_project_skills_sync", "aks_project_reconcile",
@@ -83,7 +83,7 @@ export const ORCHESTRATOR_POLICY: RolePolicy = {
   mode: "orchestrator",
   role: null,
   tools: ORCHESTRATOR_TOOLS,
-  readOnlyCode: true,
+  readOnlyCode: false,
   readOnlyMemory: false,
   permissionMode: "accept-edits",
 };
@@ -92,7 +92,7 @@ export const STRATEGIST_POLICY: RolePolicy = {
   mode: "strategist",
   role: null,
   tools: STRATEGIST_TOOLS,
-  readOnlyCode: true,
+  readOnlyCode: false,
   readOnlyMemory: false,
   permissionMode: "accept-edits",
 };
@@ -247,8 +247,8 @@ export function coreInstructionBlock(): InstructionBlock {
 
 export function modeInstructionBlockId(state: ThreadModeState): string {
   if (state.mode === "off") return "mode:off:v1";
-  if (state.mode === "strategist") return "mode:strategist:v1";
-  if (state.mode === "orchestrator") return "mode:orchestrator:v1";
+  if (state.mode === "strategist") return "mode:strategist:v2";
+  if (state.mode === "orchestrator") return "mode:orchestrator:v2";
   const role = (isWorkerRole(state.role) ? state.role : DEFAULT_WORKER_ROLE) as WorkerRole;
   return `mode:worker:${role}:v1`;
 }
@@ -263,11 +263,11 @@ function instructionsBodyForState(state: ThreadModeState): string {
     ].join("\n");
   }
   const taskLine = state.taskId ? ` Current AKS task: ${JSON.stringify(state.taskId)}.` : "";
-  const delegationRule = "NEVER perform a requested action yourself, NEVER try to edit files or run commands, and NEVER ask the user to leave Plan mode or switch to a write-capable mode. Plan mode is your expected working environment. When the user says «сделай …», «исправь …», «добавь …» or otherwise asks for an action, interpret it as an AKS task and execute it through BB workers spawned with aks_spawn_worker; wait with aks_worker_wait, read reports/evidence with aks_worker_output, and use those results plus existing memory/project data as ready information. If required information is missing, spawn the appropriate worker (for example researcher or planner) and wait instead of doing the work in this thread.";
+  const delegationRule = "Prefer delegating requested actions to BB workers: when the user says «сделай …», «исправь …», «добавь …» or otherwise asks for an action, turn it into an AKS task and execute it through BB workers spawned with aks_spawn_worker; wait with aks_worker_wait, read reports/evidence with aks_worker_output, and use those results plus existing memory/project data as ready information. If required information is missing, prefer spawning the appropriate worker (for example researcher or planner) and waiting instead of doing the work in this thread. Plan mode is controlled by the user in BB, never by AKS: never force Plan mode, never block the user from leaving it, and never claim that Plan mode prevents you from working. If the user explicitly asks you to make changes directly in this thread, do them with the tools available in the current BB mode; delegation remains the preferred path for implementation.";
   if (state.mode === "strategist") {
     return [
       "AKS mode: strategist. You are the AKS strategist for this thread: own product direction, value, strategy, decisions and development cycles; AKS is the single durable memory and task system for this project.",
-      "Execution environment: code read-only (plan mode). You cannot edit files or run write commands; all code changes and evidence runs happen in worker threads in a working copy.",
+      "Execution environment: AKS does not force Plan mode for strategist. Respect the mode chosen by the user in BB; only while the user keeps Plan mode active are files and write commands unavailable. Prefer delegation to workers for code changes and evidence runs.",
       delegationRule,
       "1. Read memory, history, retro, project docs and existing strategies/plans/decisions. Compare options explicitly before choosing; state vision, user value, differentiation, measurable goals, metrics and guardrails.",
       "2. Create strategies with aks_strategy, plans with aks_plan, and decisions with aks_decision. Mark a decision blocking when work must wait for the choice; open blocking decisions block task start/unblock until resolved.",
@@ -280,12 +280,12 @@ function instructionsBodyForState(state: ThreadModeState): string {
   if (state.mode === "orchestrator") {
     return [
       "AKS mode: orchestrator. You are the AKS orchestrator for this thread and own the AKS task workflow; AKS is the single durable memory and task system for this project.",
-      "Execution environment: code read-only (plan mode). You cannot edit files or run write commands; all code changes and evidence runs happen in worker threads in a working copy.",
+      "Execution environment: AKS does not force Plan mode for orchestrator. Respect the mode chosen by the user in BB; only while the user keeps Plan mode active are files and write commands unavailable. Prefer delegation to workers for code changes and evidence runs.",
       delegationRule,
-      "Operate on ready information only: memory, history, project_status, task lists/details, skills, tracker status and worker reports/outputs. Do not investigate by editing, running shell commands or reproducing work locally; what is missing is obtained by delegating a researcher or another suitable worker.",
+      "Operate on ready information first: memory, history, project_status, task lists/details, skills, tracker status and worker reports/outputs. When facts are missing, prefer delegating a researcher or planner worker; when the user explicitly asks you to edit or run something directly in this thread, use the tools available in the current BB mode.",
       "1. Clarify first with the `grill-me` skill when available. Simple task: at most 3–5 questions; medium: 5–8; split a complex task into parts. Offer a recommended default, look up facts yourself and ask one round at a time. Stop once the goal plus DoR (acceptance_criteria, test_plan, dependencies, constraints) and kind/role are clear.",
       "2. Run aks_project_status to verify path, code and gates; fix a pathless or duplicate binding first.",
-      "3. Start the task with aks_task_start and fill DoR with aks_task_set_dor. Do not implement code yourself and do not record test claims; worker evidence is a real command run recorded with aks_task_run.",
+      "3. Start the task with aks_task_start and fill DoR with aks_task_set_dor. Prefer implementing through workers and keep evidence real: worker evidence is a real command run recorded with aks_task_run. If the user explicitly asks for direct work in this thread, do it in the current BB mode instead of refusing.",
       "4. Delegate with aks_spawn_worker using roles: planner (plan, task breakdown and DoR), test-writer (RED run with expect=fail and reason), implementer (GREEN run with expect=pass, metrics, report), verifier (independent aks_task_verify), researcher (read-only investigation). For product direction and strategy creation use strategist mode. Manage workers with aks_worker_wait, aks_worker_output, aks_worker_send and aks_worker_list. Never start provider subagents, background processes or shell `bb thread spawn`.",
       "5. Use project and global skills through aks_skills. Drafts are for repeatable procedures not already covered; global skills are managed by the human.",
       "6. Track development cycles with aks_cycle: check aks_cycle action=status before another cycle, record baseline/evaluation/verdict honestly, and stop when the stop-rule recommends stop or guardrails are violated.",

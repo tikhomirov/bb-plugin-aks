@@ -136,11 +136,11 @@ const THREAD_MODE_HELP: Array<{
     id: "strategist",
     tone: "violet",
     tagline: "направление и стратегия",
-    readOnly: true,
     points: [
       "Ценность, стратегии, планы, циклы, метрики и guardrails: aks_strategy, aks_plan, aks_cycle, aks_decision.",
       "Blocking-решения блокируют старт и разблокировку задач.",
       "Может запускать worker-диалоги для декомпозиции и проверки направления.",
+      "Plan mode не навязывается: режим BB выбирает пользователь, делегирование остаётся предпочтительным.",
       "Отличие от orchestrator: определяет «зачем и что делать», а не исполняет конкретные задачи.",
     ],
   },
@@ -148,10 +148,9 @@ const THREAD_MODE_HELP: Array<{
     id: "orchestrator",
     tone: "success",
     tagline: "цикл задач и worker-диалоги",
-    readOnly: true,
     points: [
       "DoR, роли, worker-диалоги и закрытие задач: aks_project_status, aks_task_start, aks_task_set_dor, aks_task_assign, aks_spawn_worker, aks_worker_*, aks_task_done, aks_retro.",
-      "Сам не пишет код и не запускает команды — делегирует ролям.",
+      "Предпочитает делегировать реализацию ролям; Plan mode не навязывается и не блокирует работу в выбранном режиме BB.",
       "Проверяет доказательства на текущей ревизии и закрывает только после гейтов TDD/DoR/DoD.",
       "Отличие от strategist: исполняет задачи в выбранном направлении, а не задаёт продуктовую стратегию.",
     ],
@@ -4580,7 +4579,7 @@ function aksModeLabel(mode: string, role: string | null): string {
 
 function aksModeDescription(mode: string, role: string | null): string {
   if (mode === "strategist") {
-    return "Режим стратега: направление, ценность, стратегии, планы, циклы, решения и оркестрация worker-диалогов; код read-only";
+    return "Режим стратега: направление, ценность, стратегии, планы, циклы, решения и оркестрация worker-диалогов";
   }
   if (mode === "orchestrator") {
     return "Режим оркестратора: задачи, гейты, проектные навыки и worker-диалоги BB";
