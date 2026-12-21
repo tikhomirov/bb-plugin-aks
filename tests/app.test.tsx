@@ -1174,6 +1174,7 @@ describe("AKS Memory page", () => {
       ["DoD вкл", "DoD — перед закрытием пройдены тесты нужных типов, mutation и статанализ, готов отчёт и есть независимая проверка"],
     ] as const) {
       const trigger = popupSlot.getByText(label).parentElement!;
+      expect(trigger.className).toContain("cursor-default");
       fireEvent.mouseEnter(trigger);
       expect(popupSlot.getByRole("tooltip").textContent).toBe(tooltip);
       fireEvent.mouseLeave(trigger);
@@ -1222,6 +1223,9 @@ describe("AKS Memory page", () => {
     const modeGroup = popupSlot.getByRole("group", { name: "Выбор режима AKS" });
     expect(modeGroup.className).toContain("grid-cols-2");
     expect(modeGroup.className).not.toContain("grid-cols-4");
+    expect(modeSection.parentElement?.className).toContain("md:grid-cols-");
+    expect(modeSection.parentElement?.parentElement?.className).toContain("w-full");
+    expect(modeSection.parentElement?.parentElement?.className).not.toContain("460px");
 
     const orchestratorMenuTrigger = popupSlot.getByRole("button", { name: /^Режим оркестратора/ });
     expect(orchestratorMenuTrigger.getAttribute("aria-expanded")).toBe("false");

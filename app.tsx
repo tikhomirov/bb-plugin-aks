@@ -259,7 +259,7 @@ function HoverTip({
   const id = useId();
   return (
     <span
-      className={cn("relative inline-flex", className)}
+      className={cn("relative inline-flex cursor-default", className)}
       {...(focusable ? { tabIndex: 0 } : {})}
       aria-describedby={open ? id : undefined}
       onMouseEnter={() => setOpen(true)}
@@ -5096,9 +5096,9 @@ function AksPanel() {
   const qualityTarget = projectFileTarget(project?.hostId, quality?.qualityFile);
 
   return (
-    <div className="w-[min(92vw,460px)] space-y-3 p-4 text-sm">
-      <header className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
+    <div className="w-full min-w-0 space-y-3 p-3 text-sm sm:p-4">
+      <header className="flex items-start justify-between gap-3 sm:items-center">
+        <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <Icon name="Brain" className="size-4 text-muted-foreground" aria-hidden />
             <span className="font-semibold">AKS</span>
@@ -5113,7 +5113,7 @@ function AksPanel() {
             {currentRole ? <Badge tone="info">{currentRole}</Badge> : null}
             {state?.taskId ? <Badge tone="success">{state.taskId}</Badge> : null}
           </div>
-          <p className="mt-1 text-xs text-muted-foreground">
+          <p className="mt-1 text-xs leading-snug text-muted-foreground">
             {threadId
               ? aksModeDescription(currentMode, currentRole)
               : pendingModeSupported
@@ -5121,7 +5121,7 @@ function AksPanel() {
                 : "Выбор режима AKS до создания диалога недоступен в этой версии BB: новый диалог стартует как обычный BB-агент (off)."}
           </p>
         </div>
-        <Button variant="ghost" size="sm" onClick={() => composer.experimental_closePopup()}>
+        <Button variant="ghost" size="sm" className="shrink-0" onClick={() => composer.experimental_closePopup()}>
           Закрыть
         </Button>
       </header>
@@ -5137,7 +5137,8 @@ function AksPanel() {
         </div>
       ) : null}
 
-      <section className="rounded-lg border border-border/70 bg-background/40 p-3" aria-label="Режим AKS">
+      <div className="grid min-w-0 items-stretch gap-3 md:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
+      <section className="flex min-w-0 flex-col rounded-lg border border-border/70 bg-background/40 p-3" aria-label="Режим AKS">
         <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
           {threadId ? "Режим диалога" : "Режим нового диалога"}
         </span>
@@ -5302,7 +5303,7 @@ function AksPanel() {
             <button
               type="button"
               onClick={() => navigate.toPluginPanel("status", { experimental_search: "tab=modes" })}
-              className="mt-1 inline-flex text-xs font-medium text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:underline"
+              className="mt-auto self-start pt-1 inline-flex text-xs font-medium text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:underline"
             >
               Справка по режимам в настройках
             </button>
@@ -5311,7 +5312,7 @@ function AksPanel() {
       </section>
 
       <section
-        className="rounded-lg border border-border/70 bg-background/40 p-3"
+        className="flex min-w-0 flex-col rounded-lg border border-border/70 bg-background/40 p-3"
         aria-label="Проект"
         aria-busy={projectLoading || undefined}
       >
@@ -5440,6 +5441,7 @@ function AksPanel() {
           </p>
         )}
       </section>
+      </div>
 
     </div>
   );
