@@ -137,7 +137,6 @@ export const settingsSchema = z.object({
   aksHome: z.string(),
   autoHealProjects: z.boolean(),
   skillsRouterEnabled: z.boolean(),
-  modeExecutionDefaults: z.string(),
 });
 
 const graphNodeSchema = z.object({
@@ -459,10 +458,18 @@ export const planningStateSchema = z.object({
 });
 export type PlanningState = z.infer<typeof planningStateSchema>;
 
+const workerExecutionSchema = z.object({
+  providerId: z.string().optional(),
+  model: z.string().optional(),
+  reasoningLevel: z.string().optional(),
+  serviceTier: z.string().optional(),
+}).strict();
+
 const dashboardSchema = z.object({
   generatedAt: z.string(),
   activation: activationStatusSchema,
   settings: settingsSchema,
+  modeDefaults: z.record(z.string(), workerExecutionSchema).optional(),
   loadError: z.string().nullable(),
   storage: z.object({
     memoryDb: z.string(),
@@ -616,14 +623,8 @@ type HostDashboard = Omit<
   projects: HostProject[];
 };
 
-const workerExecutionSchema = z.object({
-  providerId: z.string().optional(),
-  model: z.string().optional(),
-  reasoningLevel: z.string().optional(),
-  serviceTier: z.string().optional(),
-}).strict();
-
 const MODE_DEFAULT_KEYS = ["off", "strategist", "orchestrator", "worker"] as const;
+const MODE_DEFAULTS_STORAGE_KEY = "mode-execution-defaults";
 
 export const projectStateSchema = z.object({
   id: z.string(),
@@ -713,6 +714,15 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       settings: settingsSchema,
       activation: activationStatusSchema,
+    }),
+  },
+  aks_mode_defaults_update: {
+    input: z.object({
+      defaults: z.record(z.string(), workerExecutionSchema),
+    }).strict(),
+    output: z.object({
+      ok: z.boolean(),
+      defaults: z.record(z.string(), workerExecutionSchema),
     }),
   },
   skills_router_update: {
@@ -1647,12 +1657,6 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Skills router: hide the full AKS skill catalog and expose only the skill-router router",
       default: false,
     },
-    modeExecutionDefaults: {
-      type: "string",
-      label: "Default provider/model/reasoning per thread mode (JSON; empty uses BB defaults)",
-      default: "",
-      experimental_schema: z.string().max(8000),
-    },
   });
 
   const host = bb.hosts.experimental_client({ contract: hostContract });
@@ -1706,7 +1710,6 @@ export default async function plugin(bb: BbPluginApi) {
       aksHome: values.aksHome,
       autoHealProjects: values.autoHealProjects,
       skillsRouterEnabled: values.skillsRouterEnabled,
-      modeExecutionDefaults: values.modeExecutionDefaults,
     };
   }
 
@@ -2010,29 +2013,42 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   function parseModeExecutionDefaults(raw: unknown): Partial<Record<AksMode, WorkerExecution>> {
-    if (typeof raw !== "string" || !raw.trim()) return {};
-    try {
-      const parsed = JSON.parse(raw) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-      const source = parsed as Record<string, unknown>;
-      const result: Partial<Record<AksMode, WorkerExecution>> = {};
-      for (const mode of MODE_DEFAULT_KEYS) {
-        const execution = parseExecution(source[mode]);
-        if (execution?.providerId && execution.model) result[mode] = execution;
+    let source: unknown = raw;
+    if (typeof raw === "string") {
+      if (!raw.trim()) return {};
+      try {
+        source = JSON.parse(raw) as unknown;
+      } catch {
+        return {};
       }
-      return result;
+    }
+    if (!source || typeof source !== "object" || Array.isArray(source)) return {};
+    const record = source as Record<string, unknown>;
+    const result: Partial<Record<AksMode, WorkerExecution>> = {};
+    for (const mode of MODE_DEFAULT_KEYS) {
+      const execution = parseExecution(record[mode]);
+      if (execution?.providerId && execution.model) result[mode] = execution;
+    }
+    return result;
+  }
+
+  async function modeExecutionDefaults(): Promise<Partial<Record<AksMode, WorkerExecution>>> {
+    try {
+      const stored = await bb.storage.kv.get<unknown>(MODE_DEFAULTS_STORAGE_KEY);
+      return parseModeExecutionDefaults(stored);
     } catch {
       return {};
     }
   }
 
-  async function modeExecutionDefaults(): Promise<Partial<Record<AksMode, WorkerExecution>>> {
-    try {
-      const values = await settings.get();
-      return parseModeExecutionDefaults(values.modeExecutionDefaults);
-    } catch {
-      return {};
+  async function saveModeExecutionDefaults(raw: unknown): Promise<Partial<Record<AksMode, WorkerExecution>>> {
+    const defaults = parseModeExecutionDefaults(raw);
+    if (Object.keys(defaults).length) {
+      await bb.storage.kv.set(MODE_DEFAULTS_STORAGE_KEY, defaults);
+    } else {
+      await bb.storage.kv.delete(MODE_DEFAULTS_STORAGE_KEY);
     }
+    return defaults;
   }
 
   function toolCallId(ctx: PluginAgentToolContext): string {
@@ -3133,6 +3149,7 @@ export default async function plugin(bb: BbPluginApi) {
       generatedAt: new Date().toISOString(),
       activation,
       settings: settingsView,
+      modeDefaults: await modeExecutionDefaults(),
       loadError,
       storage: hostData.storage,
       config: hostData.config,
@@ -3509,6 +3526,11 @@ export default async function plugin(bb: BbPluginApi) {
         settings: settingsPublic(next),
         activation: publicStatus(activation),
       };
+    },
+    aks_mode_defaults_update: async (input) => {
+      const defaults = await saveModeExecutionDefaults(input.defaults);
+      safeRealtimePublish("dashboard-changed", {});
+      return { ok: true, defaults };
     },
     skills_router_update: async (input) => {
       const next = await settings.experimental_set({ skillsRouterEnabled: input.enabled });

@@ -143,14 +143,6 @@ function parseModeDefaults(raw: unknown): ModeDefaultsMap {
   return result;
 }
 
-function serializeModeDefaults(defaults: ModeDefaultsMap): string {
-  const ordered: Record<string, ModeDefaultValue> = {};
-  for (const mode of ["off", "strategist", "orchestrator", "worker"] as const) {
-    if (defaults[mode]) ordered[mode] = defaults[mode]!;
-  }
-  return Object.keys(ordered).length ? JSON.stringify(ordered) : "";
-}
-
 const THREAD_MODE_HELP: Array<{
   id: AksThreadMode;
   tone: Tone;
@@ -3986,7 +3978,7 @@ function ModeDefaultPicker({
   }
   return (
     <div className="flex flex-wrap items-center gap-2 sm:justify-end">
-      <span className="text-xs text-muted-foreground">По умолчанию BB</span>
+      <span className="text-xs text-muted-foreground">Как в проекте / BB</span>
       <Button
         size="sm"
         variant="outline"
@@ -4187,26 +4179,27 @@ function ModesTab({
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const [modeDefaults, setModeDefaults] = useState<ModeDefaultsMap>(() => (
-    parseModeDefaults(data.settings.modeExecutionDefaults)
+    parseModeDefaults(data.modeDefaults)
   ));
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [openMode, setOpenMode] = useState<AksThreadMode | null>(null);
-  const settingsKey = data.settings.modeExecutionDefaults;
+  const settingsKey = JSON.stringify(data.modeDefaults ?? {});
 
   useEffect(() => {
-    setModeDefaults(parseModeDefaults(settingsKey));
-  }, [settingsKey]);
+    setModeDefaults(parseModeDefaults(data.modeDefaults));
+  }, [settingsKey, data.modeDefaults]);
 
   const persist = (next: ModeDefaultsMap) => {
     setModeDefaults(next);
     setSaving(true);
     setError(null);
     setMessage(null);
-    rpc.call("settings_update", {
-      modeExecutionDefaults: serializeModeDefaults(next),
-    }).then(() => {
+    rpc.call("aks_mode_defaults_update", {
+      defaults: next,
+    }).then((result) => {
+      setModeDefaults(parseModeDefaults(result.defaults));
       setMessage("Модели по умолчанию сохранены");
       onChanged();
     }, (cause: unknown) => {
@@ -4216,13 +4209,15 @@ function ModesTab({
 
   return (
     <div className="space-y-2">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-        <span className="text-xs text-muted-foreground">
-          Нажмите на режим, чтобы раскрыть детали. Модели сохраняются сразу.
-        </span>
-        {saving ? <span className="text-xs text-muted-foreground">Сохранение…</span> : null}
-        {message ? <span role="status" className="text-xs text-emerald-600 dark:text-emerald-400">{message}</span> : null}
-        {error ? <span role="alert" className="text-xs text-destructive">{error}</span> : null}
+      <div className="space-y-1 px-1">
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          Режимы задают роль агента и доступные инструменты: strategist выбирает направление и стратегию, orchestrator ведёт задачи AKS и делегирует worker-диалогам, worker выполняет конкретную роль. Модель по умолчанию применяется при выборе режима в новом диалоге и для дочерних worker-диалогов; если она не задана, действуют настройки проекта или раздела и BB.
+        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          {saving ? <span className="text-xs text-muted-foreground">Сохранение…</span> : null}
+          {message ? <span role="status" className="text-xs text-emerald-600 dark:text-emerald-400">{message}</span> : null}
+          {error ? <span role="alert" className="text-xs text-destructive">{error}</span> : null}
+        </div>
       </div>
       <div className="overflow-hidden rounded-xl border border-border/80 bg-card/50">
         {THREAD_MODE_HELP.map((mode, index) => {
@@ -5438,6 +5433,21 @@ function AksPanel() {
   );
 }
 
+function ModeSettingsSection() {
+  const navigate = useBbNavigate();
+  return (
+    <div className="flex justify-end">
+      <Button
+        size="sm"
+        variant="outline"
+        onClick={() => navigate.toPluginPanel("status", { experimental_search: "tab=modes" })}
+      >
+        Открыть в AKS Memory
+      </Button>
+    </div>
+  );
+}
+
 export default definePluginApp((app) => {
   app.slots.navPanel({
     id: "aks-status",
@@ -5445,6 +5455,12 @@ export default definePluginApp((app) => {
     icon: "Brain",
     path: "status",
     component: AKSApp,
+  });
+  app.slots.settingsSection({
+    id: "mode-defaults",
+    title: "Режимы диалога",
+    description: "Модели по умолчанию для режимов и справка.",
+    component: ModeSettingsSection,
   });
   app.composer.customize({
     id: "aks-workflow",

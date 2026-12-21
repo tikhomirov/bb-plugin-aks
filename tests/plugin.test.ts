@@ -3471,14 +3471,20 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     const ctx = await setup({
       bbProjects: [{ id: "proj_orch", name: "Orchestrate BB", sources: [{ path: workspace }] }],
       threadEnvironmentId: "env_orch",
-      settings: { modeExecutionDefaults: JSON.stringify(modeExecutionDefaults) },
     });
     ctx.setThreadMode("thr_orch", "orchestrator");
     expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    const savedDefaults = await ctx.harness.behavior.callRpc("aks_mode_defaults_update", {
+      defaults: modeExecutionDefaults,
+    }) as Record<string, any>;
+    expect(savedDefaults).toEqual({ ok: true, defaults: modeExecutionDefaults });
     insertProject(ctx.root, { id: "p_orch", name: "Orchestrate", path: workspace, code: "ORC" });
     const context = { projectId: "proj_orch", threadId: "thr_orch" };
     const projectState = await ctx.harness.behavior.callRpc("project_state", { projectId: "proj_orch" }) as Record<string, any>;
     expect(projectState.modeDefaults).toEqual(modeExecutionDefaults);
+    const dashboardState = await ctx.harness.behavior.callRpc("dashboard", null) as Record<string, any>;
+    expect(dashboardState.modeDefaults).toEqual(modeExecutionDefaults);
+    expect(dashboardState.settings.modeExecutionDefaults).toBeUndefined();
 
     await ctx.harness.behavior.callAgentTool(
       "aks_task_start",

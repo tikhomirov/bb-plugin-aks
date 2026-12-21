@@ -46,8 +46,8 @@ function dashboard(overrides: Record<string, unknown> = {}) {
       aksHome: "",
       autoHealProjects: true,
       skillsRouterEnabled: false,
-      modeExecutionDefaults: "",
     },
+    modeDefaults: {},
     loadError: null,
     storage: {
       memoryDb: "/tmp/aks.db",
@@ -275,18 +275,35 @@ describe("AKS Memory page", () => {
     }
   });
 
+  it("registers a plugin settings section linking to thread mode settings", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const section = loaded.settingsSections[0]!;
+    expect(section).toMatchObject({ id: "mode-defaults", title: "Режимы диалога" });
+    const slot = renderSlot(section, {}, {});
+    try {
+      fireEvent.click(slot.getByRole("button", { name: "Открыть в AKS Memory" }));
+      expect(slot.navigateCalls).toContainEqual({
+        method: "toPluginPanel",
+        path: "status",
+        options: { experimental_search: "tab=modes" },
+      });
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
   it("renders collapsed thread modes with read-only badges and saves a default model from the row", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const base = dashboard();
-    const settingsUpdate = vi.fn(async (input: Record<string, unknown>) => ({
-      settings: { ...base.settings, ...input },
-      activation: base.activation,
+    const modeDefaultsUpdate = vi.fn(async (input: { defaults: Record<string, unknown> }) => ({
+      ok: true,
+      defaults: input.defaults,
     }));
     const slot = renderSlot(
       loaded.navPanels[0]!,
       { subPath: "", experimental_search: "?tab=modes" },
       {
-        rpc: { dashboard: () => base, settings_update: settingsUpdate },
+        rpc: { dashboard: () => base, aks_mode_defaults_update: modeDefaultsUpdate },
         context: { projectId: null, threadId: null },
         realtimeConnectionState: "connected",
       },
@@ -295,6 +312,7 @@ describe("AKS Memory page", () => {
       await slot.findByText("AKS Memory");
       expect(slot.getByRole("tab", { name: "Режимы диалога" }).getAttribute("aria-selected")).toBe("true");
       expect(slot.getByText("Режимы, права и модели по умолчанию")).toBeTruthy();
+      expect(slot.getByText(/Режимы задают роль агента и доступные инструменты/)).toBeTruthy();
       for (const mode of ["off", "strategist", "orchestrator", "worker"]) {
         expect(slot.getByRole("button", { name: `Подробнее о режиме ${mode}` })).toBeTruthy();
         expect(slot.getByRole("button", { name: `Выбрать модель для режима ${mode}` })).toBeTruthy();
@@ -319,12 +337,14 @@ describe("AKS Memory page", () => {
       fireEvent.change(within(row).getByLabelText("Model"), { target: { value: "sonnet" } });
       fireEvent.change(within(row).getByLabelText("Reasoning level"), { target: { value: "high" } });
       fireEvent.click(within(row).getByRole("button", { name: "Apply execution selection" }));
-      await vi.waitFor(() => expect(settingsUpdate).toHaveBeenCalledTimes(1));
-      expect(JSON.parse(String((settingsUpdate.mock.calls[0]![0] as Record<string, unknown>).modeExecutionDefaults))).toEqual({
-        orchestrator: {
-          providerId: "claude",
-          model: "sonnet",
-          reasoningLevel: "high",
+      await vi.waitFor(() => expect(modeDefaultsUpdate).toHaveBeenCalledTimes(1));
+      expect(modeDefaultsUpdate).toHaveBeenCalledWith({
+        defaults: {
+          orchestrator: {
+            providerId: "claude",
+            model: "sonnet",
+            reasoningLevel: "high",
+          },
         },
       });
       await slot.findByText("Модели по умолчанию сохранены");
@@ -1523,6 +1543,13 @@ describe("AKS Memory page", () => {
         kind: "new-thread" as const,
         projectId: "proj_demo",
       },
+      selection: {
+        projectId: "proj_demo",
+        providerId: "acp-opencode",
+        model: "project-default-model",
+        reasoningLevel: "medium",
+        serviceTier: "default",
+      },
     };
     const projectState = vi.fn(async () => ({
       id: "proj_demo",
@@ -1665,6 +1692,68 @@ describe("AKS Memory page", () => {
     fireEvent.click(slot.getByRole("button", { name: "Внедрить AKS в проект" }));
     await vi.waitFor(() => expect(projectAdopt).toHaveBeenCalledWith({ projectId: "proj_demo" }));
     slot.lifecycle.unmount();
+    } finally {
+      submissionApi.restore();
+    }
+  });
+
+  it("preserves the project/default composer model when a thread mode has no configured default", async () => {
+    const submissionApi = installSubmissionDataApi();
+    try {
+      const loaded = await loadPluginApp(() => import("../app"));
+      const popup = loaded.composerCustomizations[0]!.experimental_popups![0]!;
+      const composer = {
+        scope: {
+          kind: "new-thread" as const,
+          projectId: "proj_demo",
+        },
+        selection: {
+          projectId: "proj_demo",
+          providerId: "acp-opencode",
+          model: "project-default-model",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+        },
+      };
+      const projectState = vi.fn(async () => ({
+        id: "proj_demo",
+        name: "Demo BB",
+        aksProjectId: "p_demo",
+        code: "DEM",
+        path: "/tmp/demo",
+        modeDefaults: {},
+      }));
+      const pendingMode = vi.fn(async (input: { projectId: string; mode: string }) => ({
+        ok: true,
+        state: { projectId: input.projectId, mode: input.mode, role: null, updatedAt: 123 },
+      }));
+      const slot = renderSlot({ component: popup.component }, {}, {
+        context: { projectId: "proj_demo" },
+        composer,
+        rpc: {
+          project_state: projectState,
+          aks_thread_pending_state: vi.fn(async () => ({
+            projectId: "proj_demo", mode: "off", role: null, updatedAt: null,
+          })),
+          aks_thread_pending_mode: pendingMode,
+        },
+      });
+      try {
+        await slot.findByText("Demo BB");
+        fireEvent.click(slot.getByRole("button", { name: "orchestrator" }));
+        await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith(expect.objectContaining({
+          projectId: "proj_demo",
+          mode: "orchestrator",
+        })));
+        await slot.findByText(/Режим нового диалога: orchestrator/);
+        expect((slot.composer as unknown as { selections: unknown[] }).selections).toEqual([]);
+        expect((slot.composer as unknown as { selection: Record<string, unknown> }).selection).toMatchObject({
+          providerId: "acp-opencode",
+          model: "project-default-model",
+        });
+      } finally {
+        slot.lifecycle.unmount();
+      }
     } finally {
       submissionApi.restore();
     }
