@@ -1147,6 +1147,249 @@ describe("AKS Memory page", () => {
     slot.lifecycle.unmount();
   });
 
+  it("searches skills.sh online through RPC, shows suggestions/errors and a safe external link", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const data = {
+      ...base,
+      counts: { ...base.counts, skills: 1, skillsActive: 1, skillsDraft: 0 },
+      skills: [
+        {
+          name: "local-check",
+          status: "active",
+          scope: "global",
+          origin: "user",
+          description: "Use when checking local skills.",
+          usageCount: 0,
+          successCount: 0,
+          failureCount: 0,
+          lastUsedAt: null,
+          updatedAt: 2000,
+        },
+      ],
+    };
+    const searchOnline = vi.fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        message: "Предложения skills.sh (установка не выполняется автоматически)",
+        result: {
+          local: [{ name: "local-check", description: "Use when checking local skills." }],
+          online: { output: "online-hit — Use when testing skills.sh output" },
+        },
+      })
+      .mockResolvedValueOnce({ ok: false, message: "skills.sh недоступен" });
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: {
+          dashboard: () => data,
+          settings_update: vi.fn(),
+          activation_refresh: () => base.activation,
+          skills_sync: vi.fn(),
+          skills_search_online: searchOnline,
+        },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    await slot.findByText("AKS Memory");
+    fireEvent.click(slot.getByRole("tab", { name: /Skills/ }));
+    await slot.findByText("local-check");
+    fireEvent.change(slot.getByPlaceholderText("Поиск по навыкам"), { target: { value: "release check" } });
+
+    const externalLink = slot.getByRole("link", { name: /Открыть на skills.sh/ });
+    expect(externalLink.getAttribute("href")).toBe("https://skills.sh/?q=release%20check");
+    expect(externalLink.getAttribute("target")).toBe("_blank");
+    expect(externalLink.getAttribute("rel")).toBe("noopener noreferrer");
+
+    const searchButton = slot.getByRole("button", { name: "Искать на skills.sh" });
+    fireEvent.click(searchButton);
+    await vi.waitFor(() => expect(searchOnline).toHaveBeenCalledWith({ query: "release check" }));
+    await slot.findByText(/online-hit/);
+    expect(slot.getByRole("region", { name: "Результаты поиска на skills.sh" })).toBeTruthy();
+    expect(slot.getByText(/установка не выполняется автоматически/)).toBeTruthy();
+
+    await vi.waitFor(() => expect((slot.getByRole("button", { name: "Искать на skills.sh" }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(slot.getByRole("button", { name: "Искать на skills.sh" }));
+    await vi.waitFor(() => expect(searchOnline).toHaveBeenCalledTimes(2));
+    const alert = await slot.findByRole("alert");
+    expect(alert.textContent).toContain("skills.sh недоступен");
+    slot.lifecycle.unmount();
+  });
+
+  it("loads an editable global skill, prefills the form, saves changes and refreshes", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const data = {
+      ...base,
+      counts: { ...base.counts, skills: 3, skillsActive: 3, skillsDraft: 0 },
+      skills: [
+        {
+          name: "release-check",
+          status: "active",
+          scope: "global",
+          origin: "user",
+          description: "Use when preparing a release.",
+          usageCount: 1,
+          successCount: 1,
+          failureCount: 0,
+          lastUsedAt: null,
+          updatedAt: 2000,
+        },
+        {
+          name: "managed-check",
+          status: "active",
+          scope: "global",
+          origin: "external",
+          description: "Use when checking managed skills.",
+          usageCount: 0,
+          successCount: 0,
+          failureCount: 0,
+          lastUsedAt: null,
+          updatedAt: 2000,
+        },
+        {
+          name: "project-check",
+          status: "active",
+          scope: "project",
+          origin: "agent",
+          description: "Use when checking project skills.",
+          usageCount: 0,
+          successCount: 0,
+          failureCount: 0,
+          lastUsedAt: null,
+          updatedAt: 2000,
+          projectId: "p_demo",
+          projectName: "Demo",
+          bbProjectId: "proj_demo",
+        },
+      ],
+    };
+    const dashboardCall = vi.fn(() => data);
+    const skillsGet = vi.fn(async () => ({
+      ok: true,
+      skill: { description: "Use when preparing a release." },
+      content: "---\nname: release-check\ndescription: \"Use when preparing a release.\"\n---\n\nOld procedure body that is long enough.",
+    }));
+    const skillsDraft = vi.fn(async () => ({ ok: true, message: "Черновик навыка release-check обновлён" }));
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: {
+          dashboard: dashboardCall,
+          settings_update: vi.fn(),
+          activation_refresh: () => base.activation,
+          skills_sync: vi.fn(),
+          skills_get: skillsGet,
+          skills_draft: skillsDraft,
+        },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    await slot.findByText("AKS Memory");
+    fireEvent.click(slot.getByRole("tab", { name: /Skills/ }));
+    await slot.findByText("release-check");
+
+    const managedCard = slot.getByText("managed-check").closest("li")!;
+    const managedEdit = within(managedCard).getByRole("button", { name: "Редактировать" }) as HTMLButtonElement;
+    expect(managedEdit.disabled).toBe(true);
+    expect(within(managedCard).getByText("Управляется источником")).toBeTruthy();
+    const projectCard = slot.getByText("project-check").closest("li")!;
+    const projectEdit = within(projectCard).getByRole("button", { name: "Редактировать" }) as HTMLButtonElement;
+    expect(projectEdit.disabled).toBe(true);
+    expect(within(projectCard).getByText(/редактируются в проекте/)).toBeTruthy();
+
+    const editableCard = slot.getByText("release-check").closest("li")!;
+    fireEvent.click(within(editableCard).getByRole("button", { name: "Редактировать" }));
+    await vi.waitFor(() => expect(skillsGet).toHaveBeenCalledWith({ name: "release-check" }));
+    await slot.findByText("Редактирование навыка release-check");
+    const nameInput = slot.getByLabelText("Имя (slug)") as HTMLInputElement;
+    expect(nameInput.value).toBe("release-check");
+    expect(nameInput.readOnly).toBe(true);
+    expect((slot.getByLabelText("Когда использовать") as HTMLInputElement).value).toBe("Use when preparing a release.");
+    expect((slot.getByLabelText("Процедура") as HTMLTextAreaElement).value)
+      .toBe("Old procedure body that is long enough.");
+
+    fireEvent.change(slot.getByLabelText("Когда использовать"), {
+      target: { value: "Use when preparing a verified release." },
+    });
+    fireEvent.change(slot.getByLabelText("Процедура"), {
+      target: { value: "1. Run the full test suite.\n2. Tag the release and verify the artifacts." },
+    });
+    fireEvent.click(slot.getByRole("button", { name: "Сохранить изменения" }));
+    await vi.waitFor(() => expect(skillsDraft).toHaveBeenCalledWith({
+      name: "release-check",
+      description: "Use when preparing a verified release.",
+      body: "1. Run the full test suite.\n2. Tag the release and verify the artifacts.",
+    }));
+    await slot.findByText("Черновик навыка release-check обновлён");
+    expect(slot.queryByText("Редактирование навыка release-check")).toBeNull();
+    expect(dashboardCall.mock.calls.length).toBeGreaterThanOrEqual(2);
+    slot.lifecycle.unmount();
+  });
+
+  it("closes skill editing on cancel without saving", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const data = {
+      ...base,
+      counts: { ...base.counts, skills: 1, skillsActive: 1, skillsDraft: 0 },
+      skills: [
+        {
+          name: "cancel-check",
+          status: "active",
+          scope: "global",
+          origin: "agent",
+          description: "Use when checking cancel behaviour.",
+          usageCount: 0,
+          successCount: 0,
+          failureCount: 0,
+          lastUsedAt: null,
+          updatedAt: 2000,
+        },
+      ],
+    };
+    const skillsGet = vi.fn(async () => ({
+      ok: true,
+      skill: { description: "Use when checking cancel behaviour." },
+      content: "---\nname: cancel-check\n---\n\nOriginal body that should stay unchanged after cancel.",
+    }));
+    const skillsDraft = vi.fn(async () => ({ ok: true, message: "не должно вызываться" }));
+    const slot = renderSlot(
+      loaded.navPanels[0]!,
+      { subPath: "" },
+      {
+        rpc: {
+          dashboard: () => data,
+          settings_update: vi.fn(),
+          activation_refresh: () => base.activation,
+          skills_sync: vi.fn(),
+          skills_get: skillsGet,
+          skills_draft: skillsDraft,
+        },
+        context: { projectId: null, threadId: null },
+        realtimeConnectionState: "connected",
+      },
+    );
+    await slot.findByText("AKS Memory");
+    fireEvent.click(slot.getByRole("tab", { name: /Skills/ }));
+    await slot.findByText("cancel-check");
+    fireEvent.click(slot.getByRole("button", { name: "Редактировать" }));
+    await slot.findByText("Редактирование навыка cancel-check");
+    fireEvent.change(slot.getByLabelText("Процедура"), { target: { value: "Changed body that must not be saved at all." } });
+    fireEvent.click(slot.getByRole("button", { name: "Отмена" }));
+    expect(slot.queryByText("Редактирование навыка cancel-check")).toBeNull();
+    expect(skillsDraft).not.toHaveBeenCalled();
+
+    fireEvent.click(slot.getByRole("button", { name: "Новый глобальный черновик" }));
+    expect(slot.getByLabelText("Имя (slug)")).toBeTruthy();
+    expect((slot.getByLabelText("Имя (slug)") as HTMLInputElement).value).toBe("");
+    slot.lifecycle.unmount();
+  });
+
   it("renders the compact AKS composer action and panel and toggles mode", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     expect(loaded.composerCustomizations).toHaveLength(1);

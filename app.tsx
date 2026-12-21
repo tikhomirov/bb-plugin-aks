@@ -2128,6 +2128,8 @@ function MemoryTab({ data }: { data: DashboardData }) {
   );
 }
 
+const SKILLS_SH_ORIGIN = "https:" + "//skills.sh";
+
 function SkillsTab({
   data,
   onChanged,
@@ -2141,10 +2143,15 @@ function SkillsTab({
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [draftOpen, setDraftOpen] = useState(false);
+  const [editingName, setEditingName] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const [draftDescription, setDraftDescription] = useState("");
   const [draftBody, setDraftBody] = useState("");
   const [projectTarget, setProjectTarget] = useState("");
+  const [online, setOnline] = useState<{
+    local: Array<Record<string, unknown>>;
+    output: string | null;
+  } | null>(null);
   const projectTargets = useMemo(
     () => data.projects.filter((project) => Boolean(project.bbProjectId)),
     [data.projects],
@@ -2212,17 +2219,98 @@ function SkillsTab({
     runAction(`${action}:${skill.name}`, rpc.call("skills_transition", { name: skill.name, action }));
   };
 
-  const createDraft = () => {
+  const closeDraft = () => {
+    setDraftOpen(false);
+    setEditingName(null);
+    setDraftName("");
+    setDraftDescription("");
+    setDraftBody("");
+  };
+
+  const toggleNewDraft = () => {
+    if (draftOpen && editingName === null) {
+      closeDraft();
+      return;
+    }
+    setEditingName(null);
+    setDraftName("");
+    setDraftDescription("");
+    setDraftBody("");
+    setDraftOpen(true);
+  };
+
+  const saveDraft = () => {
+    const name = editingName ?? draftName.trim();
     runAction("draft", rpc.call("skills_draft", {
-      name: draftName.trim(),
+      name,
       description: draftDescription.trim(),
       body: draftBody.trim(),
-    }), () => {
-      setDraftOpen(false);
-      setDraftName("");
-      setDraftDescription("");
-      setDraftBody("");
-    });
+    }), closeDraft);
+  };
+
+  const editHint = (skill: DashboardData["skills"][number]): string | null => {
+    if (skill.scope === "project") return "Проектные навыки редактируются в проекте";
+    if (skill.origin === "agent" || skill.origin === "user") return null;
+    return "Управляется источником";
+  };
+
+  const openEdit = (skill: DashboardData["skills"][number]) => {
+    if (editHint(skill)) return;
+    setBusy(`edit:${skill.name}`);
+    setMessage(null);
+    setError(null);
+    rpc.call("skills_get", { name: skill.name }).then((result) => {
+      if (!result.ok) {
+        setError(result.message ?? "Не удалось загрузить навык");
+        return;
+      }
+      const loaded = (result.skill && typeof result.skill === "object"
+        ? result.skill as { description?: unknown }
+        : null);
+      const description = typeof loaded?.description === "string" && loaded.description.trim()
+        ? loaded.description
+        : skill.description;
+      const raw = result.content ?? "";
+      const frontmatter = raw.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/);
+      setEditingName(skill.name);
+      setDraftName(skill.name);
+      setDraftDescription(description);
+      setDraftBody((frontmatter ? raw.slice(frontmatter[0].length) : raw).trim());
+      setDraftOpen(true);
+    }, (cause: unknown) => {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }).finally(() => setBusy(null));
+  };
+
+  const searchOnline = () => {
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    setBusy("online-search");
+    setMessage(null);
+    setError(null);
+    setOnline(null);
+    rpc.call("skills_search_online", { query: trimmed }).then((result) => {
+      const payload = result.result && typeof result.result === "object"
+        ? result.result as { local?: unknown; online?: unknown }
+        : null;
+      const local = Array.isArray(payload?.local)
+        ? payload.local.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+        : [];
+      const onlinePayload = payload?.online && typeof payload.online === "object"
+        ? payload.online as { output?: unknown; error?: unknown }
+        : null;
+      const output = typeof onlinePayload?.output === "string" ? onlinePayload.output : null;
+      const onlineError = typeof onlinePayload?.error === "string" ? onlinePayload.error : null;
+      if (!result.ok || onlineError) {
+        setError(onlineError ?? result.message ?? "Поиск на skills.sh недоступен");
+        setOnline({ local, output });
+        return;
+      }
+      setMessage(result.message);
+      setOnline({ local, output });
+    }, (cause: unknown) => {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }).finally(() => setBusy(null));
   };
 
   const routerStats = data.skillsRouterStats;
@@ -2277,18 +2365,66 @@ function SkillsTab({
           <Icon name={busy === "project-sync" ? "Spinner" : "RotateCcw"} className={cn("mr-1.5 size-4", busy === "project-sync" && "animate-spin")} aria-hidden />
           Синхронизировать проектные
         </Button>
-        <Button variant="outline" size="sm" onClick={() => setDraftOpen((open) => !open)}>
+        <Button variant="outline" size="sm" onClick={searchOnline} disabled={busy !== null || !query.trim()}>
+          <Icon name={busy === "online-search" ? "Spinner" : "Search"} className={cn("mr-1.5 size-4", busy === "online-search" && "animate-spin")} aria-hidden />
+          {busy === "online-search" ? "Поиск…" : "Искать на skills.sh"}
+        </Button>
+        <a
+          href={`${SKILLS_SH_ORIGIN}/?q=${encodeURIComponent(query.trim())}`}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <Icon name="ExternalLink" className="size-3.5" aria-hidden />
+          Открыть на skills.sh
+        </a>
+        <Button variant="outline" size="sm" onClick={toggleNewDraft}>
           <Icon name="Sparkles" className="mr-1.5 size-4" aria-hidden />
           Новый глобальный черновик
         </Button>
         {message ? <span className="text-xs text-emerald-600 dark:text-emerald-400">{message}</span> : null}
         {error ? <span role="alert" className="text-xs text-destructive">{error}</span> : null}
       </div>
+      {online ? (
+        <section
+          role="region"
+          aria-label="Результаты поиска на skills.sh"
+          className="rounded-xl border border-border/80 bg-background/40 p-4"
+        >
+          <h3 className="text-sm font-semibold">Предложения skills.sh</h3>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            Ничего не устанавливается автоматически: проверьте источник и установите навык вручную.
+          </p>
+          {online.local.length ? (
+            <ul className="mt-3 space-y-1.5 text-sm">
+              {online.local.map((item, index) => (
+                <li key={`${String(item.name ?? index)}-${index}`} className="break-words">
+                  <span className="font-mono text-xs font-medium">{String(item.name ?? "—")}</span>
+                  {typeof item.description === "string" && item.description ? (
+                    <span className="text-muted-foreground"> — {item.description}</span>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {online.output ? (
+            <pre className="mt-3 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border/60 bg-muted/30 p-3 font-mono text-xs">
+              {online.output}
+            </pre>
+          ) : (
+            <p className="mt-3 text-xs text-muted-foreground">Публичных совпадений нет или поиск не вернул текст.</p>
+          )}
+        </section>
+      ) : null}
       {draftOpen ? (
         <section className="rounded-xl border border-border/80 bg-background/40 p-4">
-          <h3 className="text-sm font-semibold">Черновик глобального навыка</h3>
+          <h3 className="text-sm font-semibold">
+            {editingName ? `Редактирование навыка ${editingName}` : "Черновик глобального навыка"}
+          </h3>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            Глобальные навыки управляются человеком; агент не может их менять. Черновик не виден агентам, пока вы не активируете его. Описание должно начинаться с «Use when …» или «Используй …».
+            {editingName
+              ? "Сохранение обновит навык с тем же именем. Проверьте описание и процедуру перед сохранением."
+              : "Глобальные навыки управляются человеком; агент не может их менять. Черновик не виден агентам, пока вы не активируете его. Описание должно начинаться с «Use when …» или «Используй …»."}
           </p>
           <div className="mt-3 grid gap-3 md:grid-cols-2">
             <div>
@@ -2298,6 +2434,7 @@ function SkillsTab({
                 className="mt-1 font-mono text-xs"
                 value={draftName}
                 onChange={(event) => setDraftName(event.target.value)}
+                readOnly={editingName !== null}
                 placeholder="release-check"
               />
             </div>
@@ -2326,12 +2463,14 @@ function SkillsTab({
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <Button
               size="sm"
-              onClick={createDraft}
+              onClick={saveDraft}
               disabled={busy !== null || !draftName.trim() || !draftDescription.trim() || !draftBody.trim()}
             >
-              {busy === "draft" ? "Создание…" : "Создать черновик"}
+              {busy === "draft"
+                ? (editingName ? "Сохранение…" : "Создание…")
+                : (editingName ? "Сохранить изменения" : "Создать черновик")}
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => setDraftOpen(false)} disabled={busy !== null}>
+            <Button variant="ghost" size="sm" onClick={closeDraft} disabled={busy !== null}>
               Отмена
             </Button>
           </div>
@@ -2339,7 +2478,9 @@ function SkillsTab({
       ) : null}
       {visible.length === 0 ? <EmptyState>Навыки не найдены.</EmptyState> : (
         <ul className="space-y-2">
-          {visible.map((skill) => (
+          {visible.map((skill) => {
+            const hint = editHint(skill);
+            return (
             <li key={skill.name} className="rounded-xl border border-border/70 bg-background/40 p-3">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div className="min-w-0 flex-1">
@@ -2365,6 +2506,30 @@ function SkillsTab({
                   </div>
                 </div>
                 <div className="flex shrink-0 flex-wrap items-center gap-1">
+                  {hint ? (
+                    <>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled
+                        aria-describedby={`aks-skill-edit-hint-${skill.name}`}
+                      >
+                        Редактировать
+                      </Button>
+                      <span id={`aks-skill-edit-hint-${skill.name}`} className="self-center text-[11px] text-muted-foreground">
+                        {hint}
+                      </span>
+                    </>
+                  ) : (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => openEdit(skill)}
+                      disabled={busy !== null}
+                    >
+                      {busy === `edit:${skill.name}` ? "Загрузка…" : "Редактировать"}
+                    </Button>
+                  )}
                   {skill.status === "draft" ? (
                     <Button
                       variant="outline"
@@ -2388,7 +2553,8 @@ function SkillsTab({
                 </div>
               </div>
             </li>
-          ))}
+            );
+          })}
         </ul>
       )}
     </div>

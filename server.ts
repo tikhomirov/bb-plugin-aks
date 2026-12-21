@@ -866,6 +866,27 @@ export const rpcContract = defineRpcContract({
     }).strict(),
     output: z.object({ ok: z.boolean(), message: z.string() }),
   },
+  skills_get: {
+    input: z.object({
+      name: z.string().trim().min(1).max(200),
+    }).strict(),
+    output: z.object({
+      ok: z.boolean(),
+      skill: z.unknown().optional(),
+      content: z.string().optional(),
+      message: z.string().optional(),
+    }),
+  },
+  skills_search_online: {
+    input: z.object({
+      query: z.string().trim().min(1).max(500),
+    }).strict(),
+    output: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      result: z.unknown().optional(),
+    }),
+  },
   aks_thread_state: {
     input: z.object({
       threadId: z.string().trim().min(1).max(512),
@@ -3686,6 +3707,49 @@ export default async function plugin(bb: BbPluginApi) {
         return {
           ok: true,
           message: `Черновик навыка ${result.name} ${result.existed ? "обновлён" : "создан"}`,
+        };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
+    skills_get: async (input, context) => {
+      try {
+        const result = await globalKnowledge(
+          { operation: "skills_get", input: { name: input.name } },
+          context?.experimental_signal,
+        ) as { skill?: unknown; content?: string } | null;
+        if (!result) {
+          return { ok: false, message: `Активный навык не найден: ${input.name}` };
+        }
+        return {
+          ok: true,
+          ...(result.skill !== undefined ? { skill: result.skill } : {}),
+          ...(typeof result.content === "string" ? { content: result.content } : {}),
+        };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
+    skills_search_online: async (input, context) => {
+      try {
+        const result = await globalKnowledge(
+          { operation: "skills_search", input: { query: input.query, online: true } },
+          context?.experimental_signal,
+        ) as {
+          local?: unknown[];
+          online?: { output?: string; error?: string } | null;
+        } | null;
+        const online = result?.online ?? null;
+        if (online?.error) {
+          return { ok: false, message: online.error, result };
+        }
+        const hasOutput = typeof online?.output === "string" && online.output.trim().length > 0;
+        return {
+          ok: true,
+          message: hasOutput
+            ? "Предложения skills.sh (установка не выполняется автоматически)"
+            : "На skills.sh ничего не найдено",
+          result,
         };
       } catch (error) {
         return { ok: false, message: messageOf(error) };
