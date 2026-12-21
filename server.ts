@@ -3065,22 +3065,25 @@ export default async function plugin(bb: BbPluginApi) {
     const managedTokens = Math.max(1, Math.ceil(managedChars / 4));
     const categories = new Set(managed.map((skill) => skill.category).filter(Boolean)).size;
     const categoryCount = Math.max(1, categories);
-    let totalSkills = managed.length;
-    let baselineTokens = managedTokens;
+    // A project-scoped BB catalog may omit the managed skills, especially while
+    // the router is on. Use it only to count additional names, never as the
+    // denominator of savings from the managed AKS catalog.
+    const allNames = new Set(managed.map((skill) => skill.name.trim().toLowerCase()));
+    const baselineTokens = managedTokens;
     try {
       const projectId = projects.find((project) => project.bbProjectId)?.bbProjectId;
       const skillsArea = (bb.sdk as unknown as {
-        skills?: { list?: (args: { projectId: string; environmentId: string | null }) => Promise<{ skills?: Array<{ name?: string; description?: string | null }> }> };
+        skills?: { list?: (args: { projectId: string; environmentId: string | null }) => Promise<{ skills?: Array<{ name?: string }> }> };
       }).skills;
       if (projectId && typeof skillsArea?.list === "function") {
         const result = await skillsArea.list({ projectId, environmentId: null });
-        const list = Array.isArray(result?.skills) ? result.skills : [];
-        if (list.length > 0) {
-          totalSkills = list.length;
-          baselineTokens = Math.max(1, Math.ceil(list.reduce((sum, skill) => sum + String(skill.name ?? "").length + String(skill.description ?? "").length + 4, 0) / 4));
+        for (const skill of Array.isArray(result?.skills) ? result.skills : []) {
+          const name = String(skill.name ?? "").trim().toLowerCase();
+          if (name && name !== "skill-router") allNames.add(name);
         }
       }
     } catch { /* fall back to the AKS catalog when BB skills are unavailable */ }
+    const totalSkills = allNames.size;
     const routerOverheadTokens = 42 + 350 + 260 + Math.round(managedTokens / categoryCount);
     const savingsTokens = Math.max(0, managedTokens - routerOverheadTokens);
     const savingsPercent = baselineTokens > 0 ? Math.round((savingsTokens / baselineTokens) * 100) : 0;
