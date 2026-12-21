@@ -1,3 +1,4 @@
+import { configureModules, moduleStatus } from './src/aks/modules.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import nodePath from 'node:path';
@@ -2598,6 +2599,23 @@ async function handleTrackerOperation(request) {
   }
 }
 
+function requireModule(request, project) {
+  const operation = request.operation;
+  const owner = [
+    [/^(remember|get|recall|forget)$/, 'memory'],
+    [/^history$/, 'history'],
+    [/^(project_)?skills?_/, 'skills'],
+    [/^(strategy|plan|decision)_/, 'strategy'],
+    [/^cycle_/, 'cycles'],
+    [/^tracker_/, 'integrations'],
+    [/^(task_(run|repair|record_test|verify|coverage|mutation|check)|tdd_status)$/, 'quality'],
+    [/^(task_|retro$)/, 'tasks'],
+  ].find(([pattern]) => pattern.test(operation))?.[1];
+  if (owner && !moduleStatus(paths({ home: request.home || undefined }), project).modules[owner].active) {
+    throw new Error('Module disabled: ' + owner);
+  }
+}
+
 try {
   const request = JSON.parse(await readStdin());
   assertRoleAllowsOperation(request.role, request.operation);
@@ -2613,15 +2631,27 @@ try {
       : undefined,
   };
   let result;
-  if (request.operation === 'status') {
+  if (request.operation === 'modules') {
+    const { args, project, preview } = request.input ?? {};
+    if (request.role || !Array.isArray(args) || args.some(arg => typeof arg !== 'string')) throw new Error('Invalid module request');
+    result = configureModules(paths({ home: request.home || undefined }), args, {
+      ...(project === undefined ? { global: true } : { project }), 'dry-run': preview === true,
+    });
+  } else if (request.operation === 'status') {
     result = { apiVersion: store.version };
   } else if (request.operation === 'dashboard') {
     result = readDashboard(request.home || undefined);
   } else if (String(request.operation).startsWith('skills_')) {
+    const projectId = request.aksProjectId || (request.serverId && request.externalProjectId
+      ? dbFor(request.home).prepare('SELECT project_id FROM integration_projects WHERE server_id = ? AND external_project_id = ?')
+        .get(request.serverId, request.externalProjectId)?.project_id
+      : undefined);
+    requireModule(request, projectId);
     result = handleSkills(request);
   } else if (String(request.operation).startsWith('tracker_')
     || request.operation === 'numbering_get'
     || request.operation === 'numbering_set') {
+    requireModule(request, request.aksProjectId);
     result = await handleTrackerOperation(request);
   } else if (request.operation === 'project_reconcile') {
     const db = dbFor(request.home);
@@ -2737,6 +2767,7 @@ try {
     const db = dbFor(request.home);
     const project = bindProjectCanonical(store, db, request);
     context.projectId = project.id;
+    requireModule(request, project.id);
     const input = request.input ?? {};
     switch (request.operation) {
       case 'remember':

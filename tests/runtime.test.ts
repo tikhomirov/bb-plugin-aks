@@ -182,3 +182,31 @@ describe("managed AKS on a clean machine", () => {
     })).rejects.toThrow();
   });
 });
+
+it("previews profiles, enforces module dependencies and restores inherited access", async () => {
+  const config = await fixture();
+  const modules = (args: string[], preview = false) => runKnowledge(config, { operation: "modules", input: { args, preview } });
+  expect((await modules(["profile", "Minimal"], true)).tools).toHaveLength(3);
+  expect((await modules([])).profile).toBe("Legacy");
+  await modules(["profile", "Minimal"]);
+  await expect(runKnowledge(config, { operation: "skills_categories" })).rejects.toThrow(/disabled/);
+  await modules(["reset"]);
+  expect((await modules([])).tools).toHaveLength(14);
+});
+
+it("checks bound project profiles on global skill reads", async () => {
+  const config = await fixture();
+  const context = { serverId: "bb", externalProjectId: "demo", projectName: "Demo" };
+  await runKnowledge(config, { ...context, operation: "recall", input: { query: "test" } });
+  const db = new DatabaseSync(join(config.home, "data", "aks.db"), { readOnly: true });
+  const project = db.prepare("SELECT project_id FROM integration_projects WHERE external_project_id = 'demo'").get()?.project_id;
+  db.close();
+  expect(project).toBeTruthy();
+  await runKnowledge(config, { operation: "modules", input: { project, args: ["profile", "Minimal"] } });
+  for (const operation of ["skills_categories", "skills_list", "skills_get"]) {
+    await expect(runKnowledge(config, { ...context, operation, input: { name: "test" } })).rejects.toThrow(/Module disabled: skills/);
+  }
+  await runKnowledge(config, { operation: "modules", input: { args: ["profile", "Minimal"] } });
+  await runKnowledge(config, { operation: "modules", input: { project, args: ["profile", "Assistant"] } });
+  expect(await runKnowledge(config, { ...context, operation: "skills_categories" })).toHaveProperty("categories");
+});

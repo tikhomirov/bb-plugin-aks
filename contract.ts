@@ -3,7 +3,7 @@ import { z } from "zod";
 
 const knowledgeRequest = z.object({
   operation: z.enum([
-    "status", "dashboard", "remember", "recall", "get", "forget", "history",
+    "modules", "status", "dashboard", "remember", "recall", "get", "forget", "history",
     "tdd_status", "task_done", "task_start", "task_set_dor", "task_record_test", "task_run",
     "task_repair", "task_verify", "task_coverage", "task_mutation", "task_check", "task_unblock",
     "task_reopen", "task_report", "task_get", "task_list", "task_assign", "retro",

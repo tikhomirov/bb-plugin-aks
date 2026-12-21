@@ -225,8 +225,11 @@ describe("AKS Memory page", () => {
     await slot.findByText("AKS Memory");
     await slot.findByText("Состояние подключения");
     expect(dashboardCall).toHaveBeenCalledTimes(1);
+    for (const name of ["Обзор", "Разработка", "Знания", "Статистика", "Настройки"]) {
+      expect(slot.getByRole("tablist", { name })).toBeTruthy();
+    }
 
-    fireEvent.click(slot.getByRole("tab", { name: /Проекты/ }));
+    fireEvent.change(slot.getByRole("combobox", { name: "Перейти в раздел" }), { target: { value: "projects" } });
     await slot.findByText("Demo");
     const link = slot.getByRole("link", { name: /GitHub/ });
     expect(link.getAttribute("href")).toBe("https://github.com/acme/demo");
@@ -2161,4 +2164,24 @@ describe("AKS Memory page", () => {
       slot.lifecycle.unmount();
     }
   });
+});
+
+it("previews a module profile before applying it globally", async () => {
+  const loaded = await loadPluginApp(() => import("../app"));
+  const modules = vi.fn(({ args }: { args: string[] }) => ({
+    profile: args[1] ?? "Legacy", tools: ["memory_get"],
+    modules: { memory: { active: true, enabled: true, source: "global", blockedBy: [] } },
+  }));
+  const slot = renderSlot(loaded.navPanels[0]!, { subPath: "" }, {
+    rpc: { dashboard: () => dashboard(), modules },
+    context: { projectId: null, threadId: null },
+    realtimeConnectionState: "connected",
+  });
+  fireEvent.click(await slot.findByRole("tab", { name: "Модули" }));
+  fireEvent.click(await slot.findByRole("button", { name: "Minimal" }));
+  await slot.findByText(/Предпросмотр · Minimal/);
+  expect(modules.mock.calls[1]?.[0]).toMatchObject({ args: ["profile", "Minimal"], preview: true });
+  fireEvent.click(slot.getByRole("button", { name: "Применить" }));
+  await slot.findByText(/Профиль · Minimal/);
+  expect(modules.mock.calls[2]?.[0]).toMatchObject({ preview: false });
 });
