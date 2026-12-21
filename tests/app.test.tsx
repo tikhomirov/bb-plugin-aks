@@ -1264,7 +1264,10 @@ describe("AKS Memory page", () => {
     const roleTrigger = await popupSlot.findByRole("button", { name: /^Роль worker/ });
     expect(roleTrigger.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(roleTrigger);
-    expect(popupSlot.getByRole("menu", { name: "Роль worker" })).toBeTruthy();
+    const roleMenu = popupSlot.getByRole("menu", { name: "Роль worker" });
+    expect(roleMenu.parentElement).toBe(document.body);
+    expect(roleMenu.style.position).toBe("fixed");
+    expect(roleMenu.getAttribute("data-aks-role-menu")).toBe("worker");
     expect(
       popupSlot.getByRole("menuitemradio", { name: "implementer" }).getAttribute("aria-checked"),
     ).toBe("true");
@@ -1299,7 +1302,7 @@ describe("AKS Memory page", () => {
     popupSlot.lifecycle.unmount();
   });
 
-  it("does not auto-insert /plan for read-only modes and removes leftover /plan when switching to a write-capable mode", async () => {
+  it("auto-inserts /plan for read-only modes, keeps it for follow-ups, and removes it when switching to a write-capable mode", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const popup = loaded.composerCustomizations[0]!.experimental_popups![0]!;
     const baseState = {
@@ -1307,6 +1310,7 @@ describe("AKS Memory page", () => {
       mode: "strategist",
       role: null,
       taskId: null,
+      readOnlyMode: "plan-command",
       project: null,
       activeTasks: [],
       workerThreads: [],
@@ -1367,11 +1371,18 @@ describe("AKS Memory page", () => {
         threadId: "thr_plan_ui",
         mode: "strategist",
       }));
-      expect(slot.composer.draft.text).toBe("Привет");
-      expect(slot.composer.draft.mentions.some((mention: any) => (
-        mention.kind === "command" && mention.name === "plan"
-      ))).toBe(false);
-      await slot.findByText(/Режим read-only: включите Plan в composer/);
+      await vi.waitFor(() => expect(slot.composer.draft.text).toBe("/plan Привет"));
+      expect(slot.composer.draft.mentions).toEqual([
+        expect.objectContaining({
+          from: 0,
+          to: 5,
+          kind: "command",
+          trigger: "/",
+          name: "plan",
+          label: "plan",
+        }),
+      ]);
+      await slot.findByText(/Режим read-only: \/plan добавляется автоматически/);
 
       fireEvent.click(slot.getByRole("button", { name: /^Роль worker/ }));
       fireEvent.click(slot.getByRole("menuitemradio", { name: "planner" }));
@@ -1380,9 +1391,86 @@ describe("AKS Memory page", () => {
         mode: "worker",
         role: "planner",
       }));
-      expect(slot.composer.draft.text).toBe("Привет");
+      expect(slot.composer.draft.text).toBe("/plan Привет");
+      expect(slot.composer.draft.mentions.filter((mention: any) => (
+        mention.kind === "command" && mention.name === "plan"
+      ))).toHaveLength(1);
     } finally {
       slot.lifecycle.unmount();
+    }
+  });
+
+  it("keeps /plan in the draft for read-only follow-ups for every agent including OpenCode", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const action = loaded.composerCustomizations[0]!.actions![0]!;
+    const threadState = vi.fn(async () => ({
+      threadId: "thr_plan_followup",
+      mode: "strategist",
+      role: null,
+      taskId: null,
+      readOnlyMode: "plan-command",
+      project: null,
+      activeTasks: [],
+      workerThreads: [],
+      executionDefaults: null,
+      currentExecution: null,
+    }));
+    const composer = {
+      scope: {
+        kind: "thread" as const,
+        threadId: "thr_plan_followup",
+        projectId: "proj_demo",
+        environmentId: null,
+      },
+      text: "Привет",
+    };
+    const slot = renderSlot(action, {}, {
+      context: { projectId: "proj_demo", threadId: "thr_plan_followup" },
+      composer,
+      rpc: { aks_thread_state: threadState },
+    });
+    try {
+      await slot.findByRole("button", { name: /AKS: strategist/ });
+      await vi.waitFor(() => expect(slot.composer.draft.text).toBe("/plan Привет"));
+      expect(slot.composer.draft.mentions).toEqual([
+        expect.objectContaining({ kind: "command", name: "plan", from: 0, to: 5 }),
+      ]);
+      await slot.setComposerText("");
+      await vi.waitFor(() => expect(slot.composer.draft.text).toBe("/plan "));
+      await slot.setComposerText("Следующее сообщение");
+      await vi.waitFor(() => expect(slot.composer.draft.text).toBe("/plan Следующее сообщение"));
+      expect(slot.composer.draft.mentions).toEqual([
+        expect.objectContaining({ kind: "command", name: "plan", from: 0, to: 5 }),
+      ]);
+    } finally {
+      slot.lifecycle.unmount();
+    }
+
+    const openCodeSlot = renderSlot(action, {}, {
+      context: { projectId: "proj_demo", threadId: "thr_plan_followup" },
+      composer: {
+        ...composer,
+        selection: {
+          providerId: "acp-opencode",
+          model: "project-default-model",
+          reasoningLevel: "medium",
+        },
+      },
+      rpc: {
+        aks_thread_state: vi.fn(async () => ({
+          ...(await threadState()),
+          readOnlyMode: "opencode-session",
+        })),
+      },
+    });
+    try {
+      await openCodeSlot.findByRole("button", { name: /AKS: strategist/ });
+      await vi.waitFor(() => expect(openCodeSlot.composer.draft.text).toBe("/plan Привет"));
+      expect(openCodeSlot.composer.draft.mentions).toEqual([
+        expect.objectContaining({ kind: "command", name: "plan", from: 0, to: 5 }),
+      ]);
+    } finally {
+      openCodeSlot.lifecycle.unmount();
     }
   });
 
@@ -1652,6 +1740,10 @@ describe("AKS Memory page", () => {
       intentId,
     }));
     await slot.findByText(/Режим нового диалога: orchestrator/);
+    await vi.waitFor(() => expect(slot.composer.draft?.text).toBe("/plan "));
+    expect(slot.composer.draft.mentions).toEqual([
+      expect.objectContaining({ kind: "command", name: "plan", from: 0, to: 5 }),
+    ]);
     expect(submissionApi.calls).toContainEqual({ intentId });
     expect((slot.composer as unknown as { selections: unknown[] }).selections).toContainEqual({
       providerId: "claude",
@@ -1746,6 +1838,10 @@ describe("AKS Memory page", () => {
           mode: "orchestrator",
         })));
         await slot.findByText(/Режим нового диалога: orchestrator/);
+        await vi.waitFor(() => expect(slot.composer.draft?.text).toBe("/plan "));
+        expect(slot.composer.draft.mentions).toEqual([
+          expect.objectContaining({ kind: "command", name: "plan", from: 0, to: 5 }),
+        ]);
         expect((slot.composer as unknown as { selections: unknown[] }).selections).toEqual([]);
         expect((slot.composer as unknown as { selection: Record<string, unknown> }).selection).toMatchObject({
           providerId: "acp-opencode",

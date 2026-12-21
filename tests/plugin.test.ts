@@ -2490,7 +2490,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(ctx.threadMetadata.get("thr_fallback")?.aksMode).toBe("orchestrator");
   });
 
-  it("syncs provider plan mode when switching between strategist and implementer", async () => {
+  it("switches read-only metadata without forcing provider session plan mode", async () => {
     const ctx = await setup({
       threads: {
         get: async ({ threadId }: { threadId: string }) => ({
@@ -2514,10 +2514,9 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       threadId: "thr_plan_sync", mode: "strategist", role: null, readOnlyCode: true,
     });
     expect(ctx.threadMetadata.get("thr_plan_sync")).toMatchObject({
-      aksMode: "strategist", aksReadOnlyMode: "opencode-session",
+      aksMode: "strategist", aksReadOnlyMode: "plan-command",
     });
-    let updates = ctx.harness.inspection.sdk.callsTo("threads.update").map((call) => call[0]);
-    expect(updates).toContainEqual({ threadId: "thr_plan_sync", sessionOptions: { mode: "plan" } });
+    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
 
     const worker = await ctx.harness.behavior.callRpc("aks_thread_mode", {
       threadId: "thr_plan_sync",
@@ -2531,12 +2530,10 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       aksMode: "worker", aksRole: "implementer",
     });
     expect(ctx.threadMetadata.get("thr_plan_sync")?.aksReadOnlyMode).toBeUndefined();
-    updates = ctx.harness.inspection.sdk.callsTo("threads.update").map((call) => call[0]);
-    expect(updates).toContainEqual({ threadId: "thr_plan_sync", sessionOptions: { mode: "build" } });
+    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
   });
 
-  it("enters provider plan mode on dispatch for read-only modes when Plan is off", async () => {
-    let planMode = "build";
+  it("requires /plan on OpenCode dispatch without changing session options", async () => {
     const ctx = await setup({
       threads: {
         get: async ({ threadId }: { threadId: string }) => ({
@@ -2548,91 +2545,36 @@ describe("AKS modes, roles and BB thread orchestration", () => {
           status: "idle",
           parentThreadId: null,
         }),
-        update: async (args: Record<string, any>) => {
-          if (args.sessionOptions?.mode) planMode = String(args.sessionOptions.mode);
-          return { ok: true, ...args };
-        },
-        experimental_headState: async () => ({
-          sessionOptions: [{
-            id: "mode",
-            type: "select",
-            value: planMode,
-            pendingValue: null,
-            values: [
-              { id: "build", label: "Build", description: null, group: null },
-              { id: "plan", label: "Plan", description: null, group: null },
-            ],
-          }],
-        }),
       },
     });
     expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
-    ctx.setThreadMode("thr_plan_guard", "strategist");
+    ctx.setThreadMode("thr_plan_guard", "strategist", { aksReadOnlyMode: "plan-command" });
     const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
     expect(hook).toBeTruthy();
-    const dispatch = () => hook!({
+    const dispatch = (blocks: unknown[]) => hook!({
       initiator: "user",
-      input: { text: "привет", blocks: [] },
+      input: { text: "привет", blocks },
       project: { id: "proj_plan_guard", kind: "standard", name: "Guard", gitRemoteUrl: null },
       thread: { id: "thr_plan_guard", projectId: "proj_plan_guard", providerId: "acp-opencode" },
     } as never) as Promise<Record<string, any>>;
-
-    expect(await dispatch()).toEqual({ action: "proceed" });
-    expect(planMode).toBe("plan");
-    const updates = ctx.harness.inspection.sdk.callsTo("threads.update").map((call) => call[0]);
-    expect(updates).toEqual([{ threadId: "thr_plan_guard", sessionOptions: { mode: "plan" } }]);
-
-    // Already in Plan mode: the next dispatch does not update the session again.
-    expect(await dispatch()).toEqual({ action: "proceed" });
-    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(1);
-  });
-
-  it.each([true, false])(
-    "stages required Plan on a cold OpenCode dispatch only when BB supports it: %s",
-    async (supportsInitialPlan) => {
-      const threadId = "thr_initial_plan";
-      const projectId = "proj_initial_plan";
-      const ctx = await setup({
-        threads: {
-          get: async () => ({
-            id: threadId, projectId, providerId: "acp-opencode",
-            environmentId: null, status: "pending", parentThreadId: null,
-          }),
-          update: async (args: Record<string, unknown>) => {
-            if (args.sessionOptions) {
-              throw new Error("OpenCode has not reported any session options");
-            }
-            if (!supportsInitialPlan) throw new Error("Initial Plan is unsupported");
-            return { id: threadId };
-          },
-          experimental_headState: async () => ({ sessionOptions: [] }),
+    const planBlocks = [{
+      type: "text",
+      text: "/plan привет",
+      mentions: [{
+        start: 0, end: 5,
+        resource: {
+          kind: "command", trigger: "/", name: "plan", source: "command",
+          origin: "builtin", label: "plan", argumentHint: null,
         },
-      });
-      expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
-      const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
-      const decision = await hook!({
-        initiator: "user",
-        input: { text: "/aks implement a synthetic task", blocks: [] },
-        project: { id: projectId, kind: "standard", name: "Initial Plan", gitRemoteUrl: null },
-        thread: { id: threadId, projectId, providerId: "acp-opencode" },
-      } as never);
-      expect(decision?.action).toBe(supportsInitialPlan ? "proceed" : "reject");
-      expect(ctx.harness.inspection.sdk.callsTo("threads.update").map((call) => call[0])).toEqual([
-        { threadId, sessionOptions: { mode: "plan" } },
-        { threadId, initialOpenCodePlan: true },
-      ]);
+      }],
+    }];
 
-      if (supportsInitialPlan) {
-        const switched = await ctx.harness.behavior.callRpc("aks_thread_mode", {
-          threadId, mode: "off",
-        });
-        expect(switched.ok).toBe(true);
-        expect(ctx.harness.inspection.sdk.callsTo("threads.update").map((call) => call[0])).toContainEqual(
-          { threadId, initialOpenCodePlan: false },
-        );
-      }
-    },
-  );
+    const rejected = await dispatch([]);
+    expect(rejected.action).toBe("reject");
+    expect(String(rejected.message)).toMatch(/\/plan/i);
+    expect(await dispatch(planBlocks)).toEqual({ action: "proceed" });
+    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
+  });
 
   it("binds pending mode only through a trusted plugin submission, never FIFO by creation time", async () => {
     const ctx = await setup();
@@ -2815,7 +2757,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(ctx.threadMetadata.get("thr_race_b")).toEqual(bBefore);
   });
 
-  it("fails closed when the provider cannot enforce read-only orchestrator mode and hides write/evidence tools", async () => {
+  it("allows read-only orchestrator mode on any provider and hides write/evidence tools", async () => {
     const ctx = await setup({
       providers: [{ id: "plain-provider", available: true, capabilities: { permissionModes: ["full"] }, composerActions: [] }],
       threads: {
@@ -2831,11 +2773,15 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       },
     });
     expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
-    await expect(ctx.harness.behavior.callRpc("aks_thread_mode", {
+    const switched = await ctx.harness.behavior.callRpc("aks_thread_mode", {
       threadId: "thr_plain",
       mode: "orchestrator",
-    })).rejects.toThrow(/read-only.*plan mode/i);
-    expect(ctx.threadMetadata.has("thr_plain")).toBe(false);
+    }) as Record<string, any>;
+    expect(switched.ok).toBe(true);
+    expect(ctx.threadMetadata.get("thr_plain")).toMatchObject({
+      aksMode: "orchestrator", aksReadOnlyMode: "plan-command",
+    });
+    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
 
     const orchestrator = await ctx.harness.behavior.resolveAgentConfiguration(
       agentConfigContext({ aksMode: "orchestrator" }),
@@ -2858,7 +2804,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     )).rejects.toThrow(/not available/i);
   });
 
-  it("enforces orchestrator read-only plan mode and refuses providers without it", async () => {
+  it("requires /plan for orchestrator on any provider without touching session options", async () => {
     const ctx = await setup({
       providers: [{
         id: "plain-provider",
@@ -2879,15 +2825,24 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       },
     });
     expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
-    await expect(ctx.harness.behavior.callRpc("aks_thread_mode", {
+    const switched = await ctx.harness.behavior.callRpc("aks_thread_mode", {
       threadId: "thr_plain",
       mode: "orchestrator",
-    })).rejects.toThrow(/read-only.*plan mode/i);
-    expect(ctx.threadMetadata.get("thr_plain")?.aksMode).not.toBe("orchestrator");
+    }) as Record<string, any>;
+    expect(switched.ok).toBe(true);
+    expect(ctx.threadMetadata.get("thr_plain")?.aksMode).toBe("orchestrator");
 
     ctx.setThreadMode("thr_plain", "orchestrator");
     const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
     const rejected = await hook!({
+      initiator: "user",
+      input: { text: "привет", blocks: [] },
+      project: { id: "proj_plain", kind: "standard", name: "Plain", gitRemoteUrl: null },
+      thread: { id: "thr_plain", projectId: "proj_plain", providerId: "plain-provider" },
+    } as never) as Record<string, any>;
+    expect(rejected.action).toBe("reject");
+    expect(String(rejected.message)).toMatch(/\/plan/i);
+    const accepted = await hook!({
       initiator: "user",
       input: {
         text: "/plan привет",
@@ -2903,8 +2858,8 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       project: { id: "proj_plain", kind: "standard", name: "Plain", gitRemoteUrl: null },
       thread: { id: "thr_plain", projectId: "proj_plain", providerId: "plain-provider" },
     } as never) as Record<string, any>;
-    expect(rejected.action).toBe("reject");
-    expect(String(rejected.message)).toMatch(/read-only.*plan mode/i);
+    expect(accepted).toEqual({ action: "proceed" });
+    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
   });
 
   it("holds the worker's first input until task assignment is confirmed, then releases it", async () => {
@@ -3891,7 +3846,7 @@ describe("AKS task scope metadata regression", () => {
     expect(String(recalled)).not.toContain("aurorawidget alpha");
   });
 
-  it("refuses to spawn a read-only verifier on a provider without plan mode", async () => {
+  it("spawns a read-only verifier on any provider with /plan in its first message", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-readonly-"));
     cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
     const workspace = await createWorkspace(tempRoot, "readonly");
@@ -3920,12 +3875,30 @@ describe("AKS task scope metadata regression", () => {
       context,
     );
     expect(String(started)).toContain("ROV-1");
-    await expect(ctx.harness.behavior.callAgentTool(
+    const spawned = await ctx.harness.behavior.callAgentTool(
       "aks_spawn_worker",
       { taskId: "ROV-1", role: "verifier", permissionMode: "full" },
       context,
-    )).rejects.toThrow(/read-only.*plan mode/i);
-    expect(ctx.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
+    );
+    expect(String(spawned)).toContain("thr_worker_1");
+    const spawnCalls = ctx.harness.inspection.sdk.callsTo("threads.spawn");
+    expect(spawnCalls).toHaveLength(1);
+    const spawnArgs = spawnCalls[0]![0] as Record<string, any>;
+    expect(spawnArgs.sessionOptions).toBeUndefined();
+    expect(spawnArgs.prompt).toBeUndefined();
+    expect(spawnArgs.input).toEqual([
+      expect.objectContaining({
+        type: "text",
+        text: expect.stringMatching(/^\/plan /u),
+        mentions: [
+          expect.objectContaining({
+            start: 0,
+            end: 5,
+            resource: expect.objectContaining({ kind: "command", name: "plan" }),
+          }),
+        ],
+      }),
+    ]);
   });
 });
 
