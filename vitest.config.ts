@@ -12,7 +12,7 @@ export default defineConfig({
       provider: "v8",
       // Project code only: generic shadcn primitives in components/ui and the
       // child-process host adapter are not V8-instrumented by these tests.
-      include: ["server.ts", "app.tsx", "contract.ts", "host.ts", "lib/**/*.ts"],
+      include: ["server.ts", "app.tsx", "components/navigation.tsx", "components/modules.tsx", "contract.ts", "host.ts", "lib/**/*.ts"],
       reporter: ["text-summary"],
       thresholds: { statements: 80, lines: 80 },
     },

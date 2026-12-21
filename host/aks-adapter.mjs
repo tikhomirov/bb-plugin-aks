@@ -1,9 +1,11 @@
+import { registry } from './src/aks/registry.mjs';
+import { configureModules, moduleStatus, resolveModules } from './src/aks/modules.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import nodePath from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createKnowledgeStore } from './src/aks/api.mjs';
-import { loadConfig, openMemory, transaction } from './src/aks/db.mjs';
+import { loadConfig, openMemory, transaction, readStoredConfig } from './src/aks/db.mjs';
 import { paths } from './src/aks/paths.mjs';
 import { agentDefinitions } from './src/aks/agents.mjs';
 import { applySkillsRouter, learnSkill, linkSkillsToAgents, moveSkill, officialSkillsSearch, parseSkillFile, renderSkill, skillCategoriesView, skillRowCategory, validateSkillContent } from './src/aks/skills.mjs';
@@ -2598,6 +2600,29 @@ async function handleTrackerOperation(request) {
   }
 }
 
+function moduleCatalog(request) {
+  const config = readStoredConfig(paths({ home: request.home || undefined })).modules;
+  const disabled = project => Object.entries(resolveModules(config, project).modules)
+    .filter(([, state]) => !state.active).map(([id]) => id);
+  const projects = [];
+  if (request.serverId && Object.keys(config?.projects ?? {}).length) {
+    const rows = dbFor(request.home).prepare(
+      'SELECT external_project_id, project_id FROM integration_projects WHERE server_id = ? AND project_id IN (SELECT value FROM json_each(?))'
+    ).all(request.serverId, JSON.stringify(Object.keys(config.projects)));
+    for (const row of rows) projects.push({ id: row.external_project_id, disabled: disabled(row.project_id) });
+  }
+  const owners = Object.fromEntries(registry.order.flatMap(id =>
+    registry.get(id).operations.map(op => ['aks_' + op, id])));
+  return { disabled: disabled(), projects, owners };
+}
+
+function requireModule(request, project) {
+  const owner = registry.owner('operations', request.operation);
+  if (owner && !moduleStatus(paths({ home: request.home || undefined }), project).modules[owner].active) {
+    throw new Error('Module disabled: ' + owner);
+  }
+}
+
 try {
   const request = JSON.parse(await readStdin());
   assertRoleAllowsOperation(request.role, request.operation);
@@ -2613,15 +2638,29 @@ try {
       : undefined,
   };
   let result;
-  if (request.operation === 'status') {
+  if (request.operation === 'module_catalog') {
+    result = moduleCatalog(request);
+  } else if (request.operation === 'modules') {
+    const { args, project, preview } = request.input ?? {};
+    if (request.role || !Array.isArray(args) || args.some(arg => typeof arg !== 'string')) throw new Error('Invalid module request');
+    result = configureModules(paths({ home: request.home || undefined }), args, {
+      ...(project === undefined ? { global: true } : { project }), 'dry-run': preview === true,
+    });
+  } else if (request.operation === 'status') {
     result = { apiVersion: store.version };
   } else if (request.operation === 'dashboard') {
     result = readDashboard(request.home || undefined);
   } else if (String(request.operation).startsWith('skills_')) {
+    const projectId = request.aksProjectId || (request.serverId && request.externalProjectId
+      ? dbFor(request.home).prepare('SELECT project_id FROM integration_projects WHERE server_id = ? AND external_project_id = ?')
+        .get(request.serverId, request.externalProjectId)?.project_id
+      : undefined);
+    requireModule(request, projectId);
     result = handleSkills(request);
   } else if (String(request.operation).startsWith('tracker_')
     || request.operation === 'numbering_get'
     || request.operation === 'numbering_set') {
+    requireModule(request, request.aksProjectId);
     result = await handleTrackerOperation(request);
   } else if (request.operation === 'project_reconcile') {
     const db = dbFor(request.home);
@@ -2737,6 +2776,7 @@ try {
     const db = dbFor(request.home);
     const project = bindProjectCanonical(store, db, request);
     context.projectId = project.id;
+    requireModule(request, project.id);
     const input = request.input ?? {};
     switch (request.operation) {
       case 'remember':

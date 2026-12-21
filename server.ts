@@ -696,6 +696,20 @@ export const pendingThreadModeSchema = z.object({
 
 export type PendingThreadModeState = z.infer<typeof pendingThreadModeSchema>;
 
+const moduleRequest = z.object({
+  args: z.array(z.string().min(1)).max(2),
+  project: z.string().trim().min(1).optional(),
+  preview: z.boolean(),
+}).strict();
+const moduleResponse = z.object({
+  profile: z.string(), tools: z.array(z.string()),
+  modules: z.record(z.string(), z.object({
+    name: z.string(), description: z.string(), dependencies: z.array(z.string()),
+    active: z.boolean(), enabled: z.boolean(), source: z.string(), blockedBy: z.array(z.string()),
+  })),
+});
+export type ModuleStatus = z.infer<typeof moduleResponse>;
+
 export const rpcContract = defineRpcContract({
   activation_status: {
     input: z.null(),
@@ -725,6 +739,7 @@ export const rpcContract = defineRpcContract({
       defaults: z.record(z.string(), workerExecutionSchema),
     }),
   },
+  modules: { input: moduleRequest, output: moduleResponse },
   skills_router_update: {
     input: z.object({ enabled: z.boolean() }).strict(),
     output: z.object({
@@ -3078,6 +3093,42 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
+  // BB calls agents.configure synchronously. Refresh the host snapshot on
+  // activation, after writes and periodically for external CLI changes.
+  const catalogSchema = z.object({
+    disabled: z.array(z.string()),
+    projects: z.array(z.object({ id: z.string(), disabled: z.array(z.string()) })),
+    owners: z.record(z.string(), z.string()),
+  });
+  let catalog: z.infer<typeof catalogSchema> | undefined;
+  let generation = 0;
+  async function refreshModules() {
+    const revision = ++generation;
+    const { serverId } = await bb.sdk.system.config() as { serverId?: string };
+    const next = catalogSchema.parse(await globalKnowledge({ operation: "module_catalog", serverId }));
+    if (revision === generation) catalog = next;
+  }
+
+  function disabledModules(projectId?: string | null) {
+    return new Set(catalog?.projects.find(item => item.id === projectId)?.disabled ?? catalog?.disabled);
+  }
+
+  function toolEnabled(name: string, disabled: Set<string>) {
+    const owner = catalog?.owners[name] ?? ({
+      aks_skills: "skills", aks_strategy: "strategy", aks_plan: "strategy", aks_decision: "strategy",
+      aks_cycle: "cycles", aks_task_metrics: "quality", aks_tracker_resolve_conflict: "integrations",
+      aks_project_status: "tasks", aks_project_adopt: "tasks", aks_project_reconcile: "tasks",
+      aks_mode_enter: "orchestrator",
+    } as Record<string, string>)[name] ?? (name.startsWith("aks_worker_") || name === "aks_spawn_worker" ? "orchestrator" : "");
+    return !disabled.has(owner);
+  }
+
+  async function manageModules(input: z.infer<typeof moduleRequest>) {
+    const result = moduleResponse.parse(await globalKnowledge({ operation: "modules", input: omitUndefined(input) }));
+    if (!input.preview) await refreshModules();
+    return result;
+  }
+
   async function globalKnowledge(
     request: Record<string, unknown> & { operation: string },
     signal?: AbortSignal,
@@ -3440,6 +3491,7 @@ export default async function plugin(bb: BbPluginApi) {
       safeRealtimePublish("dashboard-changed", {});
       return { ok: true, defaults };
     },
+    modules: manageModules,
     skills_router_update: async (input) => {
       const next = await settings.experimental_set({ skillsRouterEnabled: input.enabled });
       const report = await globalKnowledge({
@@ -3868,7 +3920,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.background.service("activation", {
     async start(signal) {
-      await ensureActivation({ force: true });
+      if ((await ensureActivation({ force: true })).state === "ready") await refreshModules().catch(error => bb.log.warn(messageOf(error)));
       while (!signal.aborted) {
         await new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, 60_000);
@@ -3878,7 +3930,7 @@ export default async function plugin(bb: BbPluginApi) {
           }, { once: true });
         });
         if (signal.aborted) break;
-        await ensureActivation({ force: true });
+        if ((await ensureActivation({ force: true })).state === "ready") await refreshModules().catch(error => bb.log.warn(messageOf(error)));
       }
     },
   });
@@ -3893,7 +3945,13 @@ export default async function plugin(bb: BbPluginApi) {
   ): void {
     registeredToolNames.push(definition.name);
     if (definition.instructions) registeredToolInstructions.set(definition.name, definition.instructions);
-    bb.agents.registerTool(definition);
+    bb.agents.registerTool({
+      ...definition,
+      execute(input, ctx) {
+        if (!toolEnabled(definition.name, disabledModules(ctx.projectId))) throw new Error("Module disabled: " + definition.name);
+        return definition.execute(input, ctx);
+      },
+    });
   }
 
   registerAgentTool({
@@ -4022,8 +4080,10 @@ export default async function plugin(bb: BbPluginApi) {
     async execute(input, ctx) {
       await ensureToolAllowed("aks_skills", ctx);
       const state = await currentThreadState(ctx.threadId);
+      const skillRead = (request: { operation: string; input: Record<string, unknown> }) =>
+        ctx.projectId ? knowledge(request, ctx) : globalKnowledge(request, ctx.signal);
       if (input.action === "categories") {
-        const result = await globalKnowledge({ operation: "skills_categories", input: {} }, ctx.signal) as {
+        const result = await skillRead({ operation: "skills_categories", input: {} }) as {
           enabled?: boolean;
           router?: string;
           categories?: Array<{ id: string; count: number; description?: string }>;
@@ -4057,7 +4117,7 @@ export default async function plugin(bb: BbPluginApi) {
           } catch { /* fall back to global skills below */ }
         }
         if (onlineRequested || !fetchedProjectSkills) {
-          const result = await globalKnowledge({
+          const result = await skillRead({
             operation: input.action === "list" ? "skills_list" : "skills_search",
             input: omitUndefined({
               query: input.query,
@@ -4065,7 +4125,7 @@ export default async function plugin(bb: BbPluginApi) {
               online: onlineRequested || undefined,
               all: input.all,
             }),
-          }, ctx.signal) as {
+          }) as {
             skills?: SkillRow[];
             local?: SkillRow[];
             online?: { output?: string; error?: string } | null;
@@ -4123,10 +4183,10 @@ export default async function plugin(bb: BbPluginApi) {
             if (message.includes("conflict") || message.includes("Global skills")) throw error;
           }
         }
-        const result = await globalKnowledge({
+        const result = await skillRead({
           operation: "skills_get",
           input: { name: input.name },
-        }, ctx.signal) as { content?: string; skill?: { category?: string } } | null;
+        }) as { content?: string; skill?: { category?: string } } | null;
         if (!result) return `Active skill not found: ${input.name}`;
         const category = result.skill?.category ?? "other";
         return bounded(`[global] ${input.name} (category: ${category})\n\n${result.content ?? ""}`);
@@ -4186,10 +4246,10 @@ export default async function plugin(bb: BbPluginApi) {
       if (!projectExists) {
         let globalExists = false;
         try {
-          globalExists = Boolean(await globalKnowledge({
+          globalExists = Boolean(await skillRead({
             operation: "skills_get",
             input: { name: input.name },
-          }, ctx.signal));
+          }));
         } catch { /* not a global skill */ }
         if (globalExists) throw new Error("Global skills are managed by the human");
         throw new Error(`Project skill not found: ${input.name}`);
@@ -5754,6 +5814,24 @@ export default async function plugin(bb: BbPluginApi) {
       dataDir = bb.server.experimental_dataDir || null;
     } catch { /* bind-gated before the server is listening */ }
     const existing = collectExistingInstructionTexts(context, dataDir);
+    const disabled = disabledModules(context.project.id);
+    const allowed = toolsForState(state).filter(name => toolEnabled(name, disabled));
+    if (disabled.size) {
+      const blocks = [
+        ...(disabled.has("memory") ? [] : [coreInstructionBlock()]),
+        modeInstructionBlock(state),
+      ].map(block => ({
+        ...block,
+        body: block.body.split("\n").filter(line =>
+          !(line.match(/\baks_[a-z_]+/g) ?? []).some(name => !toolEnabled(name, disabled)),
+        ).join("\n"),
+      }));
+      return {
+        tools: allowed,
+        skills: disabled.has("skills") ? [] : [PLUGIN_SKILL_NAME],
+        instructions: renderMissingInstructionBlocks(existing, blocks),
+      };
+    }
     return {
       tools: toolsForState(state),
       skills: [PLUGIN_SKILL_NAME],
@@ -6028,6 +6106,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   const usage = [
     "Usage:",
+    "  bb aks modules [profile NAME|enable ID|disable ID|reset [ID]] [--global|--project AKS_ID] [--dry-run]",
     "  bb aks status [--json]",
     "  bb aks remember <text> [--scope project|global|domain|task|agent] [--key K] [--type T] [--domain D]",
     "      [--replace --expected-revision N] [--operation-id ID] [--project ID] [--json]",
@@ -6097,7 +6176,7 @@ export default async function plugin(bb: BbPluginApi) {
   ]);
   const booleanOptions = new Set([
     "json", "brief", "replace", "include-proposed", "help",
-    "all", "online", "dry-run", "offline", "update", "report",
+    "global", "all", "online", "dry-run", "offline", "update", "report",
     "force", "fail", "blocking",
   ]);
 
@@ -6175,6 +6254,7 @@ export default async function plugin(bb: BbPluginApi) {
     name: "aks",
     summary: "Use AKS durable memory, project history, and activation diagnostics",
     commands: [
+      { name: "modules", summary: "Inspect or change module profiles", usage: "bb aks modules [profile NAME|enable ID|disable ID|reset [ID]] [--global|--project AKS_ID] [--dry-run]" },
       { name: "status", summary: "Show activation, memory host, and conflict state", usage: "bb aks status [--json]" },
       { name: "remember", summary: "Save durable memory", usage: "bb aks remember <text> [options]" },
       { name: "recall", summary: "Search durable memory", usage: "bb aks recall [query] [options]" },
@@ -6202,6 +6282,13 @@ export default async function plugin(bb: BbPluginApi) {
         }
         const context = cliContext(ctx, values);
         switch (command) {
+          case "modules": {
+            if (flags.has("global") && values.project || positionals.length && !flags.has("global") && !values.project) {
+              throw new Error("Choose --global or --project AKS_ID");
+            }
+            const input = moduleRequest.parse({ args: positionals, project: values.project, preview: flags.has("dry-run") });
+            return { exitCode: 0, stdout: json(await manageModules(input)) };
+          }
           case "status": {
             const status = publicStatus(await ensureActivation({ force: true }));
             return {
