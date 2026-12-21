@@ -551,6 +551,16 @@ const dashboardSchema = z.object({
     bbProjectId: z.string().nullable().optional(),
     path: z.string().nullable().optional(),
   })),
+  skillsRouterStats: z.object({
+    totalSkills: z.number(),
+    managedSkills: z.number(),
+    baselineTokens: z.number(),
+    managedTokens: z.number(),
+    routerOverheadTokens: z.number(),
+    savingsTokens: z.number(),
+    savingsPercent: z.number(),
+    categories: z.number(),
+  }),
   prompts: z.object({
     available: z.boolean(),
     error: z.string().nullable(),
@@ -601,7 +611,7 @@ type HostProject = Omit<
 };
 type HostDashboard = Omit<
   DashboardData,
-  "generatedAt" | "activation" | "settings" | "loadError" | "projects" | "prompts" | "context"
+  "generatedAt" | "activation" | "settings" | "loadError" | "projects" | "prompts" | "context" | "skillsRouterStats"
 > & {
   projects: HostProject[];
 };
@@ -3003,6 +3013,50 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
+  type RouterStatSkill = { name: string; status?: string; description?: string | null; category?: string };
+  type RouterProject = { bbProjectId?: string | null };
+
+  async function computeSkillsRouterStats(
+    skills: RouterStatSkill[],
+    projects: RouterProject[],
+  ): Promise<DashboardData["skillsRouterStats"]> {
+    const managed = skills.filter((skill) => skill.status === "active");
+    const skillChars = (skill: RouterStatSkill) => skill.name.length + String(skill.description ?? "").length + 4;
+    const managedChars = managed.reduce((sum, skill) => sum + skillChars(skill), 0);
+    const managedTokens = Math.max(1, Math.ceil(managedChars / 4));
+    const categories = new Set(managed.map((skill) => skill.category).filter(Boolean)).size;
+    const categoryCount = Math.max(1, categories);
+    let totalSkills = managed.length;
+    let baselineTokens = managedTokens;
+    try {
+      const projectId = projects.find((project) => project.bbProjectId)?.bbProjectId;
+      const skillsArea = (bb.sdk as unknown as {
+        skills?: { list?: (args: { projectId: string; environmentId: string | null }) => Promise<{ skills?: Array<{ name?: string; description?: string | null }> }> };
+      }).skills;
+      if (projectId && typeof skillsArea?.list === "function") {
+        const result = await skillsArea.list({ projectId, environmentId: null });
+        const list = Array.isArray(result?.skills) ? result.skills : [];
+        if (list.length > 0) {
+          totalSkills = list.length;
+          baselineTokens = Math.max(1, Math.ceil(list.reduce((sum, skill) => sum + String(skill.name ?? "").length + String(skill.description ?? "").length + 4, 0) / 4));
+        }
+      }
+    } catch { /* fall back to the AKS catalog when BB skills are unavailable */ }
+    const routerOverheadTokens = 42 + 350 + 260 + Math.round(managedTokens / categoryCount);
+    const savingsTokens = Math.max(0, managedTokens - routerOverheadTokens);
+    const savingsPercent = baselineTokens > 0 ? Math.round((savingsTokens / baselineTokens) * 100) : 0;
+    return {
+      totalSkills,
+      managedSkills: managed.length,
+      baselineTokens,
+      managedTokens,
+      routerOverheadTokens,
+      savingsTokens,
+      savingsPercent,
+      categories,
+    };
+  }
+
   async function buildDashboard(signal?: AbortSignal): Promise<DashboardData> {
     const values = await settings.get();
     const settingsView = settingsPublic(values);
@@ -3090,6 +3144,7 @@ export default async function plugin(bb: BbPluginApi) {
       tasks: hostData.tasks,
       memories: hostData.memories,
       skills,
+      skillsRouterStats: await computeSkillsRouterStats(skills, decoratedProjects),
       prompts,
       context: await contextStats(
         hostData.config.recallMaxTokens,

@@ -1915,12 +1915,20 @@ function SkillsTab({
     });
   };
 
+  const routerStats = data.skillsRouterStats;
+  const totalPart = routerStats.totalSkills > routerStats.managedSkills
+    ? `${routerStats.totalSkills} (AKS: ${routerStats.managedSkills})`
+    : `${routerStats.totalSkills}`;
+  const routerSavingsText = routerStats.savingsTokens > 0
+    ? `экономия ≈${routerStats.savingsPercent}% (≈${formatNumber(routerStats.savingsTokens)} токенов)`
+    : "экономия появится после добавления активных AKS-навыков";
+
   return (
     <div className="space-y-4">
       <SectionCard title="Роутер навыков">
         <SettingRow
           label="Умный роутер навыков"
-          hint="Сокращает объём контекста каталога за счёт умной маршрутизации по категориям: при 100 навыках экономия ≈80% токенов (≈5,5 тыс. → ≈1,1 тыс.). Включён — агенту виден только skill-router и нужные навыки загружаются по запросу; выключен — все активные навыки возвращаются."
+          hint={`Сокращает объём контекста каталога за счёт умной маршрутизации по категориям: сейчас в системе ${totalPart} навыков — ${routerSavingsText}. Включён — агенту виден только skill-router и нужные навыки загружаются по запросу; выключен — все активные навыки возвращаются.`}
           htmlFor="aks-skills-router"
         >
           <Switch

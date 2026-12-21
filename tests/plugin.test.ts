@@ -738,6 +738,15 @@ describe("AKS agent tools and CLI", () => {
     expect(fsSyncExists(join(bbSkills, "tdd-protocol"))).toBe(false);
     const dashboard = await ctx.harness.behavior.callRpc("dashboard", null) as Record<string, any>;
     expect(dashboard.settings.skillsRouterEnabled).toBe(true);
+    expect(dashboard.skillsRouterStats).toMatchObject({
+      managedSkills: expect.any(Number),
+      totalSkills: expect.any(Number),
+      savingsPercent: expect.any(Number),
+      savingsTokens: expect.any(Number),
+    });
+    expect(dashboard.skillsRouterStats.managedSkills).toBeGreaterThan(0);
+    expect(dashboard.skillsRouterStats.savingsPercent).toBeGreaterThan(0);
+    expect(dashboard.skillsRouterStats.savingsTokens).toBeGreaterThan(0);
 
     const categories = await ctx.harness.behavior.callAgentTool("aks_skills", { action: "categories" }, context);
     expect(String(categories)).toContain("testing");
