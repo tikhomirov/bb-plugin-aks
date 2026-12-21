@@ -1,6 +1,7 @@
 import { ModulesTab } from "./components/modules";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, ReactNode, RefObject } from "react";
+import { createPortal } from "react-dom";
 import {
   definePluginApp,
   experimental_FileLink as FileLink,
@@ -4512,9 +4513,24 @@ function composerIntentId(composer: unknown): string | undefined {
   return typeof key === "string" && key.length > 0 ? key : undefined;
 }
 
-// Read-only AKS modes and roles require provider-enforced plan mode, but the
-// user chooses Plan/Build explicitly. AKS only cleans up a leftover /plan
-// mention when switching to a write-capable mode; it never inserts /plan itself.
+function planCommandMention() {
+  return {
+    from: 0,
+    to: "/plan".length,
+    label: "plan",
+    kind: "command" as const,
+    trigger: "/" as const,
+    name: "plan",
+    source: "command" as const,
+    origin: "builtin" as const,
+    argumentHint: null,
+  };
+}
+
+function hasPlanCommandMention(draft: NonNullable<PlanAwareComposer["draft"]>): boolean {
+  return Boolean(draft.mentions?.some((entry) => entry.kind === "command" && entry.name === "plan"));
+}
+
 function removePlanMention(composer: unknown): void {
   const api = composer as unknown as PlanAwareComposer;
   const draft = api?.draft;
@@ -4538,6 +4554,32 @@ function removePlanMention(composer: unknown): void {
       };
     });
   api.replace({ text, mentions });
+}
+
+function ensurePlanMention(composer: unknown): void {
+  const api = composer as unknown as PlanAwareComposer;
+  const draft = api?.draft;
+  if (!draft || typeof api.replace !== "function") return;
+  if (hasPlanCommandMention(draft)) return;
+  const mention = planCommandMention();
+  const mentions = draft.mentions ?? [];
+  if (/^\/plan(?:\s|$)/u.test(draft.text)) {
+    api.replace({ text: draft.text, mentions: [mention, ...mentions] });
+    return;
+  }
+  const prefix = "/plan ";
+  const shift = prefix.length;
+  api.replace({
+    text: `${prefix}${draft.text}`,
+    mentions: [
+      mention,
+      ...mentions.map((entry) => ({
+        ...entry,
+        from: Number(entry.from ?? 0) + shift,
+        to: Number(entry.to ?? 0) + shift,
+      })),
+    ],
+  });
 }
 
 function errorMessage(cause: unknown): string {
@@ -4609,10 +4651,15 @@ function useAksComposerMode(): { mode: string; role: string | null } {
     load();
   }, [load]);
 
+  const api = composer as unknown as PlanAwareComposer;
+  const draft = api.draft;
+  const draftText = draft?.text ?? "";
+  const planMentionPresent = draft ? hasPlanCommandMention(draft) : false;
   const needsPlan = modeNeedsPlan(mode, role);
   useEffect(() => {
-    if (!needsPlan) removePlanMention(composer);
-  }, [composer, needsPlan]);
+    if (needsPlan) ensurePlanMention(composer);
+    else removePlanMention(composer);
+  }, [composer, draftText, needsPlan, planMentionPresent]);
 
   useEffect(() => {
     const api = composer as unknown as PlanAwareComposer;
@@ -4734,6 +4781,83 @@ function AksComposerBanner() {
   );
 }
 
+function AnchoredComposerMenu({
+  open,
+  anchorRef,
+  label,
+  menuId,
+  widthClass,
+  children,
+}: {
+  open: boolean;
+  anchorRef: RefObject<HTMLDivElement | null>;
+  label: string;
+  menuId: "worker" | "orchestrator";
+  widthClass: string;
+  children: ReactNode;
+}) {
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const [style, setStyle] = useState<CSSProperties | null>(null);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setStyle(null);
+      return;
+    }
+    const update = () => {
+      const anchor = anchorRef.current;
+      const menu = menuRef.current;
+      if (!anchor || !menu) return;
+      const anchorRect = anchor.getBoundingClientRect();
+      const menuRect = menu.getBoundingClientRect();
+      const viewportWidth = window.innerWidth || document.documentElement.clientWidth;
+      const viewportHeight = window.innerHeight || document.documentElement.clientHeight;
+      const gap = 4;
+      const margin = 8;
+      const fitsBelow = anchorRect.bottom + gap + menuRect.height <= viewportHeight - margin;
+      const top = fitsBelow
+        ? anchorRect.bottom + gap
+        : Math.max(margin, anchorRect.top - gap - menuRect.height);
+      const left = Math.min(
+        Math.max(margin, anchorRect.right - menuRect.width),
+        Math.max(margin, viewportWidth - menuRect.width - margin),
+      );
+      setStyle({ position: "fixed", top, left, zIndex: 80 });
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    const resizeObserver = typeof ResizeObserver === "undefined"
+      ? null
+      : new ResizeObserver(update);
+    if (anchorRef.current && resizeObserver) resizeObserver.observe(anchorRef.current);
+    if (menuRef.current && resizeObserver) resizeObserver.observe(menuRef.current);
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+      resizeObserver?.disconnect();
+    };
+  }, [anchorRef, open]);
+
+  if (!open) return null;
+  return createPortal(
+    <div
+      ref={menuRef}
+      role="menu"
+      aria-label={label}
+      data-aks-role-menu={menuId}
+      style={style ?? { position: "fixed", visibility: "hidden" }}
+      className={cn(
+        "overflow-hidden rounded-md border border-border bg-background p-1 text-xs text-foreground shadow-md",
+        widthClass,
+      )}
+    >
+      {children}
+    </div>,
+    document.body,
+  );
+}
+
 function AksPanel() {
   const composer = useComposer();
   const navigate = useBbNavigate();
@@ -4760,10 +4884,13 @@ function AksPanel() {
     if (!workerMenuOpen && !orchestratorMenuOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node;
-      if (workerMenuRef.current && !workerMenuRef.current.contains(target)) {
+      const targetElement = target instanceof Element ? target : null;
+      const inWorkerMenu = Boolean(targetElement?.closest("[data-aks-role-menu='worker']"));
+      const inOrchestratorMenu = Boolean(targetElement?.closest("[data-aks-role-menu='orchestrator']"));
+      if (workerMenuRef.current && !workerMenuRef.current.contains(target) && !inWorkerMenu) {
         setWorkerMenuOpen(false);
       }
-      if (orchestratorMenuRef.current && !orchestratorMenuRef.current.contains(target)) {
+      if (orchestratorMenuRef.current && !orchestratorMenuRef.current.contains(target) && !inOrchestratorMenu) {
         setOrchestratorMenuOpen(false);
       }
     };
@@ -4913,13 +5040,14 @@ function AksPanel() {
         }
         const effectiveRole = mode === "worker" ? (workerRole ?? currentRole) : null;
         const needsPlan = modeNeedsPlan(mode, effectiveRole);
-        if (!needsPlan) removePlanMention(composer);
         try {
           await applyModeDefault(mode);
         } catch (cause) {
           setError(`Режим изменён, но модель по умолчанию не применена: ${errorMessage(cause)}`);
         }
-        const readOnlyHint = needsPlan ? " Режим read-only: включите Plan в composer." : "";
+        if (needsPlan) ensurePlanMention(composer);
+        else removePlanMention(composer);
+        const readOnlyHint = needsPlan ? " Режим read-only: /plan добавляется автоматически." : "";
         setNotice(`${modeNotice(mode, workerRole ? workerRole : currentRole, isNewThread)}${readOnlyHint}`);
       } catch (cause) {
         setError(errorMessage(cause));
@@ -5108,33 +5236,33 @@ function AksPanel() {
                 >
                   <Icon name="ChevronDown" className="size-3.5" aria-hidden />
                 </Button>
-                {orchestratorMenuOpen ? (
-                  <div
-                    role="menu"
-                    aria-label="Режим оркестратора"
-                    className="absolute right-0 top-full z-50 mt-1 w-40 overflow-hidden rounded-md border border-border bg-background p-1 text-xs text-foreground shadow-md"
-                  >
-                    {(["orchestrator", "strategist"] as const).map((mode) => {
-                      const selected = currentMode === mode;
-                      return (
-                        <button
-                          key={mode}
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={selected}
-                          className={cn(
-                            "flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-1.5 py-1.5 text-left transition-colors hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none",
-                            selected ? "font-medium text-foreground" : "text-muted-foreground",
-                          )}
-                          onClick={() => applyMode(mode)}
-                        >
-                          <span>{mode}</span>
-                          {selected ? <Icon name="Check" className="size-3.5" aria-hidden /> : null}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : null}
+                <AnchoredComposerMenu
+                  open={orchestratorMenuOpen}
+                  anchorRef={orchestratorMenuRef}
+                  label="Режим оркестратора"
+                  menuId="orchestrator"
+                  widthClass="w-40"
+                >
+                  {(["orchestrator", "strategist"] as const).map((mode) => {
+                    const selected = currentMode === mode;
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={selected}
+                        className={cn(
+                          "flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-1.5 py-1.5 text-left transition-colors hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none",
+                          selected ? "font-medium text-foreground" : "text-muted-foreground",
+                        )}
+                        onClick={() => applyMode(mode)}
+                      >
+                        <span>{mode}</span>
+                        {selected ? <Icon name="Check" className="size-3.5" aria-hidden /> : null}
+                      </button>
+                    );
+                  })}
+                </AnchoredComposerMenu>
               </div>
               <div ref={workerMenuRef} className="relative col-span-2 flex min-w-0 sm:col-span-1">
                 <Button
@@ -5169,33 +5297,33 @@ function AksPanel() {
                 >
                   <Icon name="ChevronDown" className="size-3.5" aria-hidden />
                 </Button>
-                {workerMenuOpen ? (
-                  <div
-                    role="menu"
-                    aria-label="Роль worker"
-                    className="absolute right-0 top-full z-50 mt-1 w-44 overflow-hidden rounded-md border border-border bg-background p-1 text-xs text-foreground shadow-md"
-                  >
-                    {WORKER_ROLE_OPTIONS.map((role) => {
-                      const selected = currentMode === "worker" && (currentRole ?? DEFAULT_WORKER_ROLE) === role;
-                      return (
-                        <button
-                          key={role}
-                          type="button"
-                          role="menuitemradio"
-                          aria-checked={selected}
-                          className={cn(
-                            "flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-1.5 py-1.5 text-left transition-colors hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none",
-                            selected ? "font-medium text-foreground" : "text-muted-foreground",
-                          )}
-                          onClick={() => applyMode("worker", role)}
-                        >
-                          <span>{role}</span>
-                          {selected ? <Icon name="Check" className="size-3.5" aria-hidden /> : null}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : null}
+                <AnchoredComposerMenu
+                  open={workerMenuOpen}
+                  anchorRef={workerMenuRef}
+                  label="Роль worker"
+                  menuId="worker"
+                  widthClass="w-44"
+                >
+                  {WORKER_ROLE_OPTIONS.map((role) => {
+                    const selected = currentMode === "worker" && (currentRole ?? DEFAULT_WORKER_ROLE) === role;
+                    return (
+                      <button
+                        key={role}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={selected}
+                        className={cn(
+                          "flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-1.5 py-1.5 text-left transition-colors hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none",
+                          selected ? "font-medium text-foreground" : "text-muted-foreground",
+                        )}
+                        onClick={() => applyMode("worker", role)}
+                      >
+                        <span>{role}</span>
+                        {selected ? <Icon name="Check" className="size-3.5" aria-hidden /> : null}
+                      </button>
+                    );
+                  })}
+                </AnchoredComposerMenu>
               </div>
             </div>
             {loading && (threadId ? !state : !pending) ? (

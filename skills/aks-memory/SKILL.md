@@ -26,23 +26,18 @@ AKS is opt-in per BB thread:
 - **strategist**: selected explicitly in the AKS panel or chosen as the new
   thread's mode after creation. Owns direction, value, strategy, plans, cycles
   and decisions with orchestrator-level task/worker tools, while remaining
-  read-only for code in provider-enforced plan mode.
+  read-only for code by starting each message with `/plan`.
 - **orchestrator**: selected explicitly in the AKS panel (mode buttons
   `off` / `orchestrator ▾` with `orchestrator` and `strategist` in the menu /
   `worker ▾` with worker roles), enabled by `/aks` or «используй AKS», or via
   `aks_mode_enter`.
   Only this mode follows the full cycle below. Has memory,
   project/task/skills/retro and worker orchestration tools. The orchestrator
-  is read-only for code: its turns must run in provider-enforced plan mode
-  (enable Plan in the composer or use `/plan`, or an OpenCode plan session),
-  and providers without read-only plan mode fail closed. For OpenCode
-  sessions AKS switches the session to plan automatically before dispatch
-  when Plan is off, so replies and cross-thread/bulk sends keep working
-  without a Plan toggle; for slash-command providers AKS never inserts
-  `/plan` into the draft — if Plan is off, dispatch rejects with a hint to
-  enable Plan or switch to a write-capable role/`off`. Switching to a
-  write-capable mode removes a leftover `/plan` mention and resets an OpenCode
-  plan session. It never edits files, runs write shell commands or records test evidence; code
+  is read-only for code: for every provider, including OpenCode, AKS keeps a
+  `/plan` command mention at the start of the message while a read-only mode
+  is active, including after each sent message, instead of switching the
+  provider session mode. Dispatch rejects read-only messages without `/plan`,
+  and switching to a write-capable mode removes the command mention. It never edits files, runs write shell commands or records test evidence; code
   changes and real RED/GREEN evidence runs (`aks_task_run`) happen only in
   workers. When the user says «сделай …», «исправь …», «добавь …» or asks for
   any other action, the orchestrator must not do it itself and must not ask the
