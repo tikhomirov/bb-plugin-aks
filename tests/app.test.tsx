@@ -1944,6 +1944,72 @@ describe("AKS Memory page", () => {
     }
   });
 
+  it("keeps the existing thread model when the role default uses another provider", async () => {
+    const submissionApi = installSubmissionDataApi();
+    try {
+      const loaded = await loadPluginApp(() => import("../app"));
+      const popup = loaded.composerCustomizations[0]!.experimental_popups![0]!;
+      const composer = {
+        scope: {
+          kind: "thread" as const,
+          threadId: "thr_existing",
+          projectId: "proj_demo",
+        },
+        selection: {
+          projectId: "proj_demo",
+          providerId: "acp-opencode",
+          model: "project-default-model",
+          reasoningLevel: "medium",
+          serviceTier: "default",
+        },
+      };
+      const projectState = vi.fn(async () => ({
+        id: "proj_demo",
+        name: "Demo BB",
+        aksProjectId: "p_demo",
+        code: "DEM",
+        path: "/tmp/demo",
+        modeDefaults: { orchestrator: { providerId: "codex", model: "other-model", reasoningLevel: "high" } },
+      }));
+      const pendingMode = vi.fn(async (input: { projectId: string; mode: string }) => ({
+        ok: true,
+        state: { threadId: "thr_existing", mode: input.mode, role: null, updatedAt: 123 },
+      }));
+      const slot = renderSlot({ component: popup.component }, {}, {
+        context: { projectId: "proj_demo", threadId: "thr_existing" },
+        composer,
+        rpc: {
+          project_state: projectState,
+          aks_thread_pending_state: vi.fn(async () => ({
+            projectId: "proj_demo", mode: "off", role: null, updatedAt: null,
+          })),
+          aks_thread_mode: pendingMode,
+          aks_thread_state: vi.fn(async () => ({ threadId: "thr_existing", mode: "off", role: null, project: await projectState() })),
+        },
+      });
+      try {
+        await slot.findByText("Demo BB");
+        fireEvent.click(slot.getByRole("button", { name: "orchestrator" }));
+        await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith(expect.objectContaining({
+          threadId: "thr_existing",
+          mode: "orchestrator",
+        })));
+        await slot.findByText(/Режим диалога: orchestrator/);
+        expect(slot.composer.draft?.text ?? "").not.toMatch(/\/plan/);
+        expect((slot.composer as unknown as { selections: unknown[] }).selections).toEqual([]);
+        expect(slot.queryByText(/модель по умолчанию не применена/)).toBeNull();
+        expect((slot.composer as unknown as { selection: Record<string, unknown> }).selection).toMatchObject({
+          providerId: "acp-opencode",
+          model: "project-default-model",
+        });
+      } finally {
+        slot.lifecycle.unmount();
+      }
+    } finally {
+      submissionApi.restore();
+    }
+  });
+
   it("disables new-thread mode choices when the host lacks submission data support", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const customization = loaded.composerCustomizations[0]!;

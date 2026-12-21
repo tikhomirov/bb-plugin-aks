@@ -5090,7 +5090,7 @@ function AksPanel() {
     } else {
       const currentProviderId = api.selection?.providerId;
       if (!currentProviderId || currentProviderId !== configured.providerId) {
-        throw new Error(`текущий провайдер не совпадает с ${configured.providerId}; выберите провайдер в BB или начните новый диалог`);
+        return;
       }
     }
     await api.setSelection(selection);
