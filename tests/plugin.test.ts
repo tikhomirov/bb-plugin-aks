@@ -4044,6 +4044,81 @@ describe("AKS task scope metadata regression", () => {
       }),
     ]);
   });
+
+  it("spawns a read-only verifier on OpenCode with the Plan session option and allows dispatch without /plan", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-readonly-opencode-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "readonly-open");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_ro_oc", name: "Readonly OpenCode", sources: [{ path: workspace }] }],
+      providers: [{
+        id: "acp-opencode",
+        available: true,
+        capabilities: { permissionModes: ["accept-edits", "full"] },
+        composerActions: [],
+      }],
+      threadMetadata: {
+        thr_ro_oc_dispatch: {
+          aksMode: "worker",
+          aksRole: "verifier",
+          aksReadOnlyMode: "opencode-session",
+        },
+      },
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => ({
+          id: threadId,
+          projectId: "proj_ro_oc",
+          environmentId: null,
+          providerId: "acp-opencode",
+          title: `Thread ${threadId}`,
+          status: "idle",
+          parentThreadId: null,
+        }),
+      },
+    });
+    ctx.setThreadMode("thr_ro_oc_orch", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_ro_oc", name: "Readonly OpenCode", path: workspace, code: "ROC" });
+    const context = { projectId: "proj_ro_oc", threadId: "thr_ro_oc_orch" };
+    const started = await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Read-only OpenCode verifier", kind: "docs", operationId: "ro-oc-start" },
+      context,
+    );
+    expect(String(started)).toContain("ROC-1");
+    const spawned = await ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ROC-1", role: "verifier" },
+      context,
+    );
+    expect(String(spawned)).toContain("thr_worker_1");
+    const spawnCalls = ctx.harness.inspection.sdk.callsTo("threads.spawn");
+    expect(spawnCalls).toHaveLength(1);
+    const spawnArgs = spawnCalls[0]![0] as Record<string, any>;
+    expect(spawnArgs.sessionOptions).toEqual({ mode: "plan" });
+    expect(spawnArgs.input).toBeUndefined();
+    expect(spawnArgs.prompt).toContain("role verifier");
+    expect(spawnArgs.pluginMetadata).toMatchObject({
+      aksMode: "worker",
+      aksRole: "verifier",
+      aksTaskId: "ROC-1",
+      aksReadOnlyMode: "opencode-session",
+    });
+
+    const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
+    expect(hook).toBeTruthy();
+    const allowed = await hook!({
+      initiator: "user",
+      input: { text: "проверь задачу", blocks: [] },
+      project: { id: "proj_ro_oc", kind: "standard", name: "Readonly OpenCode", gitRemoteUrl: null },
+      thread: { id: "thr_ro_oc_dispatch", projectId: "proj_ro_oc", providerId: "acp-opencode" },
+    } as never) as Record<string, any>;
+    expect(allowed).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.get("thr_ro_oc_dispatch")).toMatchObject({
+      aksRole: "verifier",
+      aksReadOnlyMode: "opencode-session",
+    });
+  });
 });
 
 describe("AKS tracker integrations", () => {

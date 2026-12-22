@@ -5580,7 +5580,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   registerAgentTool({
     name: "aks_spawn_worker",
-    description: "Spawn an AKS worker in a child BB thread for a role: planner, test-writer, implementer, verifier or researcher. Uses BB threads.spawn with parent link, worktree/environment reuse, host-configured execution defaults (aks_worker_execution), durable spawn attempts and AKS worker metadata. The first input is held until task assignment is confirmed. Pass a stable attemptId to retry safely: the same key recovers an unknown spawn without creating a second thread, while a deliberate new launch uses a new attemptId. taskId is optional for planner. Planner, verifier and researcher start their first message with /plan. Strategist/orchestrator modes only.",
+    description: "Spawn an AKS worker in a child BB thread for a role: planner, test-writer, implementer, verifier or researcher. Uses BB threads.spawn with parent link, worktree/environment reuse, host-configured execution defaults (aks_worker_execution), durable spawn attempts and AKS worker metadata. The first input is held until task assignment is confirmed. Pass a stable attemptId to retry safely: the same key recovers an unknown spawn without creating a second thread, while a deliberate new launch uses a new attemptId. taskId is optional for planner. Planner, verifier and researcher start read-only: OpenCode workers use the provider Plan session option, other providers start their first message with /plan. Strategist/orchestrator modes only.",
     presentation: {
       label: { pending: "Spawning AKS worker", completed: "Spawned AKS worker" },
     },
@@ -5693,7 +5693,10 @@ export default async function plugin(bb: BbPluginApi) {
       const spawnPermissionMode = modes === null || modes.includes(policy.permissionMode)
         ? policy.permissionMode
         : undefined;
-      const readOnlyMode = readOnlyPlanMode({ mode: "worker", role: input.role });
+      const readOnlyPolicyMode = readOnlyPlanMode({ mode: "worker", role: input.role });
+      const readOnlyMode: "plan-command" | "opencode-session" | null = readOnlyPolicyMode
+        ? (providerId === "acp-opencode" ? "opencode-session" : "plan-command")
+        : null;
 
       const buildResult = (threadId: string, resultTitle: string): Record<string, unknown> => ({
         threadId,
@@ -5860,8 +5863,12 @@ export default async function plugin(bb: BbPluginApi) {
             if (execution[key]) spawnArgs[key] = execution[key];
           }
           if (spawnPermissionMode) spawnArgs.permissionMode = spawnPermissionMode;
-          if (readOnlyMode) spawnArgs.input = planCommandInput(prompt);
-          else spawnArgs.prompt = prompt;
+          if (readOnlyMode === "plan-command") {
+            spawnArgs.input = planCommandInput(prompt);
+          } else {
+            spawnArgs.prompt = prompt;
+            if (readOnlyMode === "opencode-session") spawnArgs.sessionOptions = { mode: "plan" };
+          }
           try {
             const spawned = asRecord(await bb.sdk.threads.spawn(spawnArgs as never));
             threadId = typeof spawned.id === "string"
@@ -6189,8 +6196,9 @@ export default async function plugin(bb: BbPluginApi) {
   // A composer intent is applied only from this plugin's trusted
   // experimental_submission with its exact intentId (bound to one thread), never
   // by FIFO or creation time. Spawned worker threads hold their first input
-  // until the attempt's task assignment is confirmed. Read-only modes start
-  // the message with /plan on every provider; otherwise dispatch fails closed. ---
+  // until the attempt's task assignment is confirmed. Read-only modes start the
+  // message with /plan (or require provider-enforced Plan on OpenCode); otherwise
+  // dispatch fails closed. ---
   bb.experimental_hooks.on("message.dispatch", async (context) => {
     try {
       if (context.initiator !== "user") return { action: "proceed" };
@@ -6319,7 +6327,7 @@ export default async function plugin(bb: BbPluginApi) {
         meta = await readThreadMetadata(threadId);
         state = parseThreadMetadata(meta);
       }
-      if (activePolicy.readOnlyCode) {
+      if (activePolicy.readOnlyCode && meta.aksReadOnlyMode !== "opencode-session") {
         const roleLabel = state.mode === "worker" ? `worker role ${state.role}` : state.mode;
         if (!hasPlanCommandMention(blocks)) {
           return {
