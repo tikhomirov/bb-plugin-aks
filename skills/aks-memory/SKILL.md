@@ -141,8 +141,11 @@ mode/role):
   `task_assign` is confirmed, and retrying with the same `attemptId` recovers
   an unknown spawn from BB metadata instead of creating a duplicate thread
   (use a new `attemptId` only for a deliberate new launch). Agent-supplied
-  model/permission arguments are ignored; planner, verifier and researcher
-  start their first message with `/plan` while read-only.
+  model/permission arguments are ignored. Planner, verifier and researcher
+  start read-only: on OpenCode the worker uses the provider Plan session
+  option, while other providers start their first message with `/plan` when
+  the provider exposes a composer plan action. Spawning fails explicitly if
+  the provider exposes no read-only Plan mode.
 - `aks_worker_wait`, `aks_worker_output`, `aks_worker_send`, `aks_worker_list` —
   wait for, read, message and list child worker threads (orchestrator only).
 

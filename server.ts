@@ -2637,8 +2637,78 @@ export default async function plugin(bb: BbPluginApi) {
     return /(?:^|\s)\/aks(?:\s|$)|используй\s+aks\b/iu.test(cleaned);
   }
 
-  function readOnlyPlanMode(state: Pick<ThreadModeState, "mode" | "role">): "plan-command" | null {
-    return policyForState(state).readOnlyCode ? "plan-command" : null;
+  type ReadOnlyMode = "plan-command" | "opencode-session";
+
+  function readOnlyModeForProvider(
+    providerId: string | undefined,
+    providerInfo: Record<string, unknown> | null,
+  ): ReadOnlyMode | null {
+    if (providerId === "acp-opencode") return "opencode-session";
+    const actions = providerInfo && Array.isArray(providerInfo.composerActions)
+      ? providerInfo.composerActions
+      : [];
+    const supportsPlan = actions.some((entry) => (
+      typeof entry === "string"
+        ? entry === "plan"
+        : asRecord(entry).kind === "plan" || asRecord(entry).name === "plan"
+    ));
+    return supportsPlan ? "plan-command" : null;
+  }
+
+  function readOnlyProviderUnsupportedError(roleLabel: string, providerId: string | undefined): Error {
+    return new Error(
+      `AKS ${roleLabel} is read-only for code, but provider ${providerId ?? "unknown"} exposes no read-only plan mode (no composer plan action and not OpenCode). Choose a plan-capable provider on the host and retry.`,
+    );
+  }
+
+  function providerOptionsNotReported(error: unknown): boolean {
+    return /has not reported any session options/i.test(messageOf(error));
+  }
+
+  async function threadProviderId(threadId: string, hint?: unknown): Promise<string | undefined> {
+    if (typeof hint === "string" && hint.trim()) return hint.trim();
+    try {
+      const thread = asRecord(await bb.sdk.threads.get({ threadId }) as unknown);
+      return typeof thread.providerId === "string" && thread.providerId.trim()
+        ? thread.providerId.trim()
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Set a live OpenCode session's Plan option, or require Plan on the first
+   * cold start. BB's ACP bridge must confirm the staged requirement before it
+   * prompts; failures reject the mode change instead of falling back to an
+   * invalid /plan command mention.
+   */
+  async function enforceOpenCodePlanSession(threadId: string, roleLabel: string): Promise<void> {
+    const threads = bb.sdk.threads as unknown as { update?: (args: Record<string, unknown>) => Promise<unknown> };
+    if (typeof threads.update !== "function") {
+      throw new Error(
+        `AKS ${roleLabel} read-only mode requires provider session options, but this BB SDK does not expose threads.update; refusing to run without provider-enforced read-only mode.`,
+      );
+    }
+    try {
+      await threads.update({ threadId, sessionOptions: { mode: "plan" } });
+    } catch (error) {
+      if (providerOptionsNotReported(error)) {
+        try {
+          // A cold thread has no native session options to patch yet. This
+          // request stages a requirement, not a claim that Plan is active.
+          await threads.update({ threadId, initialOpenCodePlan: true });
+          return;
+        } catch (initialError) {
+          throw new Error(
+            `AKS ${roleLabel} could not require read-only Plan on the first OpenCode session for thread ${threadId}: ${messageOf(initialError)}`,
+          );
+        }
+      }
+      throw new Error(
+        `AKS ${roleLabel} could not enter provider read-only Plan mode for thread ${threadId}: ${messageOf(error)}`,
+      );
+    }
   }
 
   async function currentThreadState(threadId: string): Promise<ThreadModeState> {
@@ -3835,7 +3905,17 @@ export default async function plugin(bb: BbPluginApi) {
         remove.push("aksRole");
       }
       if (normalized.mode === "off") remove.push("aksTaskId");
-      const readOnlyMode = readOnlyPlanMode(normalized);
+      let readOnlyMode: ReadOnlyMode | null = null;
+      if (policyForState(normalized).readOnlyCode) {
+        const roleLabel = normalized.mode === "worker" ? `worker role ${normalized.role}` : normalized.mode;
+        const providerId = await threadProviderId(input.threadId);
+        const providerInfo = await providerInfoFor(providerId);
+        readOnlyMode = readOnlyModeForProvider(providerId, providerInfo);
+        if (!readOnlyMode) throw readOnlyProviderUnsupportedError(roleLabel, providerId);
+        if (readOnlyMode === "opencode-session") {
+          await enforceOpenCodePlanSession(input.threadId, roleLabel);
+        }
+      }
       if (readOnlyMode) set.aksReadOnlyMode = readOnlyMode;
       else remove.push("aksReadOnlyMode");
       await updateThreadMetadata(input.threadId, { set, remove });
@@ -5693,10 +5773,13 @@ export default async function plugin(bb: BbPluginApi) {
       const spawnPermissionMode = modes === null || modes.includes(policy.permissionMode)
         ? policy.permissionMode
         : undefined;
-      const readOnlyPolicyMode = readOnlyPlanMode({ mode: "worker", role: input.role });
-      const readOnlyMode: "plan-command" | "opencode-session" | null = readOnlyPolicyMode
-        ? (providerId === "acp-opencode" ? "opencode-session" : "plan-command")
-        : null;
+      let readOnlyMode: ReadOnlyMode | null = null;
+      if (policy.readOnlyCode) {
+        readOnlyMode = readOnlyModeForProvider(providerId, providerInfo);
+        if (!readOnlyMode) {
+          throw readOnlyProviderUnsupportedError(`role ${input.role}`, providerId);
+        }
+      }
 
       const buildResult = (threadId: string, resultTitle: string): Record<string, unknown> => ({
         threadId,
@@ -6263,7 +6346,6 @@ export default async function plugin(bb: BbPluginApi) {
 
       if (explicitAks) {
         if (state.mode !== "orchestrator") {
-          const readOnlyMode = readOnlyPlanMode({ mode: "orchestrator", role: null });
           const remove: string[] = [];
           if (meta.aksRole !== undefined) remove.push("aksRole");
           if (meta.aksReadOnlyMode !== undefined) remove.push("aksReadOnlyMode");
@@ -6277,7 +6359,7 @@ export default async function plugin(bb: BbPluginApi) {
             threadId,
             mode: "orchestrator",
             role: null,
-            readOnlyMode,
+            readOnlyMode: null,
           });
         }
       } else {
@@ -6300,7 +6382,17 @@ export default async function plugin(bb: BbPluginApi) {
             const hasMode = meta.aksMode !== undefined && meta.aksMode !== null;
             if (!hasMode) {
               const next = normalizeModeRole(binding.intent.mode, binding.intent.role);
-              const readOnlyMode = readOnlyPlanMode(next);
+              let readOnlyMode: ReadOnlyMode | null = null;
+              if (policyForState(next).readOnlyCode) {
+                const roleLabel = next.mode === "worker" ? `worker role ${next.role}` : next.mode;
+                const providerId = await threadProviderId(threadId, context.thread?.providerId);
+                const providerInfo = await providerInfoFor(providerId);
+                readOnlyMode = readOnlyModeForProvider(providerId, providerInfo);
+                if (!readOnlyMode) throw readOnlyProviderUnsupportedError(roleLabel, providerId);
+                if (readOnlyMode === "opencode-session") {
+                  await enforceOpenCodePlanSession(threadId, roleLabel);
+                }
+              }
               const set: Record<string, unknown> = { aksMode: next.mode };
               const remove: string[] = [];
               if (next.mode === "worker") set.aksRole = next.role ?? DEFAULT_WORKER_ROLE;

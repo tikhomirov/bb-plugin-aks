@@ -1959,7 +1959,7 @@ describe("AKS Memory page", () => {
     }
   });
 
-  it("keeps /plan in the draft for read-only worker follow-ups for every agent including OpenCode", async () => {
+  it("uses /plan for plan-command worker follow-ups but not for OpenCode session Plan", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const action = loaded.composerCustomizations[0]!.actions![0]!;
     const threadState = vi.fn(async () => ({
@@ -2024,12 +2024,94 @@ describe("AKS Memory page", () => {
     });
     try {
       await openCodeSlot.findByRole("button", { name: /AKS: worker, роль planner/ });
-      await vi.waitFor(() => expect(openCodeSlot.composer.draft.text).toBe("/plan Привет"));
-      expect(openCodeSlot.composer.draft.mentions).toEqual([
-        expect.objectContaining({ kind: "command", name: "plan", from: 0, to: 5 }),
-      ]);
+      await vi.waitFor(() => expect(openCodeSlot.composer.draft.text).toBe("Привет"));
+      expect(openCodeSlot.composer.draft.mentions.some((mention: any) => (
+        mention.kind === "command" && mention.name === "plan"
+      ))).toBe(false);
     } finally {
       openCodeSlot.lifecycle.unmount();
+    }
+  });
+
+  it("does not add /plan for an OpenCode pending read-only worker and explains session Plan", async () => {
+    const submissionApi = installSubmissionDataApi();
+    try {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const customization = loaded.composerCustomizations[0]!;
+    const popup = customization.experimental_popups![0]!;
+    const composer = {
+      scope: {
+        kind: "new-thread" as const,
+        projectId: "proj_demo",
+      },
+      selection: {
+        providerId: "acp-opencode",
+        model: "project-default-model",
+        reasoningLevel: "medium",
+      },
+    };
+    const pendingState = vi.fn(async (input: { projectId: string }) => ({
+      projectId: input.projectId,
+      mode: "off",
+      role: null,
+      updatedAt: null,
+    }));
+    const pendingMode = vi.fn(async (input: {
+      projectId: string;
+      mode: string;
+      role?: string;
+      intentId?: string;
+    }) => ({
+      ok: true,
+      state: {
+        projectId: input.projectId,
+        mode: input.mode,
+        role: input.mode === "worker" ? (input.role ?? "implementer") : null,
+        updatedAt: 123,
+      },
+    }));
+    const slot = renderSlot({ component: popup.component }, {}, {
+      context: { projectId: "proj_demo" },
+      composer,
+      rpc: {
+        project_state: vi.fn(async () => ({
+          id: "proj_demo",
+          name: "Demo BB",
+          aksProjectId: "p_demo",
+          code: "DEM",
+          path: "/tmp/demo",
+          modeDefaults: {},
+        })),
+        aks_thread_pending_state: pendingState,
+        aks_thread_pending_mode: pendingMode,
+      },
+    });
+    try {
+      await slot.findByText("Demo BB");
+      fireEvent.click(await slot.findByRole("button", { name: "worker" }));
+      await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith(expect.objectContaining({
+        projectId: "proj_demo",
+        mode: "worker",
+        role: "implementer",
+      })));
+      fireEvent.click(await slot.findByRole("button", { name: /^Роль worker/ }));
+      await vi.waitFor(() => expect(slot.getByRole("menuitemradio", { name: "verifier" })).toBeTruthy());
+      fireEvent.click(slot.getByRole("menuitemradio", { name: "verifier" }));
+      await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith(expect.objectContaining({
+        projectId: "proj_demo",
+        mode: "worker",
+        role: "verifier",
+      })));
+      await slot.findByText(/Plan mode сессии OpenCode/);
+      expect(slot.composer.draft?.text ?? "").not.toMatch(/\/plan/);
+      expect((slot.composer.draft?.mentions ?? []).some((mention: any) => (
+        mention.kind === "command" && mention.name === "plan"
+      ))).toBe(false);
+    } finally {
+      slot.lifecycle.unmount();
+    }
+    } finally {
+      submissionApi.restore();
     }
   });
 

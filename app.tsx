@@ -5117,8 +5117,18 @@ function projectFileTarget(hostId: string | null | undefined, path: string | nul
 const WORKER_ROLE_OPTIONS = ["planner", "test-writer", "implementer", "verifier", "researcher"] as const;
 type WorkerRoleOption = (typeof WORKER_ROLE_OPTIONS)[number];
 
-function modeNeedsPlan(mode: string, role: string | null): boolean {
-  return requiresPlanMode({ mode: mode as AksThreadMode, role });
+function modeNeedsPlan(
+  mode: string,
+  role: string | null,
+  options: { providerId?: string | null; readOnlyMode?: string | null } = {},
+): boolean {
+  if (!requiresPlanMode({ mode: mode as AksThreadMode, role })) return false;
+  return options.readOnlyMode !== "opencode-session" && options.providerId !== "acp-opencode";
+}
+
+function composerProviderId(composer: unknown): string | null {
+  const providerId = (composer as unknown as PlanAwareComposer | null | undefined)?.selection?.providerId;
+  return typeof providerId === "string" && providerId.trim() ? providerId.trim() : null;
 }
 
 function composerThreadId(scope: ComposerScope): string | null {
@@ -5261,7 +5271,7 @@ function modeNotice(mode: AksThreadMode, role: string | null, forNewThread: bool
     : `Режим диалога: ${label}. Изменение применится к следующему сообщению.`;
 }
 
-function useAksComposerMode(): { mode: string; role: string | null } {
+function useAksComposerMode(): { mode: string; role: string | null; readOnlyMode: string | null } {
   const composer = useComposer();
   const rpc = useRpc<typeof rpcContract>();
   const scope = composer.scope;
@@ -5272,12 +5282,14 @@ function useAksComposerMode(): { mode: string; role: string | null } {
   const pendingModeSupported = composerSupportsSubmissionData(composer);
   const [mode, setMode] = useState<string>("off");
   const [role, setRole] = useState<string | null>(null);
+  const [readOnlyMode, setReadOnlyMode] = useState<string | null>(null);
 
   const load = useCallback(() => {
     if (threadId) {
       rpc.call("aks_thread_state", { threadId }).then((state) => {
         setMode(state.mode);
         setRole(state.role);
+        setReadOnlyMode(state.readOnlyMode ?? null);
       }, () => { /* mode indicator is best effort */ });
       return;
     }
@@ -5285,14 +5297,17 @@ function useAksComposerMode(): { mode: string; role: string | null } {
       rpc.call("aks_thread_pending_state", { projectId, intentId }).then((pending) => {
         setMode(pending.mode);
         setRole(pending.role);
+        setReadOnlyMode(null);
       }, () => {
         setMode("off");
         setRole(null);
+        setReadOnlyMode(null);
       });
       return;
     }
     setMode("off");
     setRole(null);
+    setReadOnlyMode(null);
   }, [intentId, isNewThread, pendingModeSupported, projectId, rpc, threadId]);
 
   useEffect(() => {
@@ -5303,11 +5318,12 @@ function useAksComposerMode(): { mode: string; role: string | null } {
   const draft = api.draft;
   const draftText = draft?.text ?? "";
   const planMentionPresent = draft ? hasPlanCommandMention(draft) : false;
-  const needsPlan = modeNeedsPlan(mode, role);
+  const providerId = composerProviderId(composer);
+  const needsPlan = modeNeedsPlan(mode, role, { providerId, readOnlyMode });
   useEffect(() => {
     if (needsPlan) ensurePlanMention(composer);
     else removePlanMention(composer);
-  }, [composer, draftText, needsPlan, planMentionPresent]);
+  }, [composer, draftText, needsPlan, planMentionPresent, providerId]);
 
   useEffect(() => {
     const api = composer as unknown as PlanAwareComposer;
@@ -5344,7 +5360,7 @@ function useAksComposerMode(): { mode: string; role: string | null } {
     load();
   });
 
-  return { mode, role };
+  return { mode, role, readOnlyMode };
 }
 
 function AksComposerChip({
@@ -5662,6 +5678,7 @@ function AksPanel() {
     }
     const run = async () => {
       try {
+        let nextReadOnlyMode: string | null = null;
         if (threadId) {
           const result = await rpc.call("aks_thread_mode", {
             threadId,
@@ -5669,6 +5686,7 @@ function AksPanel() {
             ...(workerRole ? { role: workerRole } : {}),
           });
           setState(result.state);
+          nextReadOnlyMode = result.state.readOnlyMode ?? null;
         } else if (projectId) {
           const result = await rpc.call("aks_thread_pending_mode", {
             projectId,
@@ -5683,15 +5701,23 @@ function AksPanel() {
           }
         }
         const effectiveRole = mode === "worker" ? (workerRole ?? currentRole) : null;
-        const needsPlan = modeNeedsPlan(mode, effectiveRole);
         try {
           await applyModeDefault(mode, effectiveRole);
         } catch (cause) {
           setError(`Режим изменён, но модель по умолчанию не применена: ${errorMessage(cause)}`);
         }
+        const needsPlan = modeNeedsPlan(mode, effectiveRole, {
+          providerId: composerProviderId(composer),
+          readOnlyMode: nextReadOnlyMode,
+        });
+        const readOnlyRequired = requiresPlanMode({ mode: mode as AksThreadMode, role: effectiveRole });
         if (needsPlan) ensurePlanMention(composer);
         else removePlanMention(composer);
-        const readOnlyHint = needsPlan ? " Режим read-only: /plan добавляется автоматически." : "";
+        const readOnlyHint = readOnlyRequired
+          ? (needsPlan
+            ? " Режим read-only: /plan добавляется автоматически."
+            : " Режим read-only: используется Plan mode сессии OpenCode.")
+          : "";
         setNotice(`${modeNotice(mode, workerRole ? workerRole : currentRole, isNewThread)}${readOnlyHint}`);
       } catch (cause) {
         setError(errorMessage(cause));
