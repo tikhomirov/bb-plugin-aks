@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, within } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { SearchableSelect } from "../components/searchable-select";
+import { NativeProjectSettingsSection, parseNativeProjectSettingsRoute } from "../components/native-project-settings";
 import app from "../app";
 
 function chooseSearchable(input: HTMLElement, optionLabel: string, query?: string) {
@@ -3437,6 +3438,115 @@ it("opens project settings from a clickable project card and returns back", asyn
     await slot.findByRole("button", { name: "Открыть настройки проекта Demo" });
   } finally {
     slot.lifecycle.unmount();
+  }
+});
+
+it("truncates the initial task list and kanban columns with show-more controls", async () => {
+  const loaded = await loadPluginApp(() => import("../app"));
+  const base = dashboard();
+  const tasks = Array.from({ length: 40 }, (_, index) => ({
+    ...base.tasks[0]!,
+    id: `DEM-${String(index + 1).padStart(2, "0")}`,
+    description: `Task ${index + 1}`,
+    status: "done",
+    createdAt: 1000 + index,
+    updatedAt: 1000 + index,
+  }));
+  const slot = renderSlot(loaded.navPanels[0]!, { subPath: "" }, {
+    rpc: { dashboard: () => dashboard({ tasks }) },
+    context: { projectId: null, threadId: null },
+    realtimeConnectionState: "connected",
+  });
+  try {
+    fireEvent.click(await slot.findByRole("tab", { name: /Задачи/ }));
+    await slot.findByText("Task 40");
+    expect(slot.getByText("Показано 25 из 40")).toBeTruthy();
+    expect(slot.queryByText("Task 1")).toBeNull();
+    fireEvent.click(slot.getByRole("button", { name: "Показать ещё 15" }));
+    await slot.findByText("Task 1");
+
+    fireEvent.click(slot.getByRole("button", { name: "Канбан" }));
+    const more = await slot.findByRole("button", { name: "Показать ещё в колонке готово" });
+    expect(more.textContent).toContain("Показать ещё 8 из 32");
+    expect(slot.queryByText("Task 1")).toBeNull();
+    fireEvent.click(more);
+    await vi.waitFor(() => expect(
+      slot.getByRole("button", { name: "Показать ещё в колонке готово" }).textContent,
+    ).toContain("Показать ещё 8 из 24"));
+    expect(slot.queryByText("Task 1")).toBeNull();
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+it("opens a project settings deep link from the experimental search", async () => {
+  const loaded = await loadPluginApp(() => import("../app"));
+  const base = dashboard();
+  const slot = renderSlot(
+    loaded.navPanels[0]!,
+    { subPath: "", experimental_search: "tab=projects&project=p_demo" },
+    {
+      rpc: {
+        dashboard: () => base,
+        modules: () => ({ profile: "Legacy", tools: [], modules: {} }),
+        aks_mode_defaults_project: () => ({ overrides: {}, defaults: {} }),
+      },
+      context: { projectId: null, threadId: null },
+      realtimeConnectionState: "connected",
+    },
+  );
+  try {
+    await slot.findByText("Основное");
+    expect(slot.getByRole("heading", { name: "Demo" })).toBeTruthy();
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+it("parses native project settings routes", () => {
+  expect(parseNativeProjectSettingsRoute("/projects/proj_123/settings")).toBe("proj_123");
+  expect(parseNativeProjectSettingsRoute("/settings/projects/proj_123")).toBe("proj_123");
+  expect(parseNativeProjectSettingsRoute("/projects/proj_123")).toBeNull();
+  expect(parseNativeProjectSettingsRoute("/plugins/aks/status")).toBeNull();
+});
+
+it("renders AKS project settings inside native project settings", async () => {
+  const base = dashboard();
+  const project = {
+    ...base.projects[0]!,
+    bbProjectId: "proj_native",
+    bbProjectName: "Native project",
+    bound: true,
+    health: {
+      adopted: true,
+      duplicate: false,
+      hasQualityFile: true,
+      qualityFile: "/repo/.ai/quality.yml",
+      gates: { tdd: true, dor: true, dod: false },
+      warnings: ["Check quality.yml gates"],
+    },
+  };
+  const fetchMock = vi.fn(async () => ({
+    ok: true,
+    json: async () => ({ ok: true, result: dashboard({ projects: [project] }) }),
+  }));
+  vi.stubGlobal("fetch", fetchMock);
+  const view = render(<NativeProjectSettingsSection bbProjectId="proj_native" />);
+  try {
+    await view.findByText("AKS Memory");
+    await view.findByText("Demo");
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/v1/plugins/aks/rpc/dashboard",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(view.getByText("AKS внедрён")).toBeTruthy();
+    expect(view.getByText("quality.yml")).toBeTruthy();
+    expect(view.getByText(/Check quality.yml gates/)).toBeTruthy();
+    const projectLink = view.getByRole("link", { name: "Открыть настройки проекта" });
+    expect(projectLink.getAttribute("href")).toBe("/plugins/aks/status?tab=projects&project=p_demo");
+  } finally {
+    view.unmount();
+    vi.unstubAllGlobals();
   }
 });
 

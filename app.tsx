@@ -1,4 +1,5 @@
 import { ModulesTab } from "./components/modules";
+import { mountNativeProjectSettings } from "./components/native-project-settings";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode, RefObject } from "react";
 import { createPortal } from "react-dom";
@@ -1038,6 +1039,9 @@ function ProjectSettingsTab({
   );
 }
 
+const TASK_LIST_PAGE = 25;
+const TASK_KANBAN_PAGE = 8;
+
 function TasksTab({
   data,
   initialProjectId,
@@ -1050,10 +1054,17 @@ function TasksTab({
   const [projectFilter, setProjectFilter] = useState<string>(initialProjectId ?? "all");
   const [view, setView] = useState<"list" | "kanban">("list");
   const [sort, setSort] = useState<"new" | "old">("new");
+  const [listLimit, setListLimit] = useState(TASK_LIST_PAGE);
+  const [columnLimits, setColumnLimits] = useState<Record<string, number>>({});
 
   useEffect(() => {
     setProjectFilter(initialProjectId ?? "all");
   }, [initialProjectId]);
+
+  useEffect(() => {
+    setListLimit(TASK_LIST_PAGE);
+    setColumnLimits({});
+  }, [query, status, projectFilter, sort, view]);
 
   const projectsWithTasks = useMemo(() => {
     const map = new Map<string, string>();
@@ -1171,7 +1182,7 @@ function TasksTab({
             <span>Возраст</span>
           </div>
           <ul className="divide-y divide-border/50">
-            {visible.slice(0, 300).map((task) => (
+            {visible.slice(0, listLimit).map((task) => (
               <li key={task.id} className="grid gap-1.5 px-3 py-2.5 text-sm md:grid-cols-[80px_minmax(0,1fr)_110px_120px_60px_110px_100px] md:items-center md:gap-3">
                 <span className="font-mono text-xs text-muted-foreground">{task.id}</span>
                 <div className="min-w-0">
@@ -1185,16 +1196,32 @@ function TasksTab({
               </li>
             ))}
           </ul>
+          {visible.length > listLimit ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+              <span>Показано {Math.min(listLimit, visible.length)} из {visible.length}</span>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setListLimit((current) => current + TASK_LIST_PAGE)}
+              >
+                Показать ещё {Math.min(TASK_LIST_PAGE, visible.length - listLimit)}
+              </Button>
+            </div>
+          ) : null}
         </div>
       ) : (
         <div className="overflow-x-auto pb-2">
           <div className="flex min-w-full gap-3">
             {statusColumns.map((columnStatus) => {
               const tasks = visible.filter((task) => task.status === columnStatus);
+              const limit = columnLimits[columnStatus] ?? TASK_KANBAN_PAGE;
+              const shown = tasks.slice(0, limit);
+              const rest = tasks.length - shown.length;
+              const label = TASK_STATUS_LABEL[columnStatus] ?? columnStatus;
               return (
                 <section key={columnStatus} className="min-w-[220px] flex-1 rounded-xl border border-border/70 bg-muted/20 p-2.5">
                   <div className="mb-2 flex items-center justify-between gap-2">
-                    <h3 className="text-sm font-semibold">{TASK_STATUS_LABEL[columnStatus] ?? columnStatus}</h3>
+                    <h3 className="text-sm font-semibold">{label}</h3>
                     <Badge tone={taskTone(columnStatus)}>{tasks.length}</Badge>
                   </div>
                   {tasks.length === 0 ? (
@@ -1202,7 +1229,23 @@ function TasksTab({
                       Нет задач в этом статусе
                     </p>
                   ) : (
-                    <div className="space-y-2">{tasks.map(renderTaskCard)}</div>
+                    <div className="space-y-2">
+                      {shown.map(renderTaskCard)}
+                      {rest > 0 ? (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="w-full"
+                          aria-label={`Показать ещё в колонке ${label}`}
+                          onClick={() => setColumnLimits((current) => ({
+                            ...current,
+                            [columnStatus]: limit + TASK_KANBAN_PAGE,
+                          }))}
+                        >
+                          Показать ещё {Math.min(TASK_KANBAN_PAGE, rest)} из {rest}
+                        </Button>
+                      ) : null}
+                    </div>
                   )}
                 </section>
               );
@@ -1210,7 +1253,6 @@ function TasksTab({
           </div>
         </div>
       )}
-      {visible.length > 300 && view === "list" ? <p className="text-xs text-muted-foreground">Показаны первые 300 задач. Уточните фильтр.</p> : null}
     </div>
   );
 }
@@ -5303,6 +5345,13 @@ function hiddenTabsFromModules(status: ModuleStatus | null): TabId[] {
     .map(([tabId]) => tabId);
 }
 
+function projectFromSearch(search?: string): string | null {
+  if (!search) return null;
+  const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  const projectId = params.get("project")?.trim();
+  return projectId ? projectId : null;
+}
+
 function AKSApp({ experimental_search }: { subPath?: string; experimental_search?: string } = {}) {
   const rpc = useRpc<typeof rpcContract>();
   const [tab, setTab] = useState<TabId>(() => tabFromSearch(experimental_search) ?? "overview");
@@ -5310,13 +5359,15 @@ function AKSApp({ experimental_search }: { subPath?: string; experimental_search
   useEffect(() => {
     const next = tabFromSearch(experimental_search);
     if (next) setTab(next);
+    const nextProject = projectFromSearch(experimental_search);
+    if (nextProject) setProjectSettingsId(nextProject);
   }, [experimental_search]);
   const [data, setData] = useState<DashboardData | null>(null);
   const [moduleStatus, setModuleStatus] = useState<ModuleStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [taskProjectId, setTaskProjectId] = useState<string | null>(null);
-  const [projectSettingsId, setProjectSettingsId] = useState<string | null>(null);
+  const [projectSettingsId, setProjectSettingsId] = useState<string | null>(() => projectFromSearch(experimental_search));
   const requestSeq = useRef(0);
 
   useEffect(() => {
@@ -6554,6 +6605,10 @@ export default definePluginApp((app) => {
     title: "Режимы диалога",
     description: "Модели по умолчанию для режимов и справка.",
     component: ModeSettingsSection,
+  });
+  app.contentScripts.register({
+    id: "native-project-settings",
+    mount: () => mountNativeProjectSettings(),
   });
   app.composer.customize({
     id: "aks-workflow",
