@@ -3364,11 +3364,9 @@ it("renders approved v2 proposal blocks, task sorting, memory tabs and grouping 
   });
   try {
     await slot.findByText("AKS Memory");
-    expect(slot.getByText("Польза от памяти")).toBeTruthy();
     expect(slot.getByText("Требует решения")).toBeTruthy();
-    expect(slot.getAllByText("предложение").length).toBeGreaterThanOrEqual(2);
-    fireEvent.click(slot.getByRole("button", { name: "30 дней" }));
-    expect(slot.getByRole("button", { name: "30 дней" }).getAttribute("aria-pressed")).toBe("true");
+    expect(slot.queryByText("Польза от памяти")).toBeNull();
+    expect(slot.queryByText("предложение")).toBeNull();
 
     fireEvent.click(slot.getByRole("tab", { name: /Задачи/ }));
     await slot.findByText("Older task");
@@ -3384,21 +3382,60 @@ it("renders approved v2 proposal blocks, task sorting, memory tabs and grouping 
     expect(slot.getByText("Proposed memory")).toBeTruthy();
     expect(slot.queryByText("Active memory")).toBeNull();
     fireEvent.click(slot.getByRole("tab", { name: "Все записи" }));
-    chooseSearchable(slot.getByRole("combobox", { name: "Группировка памяти" }), "По типу", "тип");
-    expect(slot.getByText("fact · 1")).toBeTruthy();
-    expect(slot.getByText("decision · 1")).toBeTruthy();
+    const idCell = slot.getByText("m_1");
+    expect(idCell.className).toContain("whitespace-nowrap");
+    expect(slot.queryByText("предложение")).toBeNull();
 
     fireEvent.click(slot.getByRole("tab", { name: /Промпты/ }));
     await slot.findByText("Fix the build");
     expect(slot.getByRole("combobox", { name: "Сортировка промптов" })).toBeTruthy();
+    expect(slot.queryByText("предложение")).toBeNull();
+
+    fireEvent.click(slot.getByRole("tab", { name: /Стратегия/ }));
+    await slot.findByText("Страница и функционал в разработке");
+    expect(slot.queryByText("предложение")).toBeNull();
 
     fireEvent.click(slot.getByRole("tab", { name: /Контекст/ }));
-    await slot.findByText("Динамика и стоимость");
+    expect(slot.queryByText("Динамика и стоимость")).toBeNull();
     fireEvent.click(slot.getByRole("tab", { name: /Настройки/ }));
-    await slot.findByText("Что ещё можно вынести в настройки");
-    expect(slot.getByText("Профили модулей")).toBeTruthy();
+    await slot.findByText("Параметры AKS Memory");
+    expect(slot.queryByText("Что ещё можно вынести в настройки")).toBeNull();
+    expect(slot.queryByText("Профили модулей")).toBeNull();
+    expect(slot.queryByText("предложение")).toBeNull();
   } finally {
     window.localStorage.clear();
+    slot.lifecycle.unmount();
+  }
+});
+
+it("opens project settings from a clickable project card and returns back", async () => {
+  const loaded = await loadPluginApp(() => import("../app"));
+  const base = dashboard();
+  const modules = vi.fn(async () => ({
+    profile: "Legacy",
+    tools: ["memory_get"],
+    modules: {
+      memory: { name: "Память", description: "Память", dependencies: [], active: true, enabled: true, source: "legacy", blockedBy: [] },
+    },
+  }));
+  const scope = vi.fn(async () => ({ overrides: {}, defaults: {} }));
+  const slot = renderSlot(loaded.navPanels[0]!, { subPath: "" }, {
+    rpc: { dashboard: () => base, modules, aks_mode_defaults_project: scope },
+    context: { projectId: null, threadId: null },
+    realtimeConnectionState: "connected",
+  });
+  try {
+    fireEvent.click(await slot.findByRole("tab", { name: /Проекты/ }));
+    const card = await slot.findByRole("button", { name: "Открыть настройки проекта Demo" });
+    fireEvent.click(card);
+    await slot.findByText("Основное");
+    expect(slot.getByText("Проверки и здоровье")).toBeTruthy();
+    expect(slot.getByText("Модули проекта")).toBeTruthy();
+    expect(slot.getByText("Модели по умолчанию")).toBeTruthy();
+    expect(slot.queryByRole("combobox", { name: "Область настроек моделей" })).toBeNull();
+    fireEvent.click(slot.getByRole("button", { name: "← Все проекты" }));
+    await slot.findByRole("button", { name: "Открыть настройки проекта Demo" });
+  } finally {
     slot.lifecycle.unmount();
   }
 });

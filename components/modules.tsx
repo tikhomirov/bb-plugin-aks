@@ -23,20 +23,38 @@ const MODULE_GROUPS: Record<string, string> = {
 };
 const MODULE_GROUP_ORDER = ["Знания", "Разработка", "Статистика", "Настройки", "Прочее"];
 
-export function ModulesTab({ projects, onChanged }: { projects: DashboardData["projects"]; onChanged?: () => void }) {
-  const [project, select] = useState("");
+export function ModulesTab({
+  projects,
+  onChanged,
+  projectId,
+}: {
+  projects: DashboardData["projects"];
+  onChanged?: () => void;
+  projectId?: string;
+}) {
+  const [project, select] = useState(projectId ?? "");
+  useEffect(() => {
+    if (projectId) select(projectId);
+  }, [projectId]);
+  const fixedProject = projectId ? projects.find((item) => item.id === projectId) : null;
   return <div className="space-y-4">
-    <SearchableSelect
-      ariaLabel="Область настроек"
-      value={project}
-      onChange={select}
-      placeholder="Поиск области"
-      className="w-full"
-      options={[
-        { value: "", label: "Глобальные настройки" },
-        ...projects.map(item => ({ value: item.id, label: `${item.name} · ${item.id}` })),
-      ]}
-    />
+    {projectId ? (
+      <p className="text-xs text-muted-foreground">
+        Область: <span className="font-medium text-foreground">{fixedProject?.name ?? projectId}</span>
+      </p>
+    ) : (
+      <SearchableSelect
+        ariaLabel="Область настроек"
+        value={project}
+        onChange={select}
+        placeholder="Поиск области"
+        className="w-full"
+        options={[
+          { value: "", label: "Глобальные настройки" },
+          ...projects.map(item => ({ value: item.id, label: `${item.name} · ${item.id}` })),
+        ]}
+      />
+    )}
     <Profile key={project} project={project || undefined} onChanged={onChanged} />
   </div>;
 }
@@ -168,12 +186,6 @@ function Profile({ project, onChanged }: { project?: string; onChanged?: () => v
           </section>
         ))}
       </div>
-      <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-        <span className="inline-flex items-center rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400" title="Предложение: такой функции пока нет в плагине">
-          предложение
-        </span>
-        Отключённые разделы могли бы оставаться в меню с замком и объяснением вместо скрытия — это нужно согласовать отдельно.
-      </p>
     </>}
   </div>;
 }
