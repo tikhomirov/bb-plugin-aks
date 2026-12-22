@@ -56,7 +56,7 @@ You should see the CSV decision in the second result. Repeat the recall with the
 
 ## Version boundary
 
-The vendored AKS core in this plugin is `tikhomirov/aks@8e671740742f24dc200ed1b2e161d47cf7338691` (see `source` in `vendor/aks-core.json`); BB exposes only Jira tracker sync. GitHub Issues and Confluence sync are standalone AKS CLI features and are not included in the BB plugin.
+The vendored AKS core in this plugin is `tikhomirov/aks@4870bdc8b02fccefc8a5ebea109b599fe54bd6c4` (see `source` in `vendor/aks-core.json`); BB exposes only Jira tracker sync. GitHub Issues and Confluence sync are standalone AKS CLI features and are not included in the BB plugin.
 
 | Mode | Purpose |
 | --- | --- |
@@ -84,5 +84,32 @@ npm run typecheck
 npm run build
 bb plugin install .
 ```
+
+## Module profiles (experimental)
+
+In **Settings → Modules** choose the global configuration or an AKS project.
+Review the preview before applying. `Custom` starts from an empty set. A profile
+replaces manual settings at the selected level; use **Reset** for a module or
+**Inherit all** for a project to remove an override.
+
+```sh
+bb aks modules
+bb aks modules profile Developer --global --dry-run
+bb aks modules profile Developer --global
+bb aks modules disable tasks --project p_example
+bb aks modules reset tasks --project p_example
+bb aks modules reset --project p_example
+```
+
+The `modules` RPC accepts `args`, `preview` and an optional `project` (AKS
+project ID); without `project` the global scope is used. Profiles restrict
+memory, tasks, skills, strategy, cycles and tracker operations in the adapter;
+global operations without project context use the global profile. The BB tool
+catalog updates after saving a profile and on the next activation check (every
+minute) for external changes; changes appear at the next agent configuration.
+Tabs, background processes and model settings are still managed separately.
+Disabling a module never deletes its data.
+
+Orchestrator and strategist modes are selected with separate buttons in the AKS panel.
 
 License: [MIT](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md).
