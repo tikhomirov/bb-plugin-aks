@@ -4299,6 +4299,83 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       { projectId: "proj_default", threadId: "thr_timeout" },
     )).rejects.toThrow(/did not finish within 100 ms.*aks_worker_output/);
   });
+
+  it("refuses aks_worker_send until the spawn attempt is assigned and sends once assigned", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-send-guard-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    let ctxRef: Awaited<ReturnType<typeof setup>> | null = null;
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_send", name: "Send guard BB", sources: [{ path: workspace }] }],
+      threadEnvironmentId: "env_send",
+      threads: {
+        spawn: async (args: any) => {
+          const threadId = String(args.threadId);
+          ctxRef!.threadMetadata.set(threadId, { ...(args.pluginMetadata ?? {}) });
+          return {
+            id: threadId,
+            projectId: args.projectId,
+            parentThreadId: args.parentThreadId,
+            status: "idle",
+            title: args.title ?? `Worker ${threadId}`,
+          };
+        },
+      },
+    });
+    ctxRef = ctx;
+    ctx.setThreadMode("thr_send_orch", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_send", name: "Send guard", path: workspace, code: "SND" });
+    const context = { projectId: "proj_send", threadId: "thr_send_orch" };
+    const spawned = JSON.parse(String(await ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { role: "planner", attemptId: "send-guard-attempt" },
+      context,
+    ))) as Record<string, any>;
+    const threadId = String(spawned.threadId);
+
+    const kv = ctx.bb.storage.kv as unknown as {
+      get: (key: string) => Promise<unknown>;
+      set: (key: string, value: unknown) => Promise<unknown>;
+      list: (prefix?: string) => Promise<string[]>;
+    };
+    const storageKeys = await kv.list("spawn-attempt:");
+    expect(storageKeys).toHaveLength(1);
+    const storageKey = storageKeys[0]!;
+    const originalRecord = await kv.get(storageKey) as Record<string, unknown>;
+    expect(originalRecord).toMatchObject({ status: "assigned", threadId });
+
+    await kv.set(storageKey, { ...originalRecord, status: "spawning" });
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_worker_send",
+      { threadId, message: "pending attempt" },
+      context,
+    )).rejects.toThrow(/has not confirmed its assignment/i);
+    expect(ctx.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(0);
+
+    await kv.set(storageKey, { ...originalRecord, status: "failed", error: "assignment failed" });
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_worker_send",
+      { threadId, message: "failed attempt" },
+      context,
+    )).rejects.toThrow(/did not start/i);
+    expect(ctx.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(0);
+
+    await kv.set(storageKey, originalRecord);
+    const sent = await ctx.harness.behavior.callAgentTool(
+      "aks_worker_send",
+      { threadId, message: "assigned attempt" },
+      context,
+    );
+    expect(String(sent)).toContain(`Message sent to worker ${threadId}`);
+    expect(ctx.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+    expect(ctx.harness.inspection.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({
+      threadId,
+      input: [{ type: "text", text: "assigned attempt", mentions: [] }],
+      mode: "auto",
+      senderThreadId: "thr_send_orch",
+    });
+  });
 });
 
 describe("AKS task scope metadata regression", () => {
@@ -4813,4 +4890,55 @@ it("removes module tools and instructions from agent configuration when a module
   await api.callRpc("modules", { args: ["reset"], preview: false });
   const restored = await api.resolveAgentConfiguration(mode);
   expect(restored.tools.map(tool => tool.name)).toEqual(fullTools);
+});
+
+it("omits Skills from the spawned worker prompt when the skills module is disabled", async () => {
+  const ctx = await setup();
+  const api = ctx.harness.behavior;
+  ctx.setThreadMode("thr_spawn_skills", "orchestrator");
+  expect((await api.callRpc("activation_status", null)).ready).toBe(true);
+  await api.callRpc("modules", { args: [], preview: false });
+  await api.callRpc("modules", { args: ["disable", "skills"], preview: false });
+  const context = { projectId: "proj_mode", threadId: "thr_spawn_skills" };
+  await api.callAgentTool(
+    "aks_spawn_worker",
+    { role: "planner", attemptId: "skills-disabled-prompt" },
+    context,
+  );
+  const spawnArgs = ctx.harness.inspection.sdk.callsTo("threads.spawn")[0]![0] as Record<string, any>;
+  const promptText = Array.isArray(spawnArgs.input)
+    ? (spawnArgs.input as Array<Record<string, any>>)
+      .filter((block) => block.type === "text")
+      .map((block) => String(block.text ?? ""))
+      .join("\n")
+    : String(spawnArgs.prompt ?? "");
+  expect(promptText).toContain("Available AKS tools:");
+  expect(promptText).toContain("aks_plan");
+  expect(promptText).not.toContain("aks_skills");
+  expect(promptText).not.toContain("Project skills:");
+  await api.callRpc("modules", { args: ["reset"], preview: false });
+});
+
+it("keeps Skills in the spawned worker prompt when the skills module is enabled", async () => {
+  const ctx = await setup();
+  const api = ctx.harness.behavior;
+  ctx.setThreadMode("thr_spawn_skills", "orchestrator");
+  expect((await api.callRpc("activation_status", null)).ready).toBe(true);
+  await api.callRpc("modules", { args: [], preview: false });
+  const context = { projectId: "proj_mode", threadId: "thr_spawn_skills" };
+  await api.callAgentTool(
+    "aks_spawn_worker",
+    { role: "planner", attemptId: "skills-enabled-prompt" },
+    context,
+  );
+  const spawnArgs = ctx.harness.inspection.sdk.callsTo("threads.spawn")[0]![0] as Record<string, any>;
+  const promptText = Array.isArray(spawnArgs.input)
+    ? (spawnArgs.input as Array<Record<string, any>>)
+      .filter((block) => block.type === "text")
+      .map((block) => String(block.text ?? ""))
+      .join("\n")
+    : String(spawnArgs.prompt ?? "");
+  expect(promptText).toContain("Available AKS tools:");
+  expect(promptText).toContain("aks_skills");
+  expect(promptText).toContain("Project skills: inspect them through aks_skills");
 });

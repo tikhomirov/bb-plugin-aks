@@ -2673,6 +2673,14 @@ export default async function plugin(bb: BbPluginApi) {
     return /has not reported any session options/i.test(messageOf(error));
   }
 
+  function hasPlanMode(
+    providerId: string | undefined,
+    providerInfo: Record<string, unknown> | null,
+  ): boolean {
+    if (providerInfo && providerInfo.available === false) return false;
+    return readOnlyModeForProvider(providerId, providerInfo) !== null;
+  }
+
   async function threadProviderId(threadId: string, hint?: unknown): Promise<string | undefined> {
     if (typeof hint === "string" && hint.trim()) return hint.trim();
     try {
@@ -2691,7 +2699,21 @@ export default async function plugin(bb: BbPluginApi) {
    * prompts; failures reject the mode change instead of falling back to an
    * invalid /plan command mention.
    */
-  async function enforceOpenCodePlanSession(threadId: string, roleLabel: string): Promise<void> {
+  async function enforceOpenCodePlanSession(
+    threadId: string,
+    state: Pick<ThreadModeState, "mode" | "role">,
+    providerId: string | undefined,
+    providerInfo: Record<string, unknown> | null,
+  ): Promise<void> {
+    const roleLabel = state.mode === "worker" ? `worker role ${state.role}` : state.mode;
+    if (!policyForState(state).readOnlyCode) {
+      throw new Error(
+        `AKS ${roleLabel} is not read-only; OpenCode Plan session options are allowed only for planner, verifier and researcher.`,
+      );
+    }
+    if (!hasPlanMode(providerId, providerInfo)) {
+      throw readOnlyProviderUnsupportedError(roleLabel, providerId);
+    }
     const threads = bb.sdk.threads as unknown as { update?: (args: Record<string, unknown>) => Promise<unknown> };
     if (typeof threads.update !== "function") {
       throw new Error(
@@ -2702,6 +2724,9 @@ export default async function plugin(bb: BbPluginApi) {
       await threads.update({ threadId, sessionOptions: { mode: "plan" } });
     } catch (error) {
       if (providerOptionsNotReported(error)) {
+        if (!hasPlanMode(providerId, providerInfo)) {
+          throw readOnlyProviderUnsupportedError(roleLabel, providerId);
+        }
         try {
           // A cold thread has no native session options to patch yet. This
           // request stages a requirement, not a claim that Plan is active.
@@ -3940,7 +3965,7 @@ export default async function plugin(bb: BbPluginApi) {
         readOnlyMode = readOnlyModeForProvider(providerId, providerInfo);
         if (!readOnlyMode) throw readOnlyProviderUnsupportedError(roleLabel, providerId);
         if (readOnlyMode === "opencode-session") {
-          await enforceOpenCodePlanSession(input.threadId, roleLabel);
+          await enforceOpenCodePlanSession(input.threadId, normalized, providerId, providerInfo);
         }
       }
       if (readOnlyMode) set.aksReadOnlyMode = readOnlyMode;
@@ -5768,6 +5793,9 @@ export default async function plugin(bb: BbPluginApi) {
       const dorLine = Object.keys(dorRecord).length
         ? Object.entries(dorRecord).map(([key, value]) => `${key}=${String(value)}`).join("; ")
         : "not filled";
+      const disabled = disabledModules(ctx.projectId);
+      const workerTools = WORKER_TOOL_SETS[input.role].filter(name => toolEnabled(name, disabled));
+      const skillsEnabled = toolEnabled("aks_skills", disabled);
       const prompt = [
         `You are an AKS worker with role ${input.role}${taskId ? ` for task ${taskId}` : ""} in BB.`,
         `Project: ${String(project.name ?? ctx.projectId)}${project.code ? ` (${project.code})` : ""}; path: ${String(project.path ?? "—")}.`,
@@ -5781,8 +5809,10 @@ export default async function plugin(bb: BbPluginApi) {
           : "",
         `Your role and duties: ${duties[input.role]}`,
         "Evidence is accepted only from real aks_task_run runs on the current revision; legacy aks_task_record_test/aks_task_check claims do not close gates.",
-        `Available AKS tools: ${WORKER_TOOL_SETS[input.role].join(", ")}. Call them as native BB tools, not through the shell.`,
-        "Project skills: inspect them through aks_skills action=list/search/get (project skills take priority; global skills are read-only and managed by the human).",
+        `Available AKS tools: ${workerTools.length ? workerTools.join(", ") : "none"}. Call them as native BB tools, not through the shell.`,
+        skillsEnabled
+          ? "Project skills: inspect them through aks_skills action=list/search/get (project skills take priority; global skills are read-only and managed by the human)."
+          : "",
         "Forbidden: starting provider subagents, background processes or shell `bb thread spawn`; calling tools outside your role; changing global skills.",
         policy.readOnlyMemory ? "Memory and code are read-only for this role; the verdict is written only through aks_task_verify." : "",
         input.prompt ? `Additional instruction from the orchestrator: ${input.prompt}` : "",
@@ -6418,7 +6448,7 @@ export default async function plugin(bb: BbPluginApi) {
                 readOnlyMode = readOnlyModeForProvider(providerId, providerInfo);
                 if (!readOnlyMode) throw readOnlyProviderUnsupportedError(roleLabel, providerId);
                 if (readOnlyMode === "opencode-session") {
-                  await enforceOpenCodePlanSession(threadId, roleLabel);
+                  await enforceOpenCodePlanSession(threadId, next, providerId, providerInfo);
                 }
               }
               const set: Record<string, unknown> = { aksMode: next.mode };
