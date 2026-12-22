@@ -189,19 +189,42 @@ function Badge({
   children,
   tone = "neutral",
   className,
+  title,
 }: {
   children: ReactNode;
   tone?: Tone;
   className?: string;
+  title?: string;
 }) {
   return (
-    <span className={cn(
+    <span title={title} className={cn(
       "inline-flex shrink-0 items-center whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium",
       TONE_CLASSES[tone],
       className,
     )}>
       {children}
     </span>
+  );
+}
+
+function ProposalBadge({ className }: { className?: string }) {
+  return (
+    <Badge
+      tone="warn"
+      className={className}
+      title="Предложение: такой функции пока нет в плагине"
+    >
+      предложение
+    </Badge>
+  );
+}
+
+function ProposalNote({ children }: { children: ReactNode }) {
+  return (
+    <p className="text-xs leading-relaxed text-muted-foreground">
+      <span className="mr-1 inline-flex align-middle"><ProposalBadge /></span>
+      {children}
+    </p>
   );
 }
 
@@ -290,6 +313,13 @@ function formatDateTime(ms: number | null): string {
   return date.toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 }
 
+function formatAge(createdAt: number | null): string {
+  if (!createdAt) return "—";
+  const days = Math.max(0, Math.floor((Date.now() - createdAt) / 86_400_000));
+  if (days === 0) return "сегодня";
+  return `${days} ${days === 1 ? "день" : days >= 2 && days <= 4 ? "дня" : "дней"}`;
+}
+
 function truncateMiddle(value: string, max = 52): string {
   if (value.length <= max) return value;
   const head = Math.ceil((max - 1) / 2);
@@ -324,20 +354,25 @@ function SectionCard({
   title,
   hint,
   actions,
+  mark,
   children,
   className,
 }: {
   title: string;
   hint?: ReactNode;
   actions?: ReactNode;
+  mark?: ReactNode;
   children: ReactNode;
   className?: string;
 }) {
   return (
     <section className={cn("min-w-0 border-t border-border", className)}>
       <header className="flex flex-wrap items-start justify-between gap-2 py-3">
-        <div>
-          <h3 className="text-sm font-semibold">{title}</h3>
+        <div className="min-w-0">
+          <h3 className="flex flex-wrap items-center gap-1.5 text-sm font-semibold">
+            <span>{title}</span>
+            {mark}
+          </h3>
           {hint ? <p className="mt-0.5 text-xs text-muted-foreground">{hint}</p> : null}
         </div>
         {actions}
@@ -463,6 +498,8 @@ function OverviewTab({
   const recentMemories = data.memories.slice(0, 6);
   const topPrompts = data.prompts.items.slice(0, 4);
   const tasksProgress = (data.counts.tasksByStatus.in_progress ?? 0) + (data.counts.tasksByStatus.blocked ?? 0);
+  const [memoryPeriod, setMemoryPeriod] = useState<7 | 30 | 90>(7);
+  const pendingDecisions = data.counts.memoriesProposed + data.counts.memoriesDisputed;
 
   return (
     <div className="space-y-4">
@@ -491,6 +528,68 @@ function OverviewTab({
           hint={`В работе · ${tasksProgress}`}
           icon="ListTodo"
         />
+      </div>
+
+      <div className="grid gap-4 @[1060px]/aks:grid-cols-2">
+        <SectionCard
+          title="Польза от памяти"
+          mark={<ProposalBadge />}
+          hint="Сколько раз агенты использовали память и что это дало"
+          actions={(
+            <div className="inline-flex rounded-lg border border-border p-0.5" role="group" aria-label="Период обзора">
+              {([7, 30, 90] as const).map((days) => (
+                <Button
+                  key={days}
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-pressed={memoryPeriod === days}
+                  onClick={() => setMemoryPeriod(days)}
+                >
+                  {days} дней
+                </Button>
+              ))}
+            </div>
+          )}
+        >
+          <div className="rounded-lg border border-dashed border-border bg-muted/20 px-3 py-5 text-center">
+            <p className="text-sm font-medium">Метрик пользы пока нет</p>
+            <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-muted-foreground">
+              За период {memoryPeriod} дней в плагине не собираются счётчики обращений к памяти,
+              закрытых задач и ответов с памятью. Блок показывает, какие данные понадобятся для графика.
+            </p>
+          </div>
+          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <StatCard label="Обращения к памяти" value="—" hint="нужен счётчик вызовов" />
+            <StatCard label="Закрыто задач" value="—" hint="за выбранный период" />
+            <StatCard label="Ответы с памятью" value="—" hint="доля ответов агентов" />
+          </div>
+        </SectionCard>
+        <SectionCard
+          title="Требует решения"
+          mark={<ProposalBadge />}
+          hint="Сводка того, что ждёт вашего решения"
+          actions={<Button variant="ghost" size="sm" onClick={() => onOpenTab("memory")}>Открыть память</Button>}
+        >
+          <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-2 text-sm">
+            <dt>
+              <span className="font-medium">{formatNumber(data.counts.memoriesProposed)}</span>{" "}
+              <span className="text-muted-foreground">предложений памяти ждут решения</span>
+            </dt>
+            <dd><Badge tone={data.counts.memoriesProposed > 0 ? "warn" : "neutral"}>{data.counts.memoriesProposed > 0 ? "открыть" : "нет"}</Badge></dd>
+            <dt>
+              <span className="font-medium">{formatNumber(data.counts.memoriesDisputed)}</span>{" "}
+              <span className="text-muted-foreground">спорных записей памяти</span>
+            </dt>
+            <dd><Badge tone={data.counts.memoriesDisputed > 0 ? "danger" : "neutral"}>{data.counts.memoriesDisputed > 0 ? "разобрать" : "нет"}</Badge></dd>
+          </dl>
+          <p className="mt-2 text-xs text-muted-foreground">
+            {pendingDecisions > 0
+              ? "Откройте раздел «Память», чтобы принять или отклонить предложения."
+              : "Сейчас записей, ожидающих решения, нет."}
+            {" "}Конфликты синхронизации Jira открываются в разделе «Интеграции».
+          </p>
+        </SectionCard>
       </div>
 
       <div className="grid gap-4 @[1060px]/aks:grid-cols-2">
@@ -740,6 +839,8 @@ function ProjectsTab({
                       <span className="font-medium">{project.name}</span>
                       {project.code ? <Badge tone="violet">{project.code}</Badge> : null}
                       {project.bound ? <Badge tone="success">BB проект</Badge> : null}
+                      {health?.adopted === true ? <Badge tone="success">AKS внедрён</Badge> : null}
+                      {health?.adopted === false ? <Badge tone="neutral">Не внедрён</Badge> : null}
                       {project.bbProjectName && project.bbProjectName !== project.name ? (
                         <Badge tone="neutral">BB: {project.bbProjectName}</Badge>
                       ) : null}
@@ -767,12 +868,24 @@ function ProjectsTab({
                         задачи ({project.taskCount})
                       </button>
                     ) : null}
+                    <span title="Предложение: переход к диалогам проекта в BB пока не реализован">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled
+                      >
+                        Диалоги
+                        <ProposalBadge />
+                      </Button>
+                    </span>
                     <RepoLink project={project} />
                   </div>
                 </div>
                 {health ? (
                   <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                    <span>path: {health.hasPath ? "есть" : "нет"}</span>
+                    <span>здоровье: {warnings.length > 0 || health.duplicate || !health.hasPath || !health.hasCode || !health.hasQualityFile ? "есть замечания" : "ок"}</span>
+                    <span>· path: {health.hasPath ? "есть" : "нет"}</span>
                     <span>· code: {health.hasCode ? "есть" : "нет"}</span>
                     <span>· гейты TDD/DoR/DoD: {[
                       health.gates?.tdd ? "TDD" : null,
@@ -878,6 +991,7 @@ function TasksTab({
   const [status, setStatus] = useState("all");
   const [projectFilter, setProjectFilter] = useState<string>(initialProjectId ?? "all");
   const [view, setView] = useState<"list" | "kanban">("list");
+  const [sort, setSort] = useState<"new" | "old">("new");
 
   useEffect(() => {
     setProjectFilter(initialProjectId ?? "all");
@@ -891,14 +1005,19 @@ function TasksTab({
 
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return data.tasks.filter((task) => {
+    const filtered = data.tasks.filter((task) => {
       if (status !== "all" && task.status !== status) return false;
       if (projectFilter !== "all" && task.projectId !== projectFilter) return false;
       if (!needle) return true;
       return [task.id, task.projectName, task.description, String(task.score ?? "")]
         .some((value) => value.toLowerCase().includes(needle));
     });
-  }, [data.tasks, projectFilter, query, status]);
+    return [...filtered].sort((a, b) => {
+      const left = a.updatedAt ?? a.createdAt ?? 0;
+      const right = b.updatedAt ?? b.createdAt ?? 0;
+      return sort === "old" ? left - right : right - left;
+    });
+  }, [data.tasks, projectFilter, query, sort, status]);
 
   const statusColumns = useMemo(() => {
     const ids = Object.keys(TASK_STATUS_LABEL);
@@ -918,6 +1037,8 @@ function TasksTab({
       <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
         <span className="truncate" title={task.projectName}>{task.projectName}</span>
         {task.score !== null ? <Badge tone="info">Оценка: {task.score}/10</Badge> : null}
+        <span>{formatDateTime(task.updatedAt)}</span>
+        <span>возраст: {formatAge(task.createdAt)}</span>
       </div>
     </article>
   );
@@ -926,17 +1047,17 @@ function TasksTab({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
         <SearchInput value={query} onChange={setQuery} placeholder="Поиск по задачам" />
-        <select
+        <SearchableSelect
+          ariaLabel="Фильтр по статусу"
           value={status}
-          onChange={(event) => setStatus(event.target.value)}
-          aria-label="Фильтр по статусу"
-          className="h-9 rounded-md border border-input bg-background px-2 text-sm"
-        >
-          <option value="all">Все статусы</option>
-          {Object.keys(TASK_STATUS_LABEL).map((key) => (
-            <option key={key} value={key}>{TASK_STATUS_LABEL[key]}</option>
-          ))}
-        </select>
+          onChange={setStatus}
+          placeholder="Все статусы"
+          className="w-[180px] max-w-full"
+          options={[
+            { value: "all", label: "Все статусы" },
+            ...Object.entries(TASK_STATUS_LABEL).map(([value, label]) => ({ value, label })),
+          ]}
+        />
         <SearchableSelect
           ariaLabel="Фильтр по проекту"
           value={projectFilter}
@@ -946,6 +1067,17 @@ function TasksTab({
           options={[
             { value: "all", label: "Все проекты" },
             ...projectsWithTasks.map(([id, name]) => ({ value: id, label: name })),
+          ]}
+        />
+        <SearchableSelect
+          ariaLabel="Сортировка задач"
+          value={sort}
+          onChange={(value) => setSort(value === "old" ? "old" : "new")}
+          placeholder="Сортировка"
+          className="w-[200px] max-w-full"
+          options={[
+            { value: "new", label: "Сначала новые" },
+            { value: "old", label: "Сначала старые" },
           ]}
         />
         <div className="inline-flex rounded-lg border border-border p-0.5" role="group" aria-label="Представление задач">
@@ -975,21 +1107,23 @@ function TasksTab({
         ))}
       </div>
       {visible.length === 0 ? <EmptyState>Задачи не найдены.</EmptyState> : view === "list" ? (
-        <div className="overflow-hidden rounded-xl border border-border/70">
-          <div className="hidden grid-cols-[90px_minmax(0,1fr)_140px_120px_90px] gap-3 border-b border-border/60 bg-muted/30 px-3 py-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground md:grid">
-            <span>ID</span><span>Описание</span><span>Проект</span><span>Статус</span><span>Обновлено</span>
+        <div className="overflow-x-auto rounded-xl border border-border/70">
+          <div className="hidden grid-cols-[80px_minmax(0,1fr)_110px_120px_60px_110px_100px] gap-3 border-b border-border/60 bg-muted/30 px-3 py-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground md:grid">
+            <span>ID</span><span>Описание</span><span>Проект</span><span>Статус</span><span>Оценка</span><span>Обновлена</span>
+            <span className="flex flex-wrap items-center gap-1">Возраст <ProposalBadge /></span>
           </div>
           <ul className="divide-y divide-border/50">
             {visible.slice(0, 300).map((task) => (
-              <li key={task.id} className="grid gap-1.5 px-3 py-2.5 text-sm md:grid-cols-[90px_minmax(0,1fr)_140px_120px_90px] md:items-center md:gap-3">
+              <li key={task.id} className="grid gap-1.5 px-3 py-2.5 text-sm md:grid-cols-[80px_minmax(0,1fr)_110px_120px_60px_110px_100px] md:items-center md:gap-3">
                 <span className="font-mono text-xs text-muted-foreground">{task.id}</span>
                 <div className="min-w-0">
                   <div className="break-words">{task.description}</div>
-                  {task.score !== null ? <span className="mt-0.5 inline-block text-[11px] text-muted-foreground">Оценка: {task.score}/10</span> : null}
                 </div>
                 <span className="truncate text-xs text-muted-foreground" title={task.projectName}>{task.projectName}</span>
                 <span><Badge tone={taskTone(task.status)}>{TASK_STATUS_LABEL[task.status] ?? task.status}</Badge></span>
-                <span className="text-xs text-muted-foreground">{formatDate(task.updatedAt)}</span>
+                <span className="text-xs text-muted-foreground">{task.score !== null ? `${task.score}/10` : "—"}</span>
+                <span className="text-xs text-muted-foreground">{formatDateTime(task.updatedAt)}</span>
+                <span className="text-xs text-muted-foreground">{formatAge(task.createdAt)}</span>
               </li>
             ))}
           </ul>
@@ -1018,6 +1152,9 @@ function TasksTab({
           </div>
         </div>
       )}
+      <ProposalNote>
+        Возраст задачи — предложение: он считается от даты создания и не сохраняется отдельным полем.
+      </ProposalNote>
       {visible.length > 300 && view === "list" ? <p className="text-xs text-muted-foreground">Показаны первые 300 задач. Уточните фильтр.</p> : null}
     </div>
   );
@@ -1058,6 +1195,23 @@ function planningMetricsText(value: unknown): string {
   if (!value || typeof value !== "object" || Array.isArray(value)) return "—";
   const entries = Object.entries(value as Record<string, unknown>);
   return entries.length ? entries.map(([key, item]) => `${key}=${String(item)}`).join("; ") : "—";
+}
+
+function firstNumericMetric(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const match = value.match(/-?\d+(?:[.,]\d+)?/u);
+    if (!match) return null;
+    const parsed = Number(match[0].replace(",", "."));
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    for (const item of Object.values(value as Record<string, unknown>)) {
+      const parsed = firstNumericMetric(item);
+      if (parsed !== null) return parsed;
+    }
+  }
+  return null;
 }
 
 function StrategyTab({
@@ -1286,6 +1440,22 @@ function StrategyTab({
         </div>
       ) : null}
 
+      <SectionCard title="Зачем эта страница" mark={<ProposalBadge />} hint="Пояснение к разделам стратегии">
+        <dl className="grid gap-2 text-sm sm:grid-cols-[160px_minmax(0,1fr)]">
+          <dt className="text-muted-foreground">Вопрос</dt>
+          <dd>Продолжать ли работу и в каком направлении.</dd>
+          <dt className="text-muted-foreground">Стратегия</dt>
+          <dd>Цель, метрики и ограничения (guardrails).</dd>
+          <dt className="text-muted-foreground">План</dt>
+          <dd>Что именно делаем и как откатываемся.</dd>
+          <dt className="text-muted-foreground">Цикл</dt>
+          <dd>Одна попытка улучшения: гипотеза, замер до и после, вердикт.</dd>
+          <dt className="text-muted-foreground">Решение</dt>
+          <dd>Выбор между вариантами, который может блокировать старт задач.</dd>
+        </dl>
+        <ProposalNote>В плагине пояснения к странице не было — это предложение.</ProposalNote>
+      </SectionCard>
+
       <SectionCard
         title="Статус циклов"
         hint="Рекомендация stop-rule по текущему проекту"
@@ -1505,19 +1675,19 @@ function StrategyTab({
         {cycleOpen ? (
           <div className="mb-4 space-y-3 rounded-lg border border-border/70 bg-background/40 p-3">
             <div className="grid gap-3 md:grid-cols-2">
-              <label className="text-xs font-medium">
-                Тип
-                <select
-                  aria-label="Тип цикла"
-                  value={cycleForm.kind}
-                  onChange={(event) => setCycleForm({ ...cycleForm, kind: event.target.value })}
-                  className="mt-1 h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
-                >
-                  <option value="implementation">implementation</option>
-                  <option value="planning">planning</option>
-                  <option value="strategy">strategy</option>
-                </select>
-              </label>
+              <SearchableSelect
+                label="Тип"
+                ariaLabel="Тип цикла"
+                value={cycleForm.kind}
+                onChange={(value) => setCycleForm({ ...cycleForm, kind: value })}
+                placeholder="Поиск типа"
+                className="w-full"
+                options={[
+                  { value: "implementation", label: "implementation" },
+                  { value: "planning", label: "planning" },
+                  { value: "strategy", label: "strategy" },
+                ]}
+              />
               <SearchableSelect
                 label="План"
                 ariaLabel="План цикла"
@@ -1598,20 +1768,20 @@ function StrategyTab({
                             Оценка (метрики)
                             <Input className="mt-1" aria-label={`Оценка цикла ${cycle.id}`} value={closeForm.evaluation} onChange={(event) => setCloseForm({ ...closeForm, evaluation: event.target.value })} placeholder="score=8;coverage=90" />
                           </label>
-                          <label className="text-xs font-medium">
-                            Вердикт
-                            <select
-                              aria-label={`Вердикт цикла ${cycle.id}`}
-                              value={closeForm.verdict}
-                              onChange={(event) => setCloseForm({ ...closeForm, verdict: event.target.value })}
-                              className="mt-1 h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
-                            >
-                              <option value="keep">keep</option>
-                              <option value="iterate">iterate</option>
-                              <option value="revert">revert</option>
-                              <option value="stop">stop</option>
-                            </select>
-                          </label>
+                          <SearchableSelect
+                            label="Вердикт"
+                            ariaLabel={`Вердикт цикла ${cycle.id}`}
+                            value={closeForm.verdict}
+                            onChange={(value) => setCloseForm({ ...closeForm, verdict: value })}
+                            placeholder="Поиск вердикта"
+                            className="w-full"
+                            options={[
+                              { value: "keep", label: "keep" },
+                              { value: "iterate", label: "iterate" },
+                              { value: "revert", label: "revert" },
+                              { value: "stop", label: "stop" },
+                            ]}
+                          />
                           <label className="text-xs font-medium">
                             Заметка
                             <Input className="mt-1" aria-label={`Заметка цикла ${cycle.id}`} value={closeForm.note} onChange={(event) => setCloseForm({ ...closeForm, note: event.target.value })} placeholder="Что изменилось" />
@@ -1635,6 +1805,60 @@ function StrategyTab({
             ))}
           </ul>
         )}
+      </SectionCard>
+
+      <SectionCard
+        title="Метрика по циклам"
+        mark={<ProposalBadge />}
+        hint="Первая числовая оценка из закрытых циклов"
+      >
+        {(() => {
+          const points = cycles
+            .filter((cycle) => cycle.status === "closed")
+            .map((cycle) => ({ id: cycle.id, iteration: cycle.iteration ?? null, value: firstNumericMetric(cycle.evaluation) }))
+            .filter((point): point is { id: number; iteration: number | null; value: number } => point.value !== null);
+          if (points.length === 0) {
+            return (
+              <div className="rounded-lg border border-dashed border-border px-3 py-5 text-center text-xs text-muted-foreground">
+                В циклах пока нет числовых оценок — график появится после закрытия циклов с метриками.
+              </div>
+            );
+          }
+          const width = 320;
+          const height = 130;
+          const pad = 26;
+          const values = points.map((point) => point.value);
+          const min = Math.min(...values);
+          const max = Math.max(...values);
+          const span = max - min || 1;
+          const x = (index: number) => pad + ((width - pad * 2) * (points.length === 1 ? 0.5 : index / (points.length - 1)));
+          const y = (value: number) => height - pad - ((height - pad * 2) * (value - min)) / span;
+          return (
+            <div>
+              <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label="Метрика по циклам" className="h-auto w-full max-w-xl text-primary">
+                <line x1={pad} y1={height - pad} x2={width - pad} y2={height - pad} className="stroke-border" />
+                <polyline
+                  points={points.map((point, index) => `${x(index)},${y(point.value)}`).join(" ")}
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth={2}
+                />
+                {points.map((point, index) => (
+                  <g key={`${point.id}-${index}`}>
+                    <circle cx={x(index)} cy={y(point.value)} r={4} fill="currentColor" />
+                    <text x={x(index)} y={y(point.value) - 8} textAnchor="middle" fontSize={10} className="fill-foreground">
+                      {point.value}
+                    </text>
+                    <text x={x(index)} y={height - 8} textAnchor="middle" fontSize={10} className="fill-muted-foreground">
+                      цикл {point.iteration ?? point.id}
+                    </text>
+                  </g>
+                ))}
+              </svg>
+              <ProposalNote>В плагине метрики цикла показаны текстом; график — предложение.</ProposalNote>
+            </div>
+          );
+        })()}
       </SectionCard>
 
       <SectionCard
@@ -1756,13 +1980,18 @@ function StrategyTab({
 function PromptsTab({ data }: { data: DashboardData }) {
   const [query, setQuery] = useState("");
   const [copied, setCopied] = useState<string | null>(null);
+  const [sort, setSort] = useState("count");
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    if (!needle) return data.prompts.items;
-    return data.prompts.items.filter((prompt) =>
-      prompt.text.toLowerCase().includes(needle)
-      || prompt.projectNames.some((name) => name.toLowerCase().includes(needle)));
-  }, [data.prompts.items, query]);
+    const filtered = needle
+      ? data.prompts.items.filter((prompt) =>
+        prompt.text.toLowerCase().includes(needle)
+        || prompt.projectNames.some((name) => name.toLowerCase().includes(needle)))
+      : data.prompts.items;
+    if (sort === "chars") return [...filtered].sort((a, b) => b.chars - a.chars);
+    if (sort === "text") return [...filtered].sort((a, b) => a.text.localeCompare(b.text, "ru"));
+    return [...filtered].sort((a, b) => b.count - a.count);
+  }, [data.prompts.items, query, sort]);
 
   const copyPrompt = (text: string) => {
     void navigator.clipboard?.writeText(text).then(() => {
@@ -1779,12 +2008,26 @@ function PromptsTab({ data }: { data: DashboardData }) {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <SearchInput value={query} onChange={setQuery} placeholder="Поиск по промптам и проектам" />
-        <div className="flex flex-wrap gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <SearchableSelect
+            ariaLabel="Сортировка промптов"
+            value={sort}
+            onChange={setSort}
+            placeholder="Сортировка"
+            className="w-[210px] max-w-full"
+            options={[
+              { value: "count", label: "По числу повторов" },
+              { value: "chars", label: "По длине" },
+              { value: "text", label: "По алфавиту" },
+            ]}
+          />
+          <ProposalBadge />
           <Badge tone="neutral">запросов: {data.prompts.total}</Badge>
           <Badge tone="violet">уникальных: {data.prompts.unique}</Badge>
           <Badge tone="info">с вложениями: {data.prompts.withAttachments}</Badge>
         </div>
       </div>
+      <ProposalNote>Сортировка промптов — предложение: в плагине показывались последние повторяющиеся запросы.</ProposalNote>
       {visible.length === 0 ? <EmptyState>Промпты не найдены.</EmptyState> : (
         <ul className="space-y-2">
           {visible.map((prompt, index) => (
@@ -1824,6 +2067,9 @@ const MEMORY_COLUMNS = [
 ] as const;
 type MemoryColumnId = (typeof MEMORY_COLUMNS)[number]["id"];
 
+type MemoryViewFilter = "all" | "proposed" | "disputed";
+type MemoryGroupBy = "none" | "project" | "type" | "status" | "scope";
+
 type MemorySavedView = {
   name: string;
   query: string;
@@ -1832,6 +2078,8 @@ type MemorySavedView = {
   type: string;
   sortDesc: boolean;
   hiddenColumns: MemoryColumnId[];
+  view?: MemoryViewFilter;
+  group?: MemoryGroupBy;
 };
 
 function loadMemoryViews(): MemorySavedView[] {
@@ -1858,6 +2106,8 @@ function loadMemoryViews(): MemorySavedView[] {
         type: typeof record.type === "string" ? record.type : "all",
         sortDesc: typeof record.sortDesc === "boolean" ? record.sortDesc : true,
         hiddenColumns: [...new Set(hidden)],
+        view: record.view === "proposed" || record.view === "disputed" ? record.view : "all",
+        group: record.group === "project" || record.group === "type" || record.group === "status" || record.group === "scope" ? record.group : "none",
       }];
     });
   } catch {
@@ -1880,6 +2130,8 @@ function MemoryTab({ data }: { data: DashboardData }) {
   const [projectFilter, setProjectFilter] = useState("all");
   const [typeFilter, setTypeFilter] = useState("all");
   const [sortDesc, setSortDesc] = useState(true);
+  const [view, setView] = useState<MemoryViewFilter>("all");
+  const [group, setGroup] = useState<MemoryGroupBy>("none");
   const [hiddenColumns, setHiddenColumns] = useState<Set<MemoryColumnId>>(() => new Set());
   const [savedViews, setSavedViews] = useState<MemorySavedView[]>(() => loadMemoryViews());
 
@@ -1909,6 +2161,8 @@ function MemoryTab({ data }: { data: DashboardData }) {
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
     const filtered = data.memories.filter((memory) => {
+      if (view === "proposed" && memory.status !== "proposed") return false;
+      if (view === "disputed" && memory.status !== "disputed") return false;
       if (status !== "all" && memory.status !== status) return false;
       if (projectFilter !== "all" && (memory.projectId ?? "") !== projectFilter) return false;
       if (typeFilter !== "all" && memory.type !== typeFilter) return false;
@@ -1918,7 +2172,7 @@ function MemoryTab({ data }: { data: DashboardData }) {
         .some((value) => String(value).toLowerCase().includes(needle));
     });
     return filtered.sort((a, b) => (sortDesc ? b.updatedAt - a.updatedAt : a.updatedAt - b.updatedAt));
-  }, [data.memories, projectFilter, query, sortDesc, status, typeFilter]);
+  }, [data.memories, projectFilter, query, sortDesc, status, typeFilter, view]);
 
   const toggleColumn = (id: MemoryColumnId, show: boolean) => {
     setHiddenColumns((current) => {
@@ -1950,19 +2204,23 @@ function MemoryTab({ data }: { data: DashboardData }) {
         type: typeFilter,
         sortDesc,
         hiddenColumns: [...hiddenColumns],
+        view,
+        group,
       },
     ];
     setSavedViews(next);
     saveMemoryViews(next);
   };
 
-  const applyView = (view: MemorySavedView) => {
-    setQuery(view.query);
-    setStatus(view.status);
-    setProjectFilter(view.project);
-    setTypeFilter(view.type);
-    setSortDesc(view.sortDesc);
-    setHiddenColumns(new Set(view.hiddenColumns));
+  const applyView = (saved: MemorySavedView) => {
+    setQuery(saved.query);
+    setStatus(saved.status);
+    setProjectFilter(saved.project);
+    setTypeFilter(saved.type);
+    setSortDesc(saved.sortDesc);
+    setHiddenColumns(new Set(saved.hiddenColumns));
+    setView(saved.view ?? "all");
+    setGroup(saved.group ?? "none");
   };
 
   const deleteView = (name: string) => {
@@ -2004,19 +2262,39 @@ function MemoryTab({ data }: { data: DashboardData }) {
 
   return (
     <div className="space-y-4">
+      <div className="inline-flex flex-wrap rounded-lg border border-border p-0.5" role="tablist" aria-label="Представления памяти">
+        {([
+          ["all", "Все записи"],
+          ["proposed", "Предложения"],
+          ["disputed", "Спорные"],
+        ] as const).map(([value, label]) => (
+          <Button
+            key={value}
+            type="button"
+            role="tab"
+            variant="ghost"
+            size="sm"
+            aria-selected={view === value}
+            aria-pressed={view === value}
+            onClick={() => setView(value)}
+          >
+            {label}
+          </Button>
+        ))}
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         <SearchInput value={query} onChange={setQuery} placeholder="Поиск по памяти" />
-        <select
+        <SearchableSelect
+          ariaLabel="Фильтр памяти по статусу"
           value={status}
-          onChange={(event) => setStatus(event.target.value)}
-          aria-label="Фильтр памяти по статусу"
-          className="h-9 rounded-md border border-input bg-background px-2 text-sm"
-        >
-          <option value="all">Все статусы</option>
-          {Object.keys(MEMORY_STATUS_LABEL).map((key) => (
-            <option key={key} value={key}>{MEMORY_STATUS_LABEL[key]}</option>
-          ))}
-        </select>
+          onChange={setStatus}
+          placeholder="Все статусы"
+          className="w-[190px] max-w-full"
+          options={[
+            { value: "all", label: "Все статусы" },
+            ...Object.entries(MEMORY_STATUS_LABEL).map(([value, label]) => ({ value, label })),
+          ]}
+        />
         <SearchableSelect
           ariaLabel="Фильтр памяти по проекту"
           value={projectFilter}
@@ -2048,6 +2326,23 @@ function MemoryTab({ data }: { data: DashboardData }) {
           <Icon name="Clock" className="size-3.5" aria-hidden />
           {sortDesc ? "Сначала новые" : "Сначала старые"}
         </Button>
+        <div className="flex min-w-[220px] flex-wrap items-center gap-1.5">
+          <SearchableSelect
+            ariaLabel="Группировка памяти"
+            value={group}
+            onChange={(value) => setGroup(value as MemoryGroupBy)}
+            placeholder="Без группировки"
+            className="w-[200px] max-w-full"
+            options={[
+              { value: "none", label: "Без группировки" },
+              { value: "project", label: "По проекту" },
+              { value: "type", label: "По типу" },
+              { value: "status", label: "По статусу" },
+              { value: "scope", label: "По области" },
+            ]}
+          />
+          <ProposalBadge />
+        </div>
         <Button type="button" variant="outline" size="sm" onClick={saveView}>
           Сохранить вид
         </Button>
@@ -2098,6 +2393,9 @@ function MemoryTab({ data }: { data: DashboardData }) {
           <Badge key={item.scope} tone="info">{SCOPE_LABEL[item.scope] ?? item.scope}: {item.count}</Badge>
         ))}
       </div>
+      <ProposalNote>
+        Вкладки-представления и группировка — предложение: в плагине были только фильтры, сохранённые виды и поля таблицы.
+      </ProposalNote>
       {visible.length === 0 ? <EmptyState>Записи памяти не найдены.</EmptyState> : (
         <div className="overflow-x-auto rounded-xl border border-border/70">
           <table className="w-full min-w-[720px] text-left text-sm">
@@ -2113,13 +2411,41 @@ function MemoryTab({ data }: { data: DashboardData }) {
                 <tr>
                   <td colSpan={1} className="px-3 py-6 text-center text-muted-foreground">Нет выбранных колонок</td>
                 </tr>
-              ) : visible.map((memory) => (
+              ) : group === "none" ? visible.map((memory) => (
                 <tr key={memory.id} data-aks-memory-id={memory.id} className="align-top">
                   {visibleColumns.map((column) => (
                     <td key={column.id} className="px-3 py-2.5">{renderCell(memory, column.id)}</td>
                   ))}
                 </tr>
-              ))}
+              )) : (() => {
+                const groupLabel = (memory: DashboardData["memories"][number]) => {
+                  if (group === "project") return memory.projectName ?? "Без проекта";
+                  if (group === "type") return memory.type;
+                  if (group === "status") return MEMORY_STATUS_LABEL[memory.status] ?? memory.status;
+                  return SCOPE_LABEL[memory.scope] ?? memory.scope;
+                };
+                const grouped = new Map<string, DashboardData["memories"]>();
+                for (const memory of visible) {
+                  const label = groupLabel(memory);
+                  const list = grouped.get(label) ?? [];
+                  list.push(memory);
+                  grouped.set(label, list);
+                }
+                return [...grouped.entries()].flatMap(([label, items]) => [
+                  <tr key={`group-${label}`} className="bg-muted/30">
+                    <td colSpan={visibleColumns.length} className="px-3 py-1.5 text-xs font-medium text-muted-foreground">
+                      {label} · {items.length}
+                    </td>
+                  </tr>,
+                  ...items.map((memory) => (
+                    <tr key={memory.id} data-aks-memory-id={memory.id} className="align-top">
+                      {visibleColumns.map((column) => (
+                        <td key={column.id} className="px-3 py-2.5">{renderCell(memory, column.id)}</td>
+                      ))}
+                    </tr>
+                  )),
+                ]);
+              })()}
             </tbody>
           </table>
         </div>
@@ -2139,9 +2465,13 @@ function SkillsTab({
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const [query, setQuery] = useState("");
+  const [scopeFilter, setScopeFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [sort, setSort] = useState("default");
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [syncResult, setSyncResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [draftOpen, setDraftOpen] = useState(false);
   const [editingName, setEditingName] = useState<string | null>(null);
   const [editingTarget, setEditingTarget] = useState<
@@ -2162,13 +2492,20 @@ function SkillsTab({
 
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    if (!needle) return data.skills;
-    return data.skills.filter((skill) =>
-      skill.name.toLowerCase().includes(needle)
-      || skill.description.toLowerCase().includes(needle)
-      || skill.origin.toLowerCase().includes(needle)
-      || (skill.projectName ?? "").toLowerCase().includes(needle));
-  }, [data.skills, query]);
+    const rows = data.skills.filter((skill) => {
+      if (scopeFilter !== "all" && skill.scope !== scopeFilter) return false;
+      if (statusFilter !== "all" && skill.status !== statusFilter) return false;
+      if (!needle) return true;
+      return skill.name.toLowerCase().includes(needle)
+        || skill.description.toLowerCase().includes(needle)
+        || skill.origin.toLowerCase().includes(needle)
+        || (skill.projectName ?? "").toLowerCase().includes(needle);
+    });
+    if (sort === "uses") return [...rows].sort((a, b) => b.usageCount - a.usageCount);
+    if (sort === "name") return [...rows].sort((a, b) => a.name.localeCompare(b.name));
+    if (sort === "upd") return [...rows].sort((a, b) => b.updatedAt - a.updatedAt);
+    return rows;
+  }, [data.skills, query, scopeFilter, sort, statusFilter]);
 
   const runAction = (key: string, action: Promise<{ ok: boolean; message: string }>, onDone?: () => void) => {
     setBusy(key);
@@ -2188,12 +2525,20 @@ function SkillsTab({
   };
 
   const syncSkills = () => {
-    runAction("sync", rpc.call("skills_sync", {}));
+    setSyncResult(null);
+    runAction("sync", rpc.call("skills_sync", {}).then((result) => {
+      setSyncResult({ ok: result.ok, message: result.message });
+      return result;
+    }));
   };
 
   const syncProjectSkills = () => {
     if (!projectTarget) return;
-    runAction("project-sync", rpc.call("project_skills_sync", { projectId: projectTarget }));
+    setSyncResult(null);
+    runAction("project-sync", rpc.call("project_skills_sync", { projectId: projectTarget }).then((result) => {
+      setSyncResult({ ok: result.ok, message: result.message });
+      return result;
+    }));
   };
 
   const toggleSkillsRouter = (enabled: boolean) => {
@@ -2380,6 +2725,34 @@ function SkillsTab({
           />
         </SettingRow>
       </SectionCard>
+      <SectionCard
+        title="Синхронизация"
+        mark={<ProposalBadge />}
+        hint="Что и куда передаётся и чем закончилась последняя попытка"
+      >
+        <div className="grid gap-3 md:grid-cols-3">
+          <div>
+            <div className="text-xs font-medium text-muted-foreground">Направление</div>
+            <div className="mt-0.5 text-sm">AKS → агенты</div>
+            <p className="mt-0.5 text-xs text-muted-foreground">навыки из AKS попадают в OpenCode, Codex и Claude</p>
+          </div>
+          <div>
+            <div className="text-xs font-medium text-muted-foreground">Область</div>
+            <div className="mt-0.5 text-sm">Глобально и проекты</div>
+            <p className="mt-0.5 text-xs text-muted-foreground">глобальные навыки читают все, проектные — только свой проект</p>
+          </div>
+          <div>
+            <div className="text-xs font-medium text-muted-foreground">Последняя синхронизация</div>
+            <div className="mt-0.5 text-sm">
+              {syncResult ? (syncResult.ok ? <Badge tone="success">успешно</Badge> : <Badge tone="danger">ошибка</Badge>) : <Badge tone="neutral">не запускалась в этой сессии</Badge>}
+            </div>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {syncResult ? "результат показан в сообщении над списком действий" : "запустите синхронизацию, чтобы увидеть результат"}
+            </p>
+          </div>
+        </div>
+        <ProposalNote>В плагине видны только сообщения об успехе или ошибке синхронизации. Постоянная сводка — предложение.</ProposalNote>
+      </SectionCard>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <SearchInput value={query} onChange={setQuery} placeholder="Поиск по навыкам" />
         <div className="flex flex-wrap items-center gap-2">
@@ -2387,6 +2760,47 @@ function SkillsTab({
           <Badge tone="warn">черновиков: {data.counts.skillsDraft}</Badge>
           <Badge tone="neutral">всего: {data.counts.skills}</Badge>
         </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <SearchableSelect
+          ariaLabel="Область навыка"
+          value={scopeFilter}
+          onChange={setScopeFilter}
+          placeholder="Все области"
+          className="w-[170px] max-w-full"
+          options={[
+            { value: "all", label: "Все области" },
+            { value: "global", label: "Глобальные" },
+            { value: "project", label: "Проектные" },
+          ]}
+        />
+        <SearchableSelect
+          ariaLabel="Статус навыка"
+          value={statusFilter}
+          onChange={setStatusFilter}
+          placeholder="Все статусы"
+          className="w-[170px] max-w-full"
+          options={[
+            { value: "all", label: "Все статусы" },
+            { value: "active", label: "Активные" },
+            { value: "draft", label: "Черновики" },
+            { value: "archived", label: "В архиве" },
+          ]}
+        />
+        <SearchableSelect
+          ariaLabel="Сортировка навыков"
+          value={sort}
+          onChange={setSort}
+          placeholder="Сортировка"
+          className="w-[200px] max-w-full"
+          options={[
+            { value: "default", label: "Как в плагине" },
+            { value: "uses", label: "По использованию" },
+            { value: "name", label: "По имени" },
+            { value: "upd", label: "По обновлению" },
+          ]}
+        />
+        <ProposalBadge />
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <Button variant="outline" size="sm" onClick={syncSkills} disabled={busy !== null}>
@@ -2519,6 +2933,9 @@ function SkillsTab({
           </div>
         </section>
       ) : null}
+      <ProposalNote>
+        Фильтры по области и статусу и сортировка — предложение: в плагине был только поиск и выбор проекта.
+      </ProposalNote>
       {visible.length === 0 ? <EmptyState>Навыки не найдены.</EmptyState> : (
         <ul className="space-y-2">
           {visible.map((skill) => {
@@ -2680,6 +3097,27 @@ function ContextTab({ data }: { data: DashboardData }) {
           <div><dt className="text-xs text-muted-foreground">Проекты (корень)</dt><dd className="font-mono text-xs">{data.config.projectsRoot}</dd></div>
           <div><dt className="text-xs text-muted-foreground">Retention</dt><dd>{data.config.retentionDays} дней</dd></div>
         </dl>
+      </SectionCard>
+      <SectionCard
+        title="Динамика и стоимость"
+        mark={<ProposalBadge />}
+        hint="Сколько контекста уходит со временем и сколько это стоит"
+      >
+        <div className="rounded-lg border border-dashed border-border bg-muted/20 px-3 py-5 text-center">
+          <p className="text-sm font-medium">Динамики пока нет</p>
+          <p className="mx-auto mt-1 max-w-lg text-xs leading-relaxed text-muted-foreground">
+            График появится после 30 запросов с учётом потребления. Сейчас AKS видит только состав контекста.
+          </p>
+        </div>
+        <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-[220px_minmax(0,1fr)]">
+          <dt className="text-muted-foreground">Стоимость запросов</dt>
+          <dd>Нет данных — нужен тариф и учёт потребления провайдера</dd>
+          <dt className="text-muted-foreground">Входные и выходные токены</dt>
+          <dd>Нет данных — провайдер не отдаёт их в AKS</dd>
+          <dt className="text-muted-foreground">Что сделать</dt>
+          <dd>Включить учёт потребления в BB — тогда здесь появятся график по дням и стоимость</dd>
+        </dl>
+        <ProposalNote>Динамика и стоимость — предложение: реальных данных о потреблении провайдера в AKS нет.</ProposalNote>
       </SectionCard>
     </div>
   );
@@ -2878,25 +3316,25 @@ function ProjectFilterPicker({
         aria-expanded={open}
         aria-label="Фильтр по проектам"
         onClick={() => setOpen((value) => !value)}
-        className="inline-flex h-9 max-w-64 items-center gap-2 rounded-lg border border-white/15 bg-slate-900/80 px-2.5 text-xs text-slate-100 shadow-lg backdrop-blur transition-colors hover:border-white/25 hover:bg-slate-800/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
+        className="inline-flex h-9 max-w-64 items-center gap-2 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground shadow-lg backdrop-blur transition-colors hover:border-border hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
       >
         <Icon name="Folder" className="size-3.5 shrink-0 text-sky-300" aria-hidden />
         <span className="min-w-0 truncate">{label}</span>
-        {selected.length > 1 ? <span className="rounded bg-white/10 px-1 text-[10px] tabular-nums text-slate-300">{selected.length}</span> : null}
-        <Icon name="ChevronDown" className="size-3.5 shrink-0 text-slate-400" aria-hidden />
+        {selected.length > 1 ? <span className="rounded bg-muted px-1 text-[10px] tabular-nums text-foreground">{selected.length}</span> : null}
+        <Icon name="ChevronDown" className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
       </button>
       {open ? (
         <div
           role="dialog"
           aria-label="Выбор проектов"
-          className="absolute left-0 top-11 z-50 w-72 rounded-xl border border-white/15 bg-slate-950/95 p-2 text-slate-100 shadow-2xl shadow-black/50 backdrop-blur"
+          className="absolute left-0 top-11 z-50 w-72 rounded-xl border border-border bg-popover p-2 text-foreground shadow-2xl shadow-black/50 backdrop-blur"
         >
           <Input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder="Найти проект…"
             aria-label="Поиск проекта"
-            className="h-8 w-full border-white/15 bg-slate-900 text-xs text-slate-100 placeholder:text-slate-500"
+            className="h-8 w-full border-border bg-background text-xs text-foreground placeholder:text-muted-foreground"
           />
           <div className="mt-2 max-h-64 space-y-0.5 overflow-y-auto pr-1">
             <button
@@ -2904,14 +3342,14 @@ function ProjectFilterPicker({
               onClick={() => onChange([])}
               className={cn(
                 "flex min-h-8 w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-colors",
-                selected.length === 0 ? "bg-sky-500/20 text-sky-200" : "text-slate-300 hover:bg-white/10",
+                selected.length === 0 ? "bg-sky-500/20 text-sky-700 dark:text-sky-300" : "text-foreground hover:bg-muted",
               )}
             >
               <Icon name="Layers" className="size-3.5" aria-hidden />
               Все проекты
             </button>
             {visible.map((project) => (
-              <label key={project.id} className="flex min-h-8 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-slate-200 transition-colors hover:bg-white/10">
+              <label key={project.id} className="flex min-h-8 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-foreground transition-colors hover:bg-muted">
                 <input
                   type="checkbox"
                   className="size-3.5 accent-sky-400"
@@ -2923,10 +3361,10 @@ function ProjectFilterPicker({
                   }}
                 />
                 <span className="min-w-0 flex-1 truncate">{project.name}</span>
-                {project.code ? <span className="shrink-0 font-mono text-[10px] text-slate-500">{project.code}</span> : null}
+                {project.code ? <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{project.code}</span> : null}
               </label>
             ))}
-            {visible.length === 0 ? <p className="px-2 py-3 text-center text-[11px] text-slate-500">Проекты не найдены</p> : null}
+            {visible.length === 0 ? <p className="px-2 py-3 text-center text-[11px] text-muted-foreground">Проекты не найдены</p> : null}
           </div>
         </div>
       ) : null}
@@ -2946,19 +3384,17 @@ function ObsidianSelect({
   options: Array<{ value: string; label: string }>;
 }) {
   return (
-    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-400">
-      <span>{label}</span>
-      <select
+    <div className="inline-flex min-w-[150px] items-center gap-1.5 text-[11px] text-muted-foreground">
+      <span className="shrink-0">{label}</span>
+      <SearchableSelect
+        ariaLabel={`Фильтр: ${label}`}
         value={value}
-        onChange={(event) => onChange(event.target.value)}
-        aria-label={`Фильтр: ${label}`}
-        className="h-8 rounded-lg border border-white/15 bg-slate-900 px-2 text-xs text-slate-100 outline-none transition-colors focus-visible:border-sky-400/60 focus-visible:ring-2 focus-visible:ring-sky-400/30"
-      >
-        {options.map((option) => (
-          <option key={option.value} value={option.value}>{option.label}</option>
-        ))}
-      </select>
-    </label>
+        onChange={onChange}
+        placeholder={`Поиск: ${label}`}
+        className="w-[130px]"
+        options={options}
+      />
+    </div>
   );
 }
 
@@ -2978,6 +3414,12 @@ function CloudTab({ data }: { data: DashboardData }) {
   const dragRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
   const [showTasks, setShowTasks] = useState(false);
   const [showSkills, setShowSkills] = useState(false);
+  const [showMemory, setShowMemory] = useState(true);
+  const [showProjects, setShowProjects] = useState(true);
+  const [focus, setFocus] = useState("all");
+  const [nodeOffsets, setNodeOffsets] = useState<Record<string, { dx: number; dy: number }>>({});
+  const nodeDragRef = useRef<{ pointerId: number; id: string; startX: number; startY: number; startDx: number; startDy: number; moved: boolean } | null>(null);
+  const suppressNodeClickRef = useRef(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [panel, setPanel] = useState<"details" | "metrics" | null>(null);
 
@@ -3019,10 +3461,25 @@ function CloudTab({ data }: { data: DashboardData }) {
 
   const rawNodes = graph?.nodes ?? [];
   const rawEdges = graph?.edges ?? [];
+  const focusOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const project of data.projects) map.set(project.id, project.name);
+    for (const node of rawNodes) {
+      if (node.project_id && !map.has(node.project_id)) map.set(node.project_id, node.project_id);
+    }
+    return [...map.entries()]
+      .map(([value, label]) => ({ value, label }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [data.projects, rawNodes]);
   const visibleNodes = useMemo(() => {
-    const base = rawNodes.filter((node) => (
-      (showTasks || node.kind !== "task") && (showSkills || node.kind !== "skill")
-    ));
+    const base = rawNodes.filter((node) => {
+      if (!showTasks && node.kind === "task") return false;
+      if (!showSkills && node.kind === "skill") return false;
+      if (!showMemory && node.kind === "memory") return false;
+      if (!showProjects && node.kind === "project") return false;
+      if (focus !== "all" && node.project_id !== focus) return false;
+      return true;
+    });
     const baseIds = new Set(base.map((node) => node.id));
     const linked = new Set<string>();
     for (const edge of rawEdges) {
@@ -3032,12 +3489,20 @@ function CloudTab({ data }: { data: DashboardData }) {
       }
     }
     return base.filter((node) => node.kind !== "project" || linked.has(node.id) || base.length === 1);
-  }, [rawNodes, rawEdges, showTasks, showSkills]);
+  }, [rawNodes, rawEdges, focus, showMemory, showProjects, showSkills, showTasks]);
   const visibleNodeIds = useMemo(() => new Set(visibleNodes.map((node) => node.id)), [visibleNodes]);
   const visibleEdges = useMemo(() => (
     rawEdges.filter((edge) => visibleNodeIds.has(edge.source) && visibleNodeIds.has(edge.target))
   ), [rawEdges, visibleNodeIds]);
-  const positions = useMemo(() => cloudLayout(visibleNodes, visibleEdges), [visibleNodes, visibleEdges]);
+  const basePositions = useMemo(() => cloudLayout(visibleNodes, visibleEdges), [visibleNodes, visibleEdges]);
+  const positions = useMemo(() => {
+    const map = new Map(basePositions);
+    for (const [id, offset] of Object.entries(nodeOffsets)) {
+      const point = map.get(id);
+      if (point) map.set(id, { x: point.x + offset.dx, y: point.y + offset.dy });
+    }
+    return map;
+  }, [basePositions, nodeOffsets]);
 
   useEffect(() => {
     const svg = graphSvgRef.current;
@@ -3174,11 +3639,11 @@ function CloudTab({ data }: { data: DashboardData }) {
         </div>
       </div>
 
-      <section className="relative overflow-hidden rounded-lg border border-[#2d2d2d] bg-[#1e1e1e] shadow-lg shadow-black/25">
+      <section className="relative overflow-hidden rounded-lg border border-border bg-card shadow-lg shadow-black/25">
 
         <div className="relative flex h-[calc(100vh-250px)] min-h-[580px] w-full flex-col">
           <div className="pointer-events-none absolute inset-x-3 top-3 z-20 flex flex-wrap items-start justify-between gap-2">
-            <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border border-[#343434] bg-[#252526]/95 p-1 shadow-lg shadow-black/30 backdrop-blur-sm">
+            <div className="pointer-events-auto flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border border-border bg-card/95 p-1 shadow-lg shadow-black/30 backdrop-blur-sm">
               <form
                 className="flex items-center"
                 onSubmit={(event) => {
@@ -3187,16 +3652,27 @@ function CloudTab({ data }: { data: DashboardData }) {
                 }}
               >
                 <div className="relative">
-                  <Icon name="Search" className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-slate-400" aria-hidden />
+                  <Icon name="Search" className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden />
                   <Input
                     value={filters.search}
                     onChange={(event) => setFilters({ ...filters, search: event.target.value })}
                     placeholder="Найти узел…"
                     aria-label="Поиск в графе"
-                    className="h-8 w-52 border-[#3a3a3a] bg-[#1e1e1e] pl-8 text-xs text-[#d6d6d6] placeholder:text-[#777] focus-visible:ring-[#5a5a5a]"
+                    className="h-8 w-52 border-border bg-background pl-8 text-xs text-foreground placeholder:text-muted-foreground focus-visible:ring-ring"
                   />
                 </div>
               </form>
+              <SearchableSelect
+                ariaLabel="Фокус графа"
+                value={focus}
+                onChange={setFocus}
+                placeholder="Вся система"
+                className="w-[180px] max-w-full"
+                options={[
+                  { value: "all", label: "Вся система" },
+                  ...focusOptions.map((project) => ({ value: project.value, label: `Только ${project.label}` })),
+                ]}
+              />
               <ProjectFilterPicker
                 projects={projectOptions}
                 selected={filters.projectIds}
@@ -3209,27 +3685,35 @@ function CloudTab({ data }: { data: DashboardData }) {
                 className={cn(
                   "inline-flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs shadow-lg backdrop-blur transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60",
                   filtersOpen || activeFilterCount > 0
-                    ? "border-sky-400/40 bg-sky-500/15 text-sky-100"
-                    : "border-white/15 bg-slate-900/80 text-slate-200 hover:border-white/25 hover:bg-slate-800/90",
+                    ? "border-sky-400/40 bg-sky-500/15 text-sky-800 dark:text-sky-200"
+                    : "border-border bg-background text-foreground hover:border-border hover:bg-state-hover",
                 )}
               >
                 <Icon name="SlidersHorizontal" className="size-3.5" aria-hidden />
                 Фильтры
                 {activeFilterCount > 0 ? <span className="rounded bg-sky-400/20 px-1 text-[10px] tabular-nums">{activeFilterCount}</span> : null}
               </button>
-              <label className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-white/15 bg-slate-900/80 px-2.5 text-xs text-slate-200 transition-colors hover:border-white/25">
-                <input type="checkbox" className="size-3.5 accent-sky-400" checked={showTasks} onChange={(event) => setShowTasks(event.target.checked)} />
+              <label className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground transition-colors hover:bg-state-hover">
+                <input type="checkbox" className="size-3.5 accent-primary" checked={showProjects} onChange={(event) => setShowProjects(event.target.checked)} />
+                Проекты
+              </label>
+              <label className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground transition-colors hover:bg-state-hover">
+                <input type="checkbox" className="size-3.5 accent-primary" checked={showMemory} onChange={(event) => setShowMemory(event.target.checked)} />
+                Память
+              </label>
+              <label className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground transition-colors hover:bg-state-hover">
+                <input type="checkbox" className="size-3.5 accent-primary" checked={showTasks} onChange={(event) => setShowTasks(event.target.checked)} />
                 Задачи
               </label>
-              <label className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-white/15 bg-slate-900/80 px-2.5 text-xs text-slate-200 transition-colors hover:border-white/25">
-                <input type="checkbox" className="size-3.5 accent-sky-400" checked={showSkills} onChange={(event) => setShowSkills(event.target.checked)} />
+              <label className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-xs text-foreground transition-colors hover:bg-state-hover">
+                <input type="checkbox" className="size-3.5 accent-primary" checked={showSkills} onChange={(event) => setShowSkills(event.target.checked)} />
                 Навыки
               </label>
               {hasFilters ? (
                 <button
                   type="button"
                   onClick={resetFilters}
-                  className="inline-flex h-9 items-center rounded-lg px-2.5 text-xs text-slate-400 transition-colors hover:bg-white/10 hover:text-slate-100"
+                  className="inline-flex h-9 items-center rounded-lg px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                 >
                   Сбросить
                 </button>
@@ -3237,7 +3721,7 @@ function CloudTab({ data }: { data: DashboardData }) {
             </div>
 
             {filtersOpen ? (
-              <div className="pointer-events-auto w-full max-w-xl rounded-xl border border-white/10 bg-slate-950/90 p-3 text-slate-100 shadow-2xl shadow-black/50 backdrop-blur-md">
+              <div className="pointer-events-auto w-full max-w-xl rounded-xl border border-border bg-background/95 p-3 text-foreground shadow-2xl shadow-black/50 backdrop-blur-md">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
                   <ObsidianSelect
                     label="Тип"
@@ -3289,24 +3773,24 @@ function CloudTab({ data }: { data: DashboardData }) {
                       { value: "365", label: "год" },
                     ]}
                   />
-                  <label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-white/15 bg-slate-900 px-2.5 text-[11px] text-slate-300 hover:border-white/25">
+                  <label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-background px-2.5 text-[11px] text-foreground hover:border-border">
                     <input type="checkbox" className="size-3.5 accent-sky-400" checked={filters.pinnedOnly} onChange={(event) => apply({ ...filters, pinnedOnly: event.target.checked })} />
                     Только pinned
                   </label>
-                  <label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-white/15 bg-slate-900 px-2.5 text-[11px] text-slate-300 hover:border-white/25">
+                  <label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-background px-2.5 text-[11px] text-foreground hover:border-border">
                     <input type="checkbox" className="size-3.5 accent-sky-400" checked={filters.conflictsOnly} onChange={(event) => apply({ ...filters, conflictsOnly: event.target.checked })} />
                     Конфликты и drift
                   </label>
                 </div>
                 {projectOptions.length > 0 ? (
-                  <p className="mt-2 text-[10px] text-slate-500">Проекты: {projectOptions.length} · выберите один или несколько в меню «Все проекты»</p>
+                  <p className="mt-2 text-[10px] text-muted-foreground">Проекты: {projectOptions.length} · выберите один или несколько в меню «Все проекты»</p>
                 ) : null}
               </div>
             ) : null}
           </div>
 
           {error ? (
-            <div role="alert" className="absolute inset-x-4 top-16 z-20 rounded-xl border border-red-400/30 bg-red-950/70 px-3 py-2 text-xs text-red-200 backdrop-blur">
+            <div role="alert" className="absolute inset-x-4 top-16 z-20 rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive backdrop-blur">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span>Не удалось загрузить граф: {error}</span>
                 <Button size="sm" variant="outline" onClick={() => load(filters)}>Повторить</Button>
@@ -3315,20 +3799,20 @@ function CloudTab({ data }: { data: DashboardData }) {
           ) : null}
 
           {loading && !graph ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-3 text-sm text-slate-400" aria-busy="true">
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 text-sm text-muted-foreground" aria-busy="true">
               <Icon name="Loader" className="size-5 motion-safe:animate-spin" aria-hidden />
               Собираем граф памяти…
             </div>
           ) : null}
 
           {!loading && !error && graph && visibleNodes.length === 0 ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-12 text-center text-slate-300">
-              <span className="inline-flex size-12 items-center justify-center rounded-2xl border border-white/10 bg-white/5 text-slate-400">
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-12 text-center text-foreground">
+              <span className="inline-flex size-12 items-center justify-center rounded-2xl border border-border bg-muted/50 text-muted-foreground">
                 <Icon name="Workflow" className="size-5" aria-hidden />
               </span>
               <div className="max-w-sm space-y-1">
-                <div className="text-sm font-medium text-slate-100">Граф пустой</div>
-                <p className="text-xs text-slate-400">По выбранным фильтрам узлов нет. Сбросьте фильтры или включите задачи.</p>
+                <div className="text-sm font-medium text-foreground">Граф пустой</div>
+                <p className="text-xs text-muted-foreground">По выбранным фильтрам узлов нет. Сбросьте фильтры или включите задачи.</p>
               </div>
               {hasFilters ? <Button size="sm" variant="outline" onClick={resetFilters}>Сбросить фильтры</Button> : null}
             </div>
@@ -3344,18 +3828,47 @@ function CloudTab({ data }: { data: DashboardData }) {
               onMouseLeave={() => setHoveredId(null)}
               onPointerDown={(event) => {
                 if (event.button !== 0) return;
-                if ((event.target as Element).closest?.("[data-node-id]")) return;
                 const svg = graphSvgRef.current;
                 if (!svg) return;
+                const nodeElement = (event.target as Element).closest?.("[data-node-id]");
+                if (nodeElement) {
+                  const id = nodeElement.getAttribute("data-node-id") ?? "";
+                  const offset = nodeOffsets[id] ?? { dx: 0, dy: 0 };
+                  nodeDragRef.current = {
+                    pointerId: event.pointerId,
+                    id,
+                    startX: event.clientX,
+                    startY: event.clientY,
+                    startDx: offset.dx,
+                    startDy: offset.dy,
+                    moved: false,
+                  };
+                  suppressNodeClickRef.current = false;
+                  svg.setPointerCapture(event.pointerId);
+                  return;
+                }
                 dragRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
                 svg.setPointerCapture(event.pointerId);
               }}
               onPointerMove={(event) => {
-                const drag = dragRef.current;
-                if (!drag || drag.pointerId !== event.pointerId) return;
                 const svg = graphSvgRef.current;
                 const rect = svg?.getBoundingClientRect();
                 if (!rect?.width || !rect?.height) return;
+                const nodeDrag = nodeDragRef.current;
+                if (nodeDrag && nodeDrag.pointerId === event.pointerId) {
+                  const dx = (event.clientX - nodeDrag.startX) * (1400 / viewRef.current.zoom / rect.width);
+                  const dy = (event.clientY - nodeDrag.startY) * (800 / viewRef.current.zoom / rect.height);
+                  if (Math.abs(dx) + Math.abs(dy) > 2) nodeDrag.moved = true;
+                  if (nodeDrag.moved) {
+                    setNodeOffsets((current) => ({
+                      ...current,
+                      [nodeDrag.id]: { dx: nodeDrag.startDx + dx, dy: nodeDrag.startDy + dy },
+                    }));
+                  }
+                  return;
+                }
+                const drag = dragRef.current;
+                if (!drag || drag.pointerId !== event.pointerId) return;
                 const dx = event.clientX - drag.x;
                 const dy = event.clientY - drag.y;
                 if (Math.abs(dx) + Math.abs(dy) < 1) return;
@@ -3368,11 +3881,23 @@ function CloudTab({ data }: { data: DashboardData }) {
                 });
               }}
               onPointerUp={(event) => {
+                const nodeDrag = nodeDragRef.current;
+                if (nodeDrag && nodeDrag.pointerId === event.pointerId) {
+                  if (nodeDrag.moved) suppressNodeClickRef.current = true;
+                  nodeDragRef.current = null;
+                  graphSvgRef.current?.releasePointerCapture(event.pointerId);
+                  return;
+                }
                 if (dragRef.current?.pointerId !== event.pointerId) return;
                 dragRef.current = null;
                 graphSvgRef.current?.releasePointerCapture(event.pointerId);
               }}
               onPointerCancel={(event) => {
+                if (nodeDragRef.current?.pointerId === event.pointerId) {
+                  nodeDragRef.current = null;
+                  graphSvgRef.current?.releasePointerCapture(event.pointerId);
+                  return;
+                }
                 if (dragRef.current?.pointerId !== event.pointerId) return;
                 dragRef.current = null;
                 graphSvgRef.current?.releasePointerCapture(event.pointerId);
@@ -3412,12 +3937,14 @@ function CloudTab({ data }: { data: DashboardData }) {
                   const hovered = hoveredId === node.id;
                   const conflict = Boolean(node.flags?.includes("conflict") || node.status === "disputed");
                   const dimmed = Boolean(focusNeighbors && !focusNeighbors.has(node.id));
-                  const showLabel = active || hovered || (zoom >= 1.6 && degree >= 5);
+                  const showLabel = true;
                   const faded = node.status === "stale" || node.status === "archived";
                   const common = {
-                    fill: active || hovered ? "#ffffff" : conflict ? "#e05b5b" : "#cfcfcf",
+                    className: cn(
+                      active || hovered ? "fill-foreground" : conflict ? "fill-destructive" : "fill-muted-foreground",
+                      conflict ? "stroke-destructive" : node.pinned ? "stroke-foreground" : "stroke-transparent",
+                    ),
                     fillOpacity: faded ? 0.32 : active || hovered ? 1 : 0.88,
-                    stroke: conflict ? "#e05b5b" : node.pinned ? "#ffffff" : "none",
                     strokeWidth: conflict || node.pinned ? 1.2 : 0,
                     strokeDasharray: node.status === "proposed" ? "2 2" : undefined,
                   };
@@ -3432,6 +3959,10 @@ function CloudTab({ data }: { data: DashboardData }) {
                       className="cursor-pointer focus-visible:outline-none"
                       opacity={dimmed ? 0.16 : 1}
                       onClick={() => {
+                        if (suppressNodeClickRef.current) {
+                          suppressNodeClickRef.current = false;
+                          return;
+                        }
                         setSelectedId(node.id);
                         setPanel("details");
                       }}
@@ -3458,8 +3989,7 @@ function CloudTab({ data }: { data: DashboardData }) {
                           y={radius + 12}
                           textAnchor="middle"
                           fontSize={active ? 11.5 : 10}
-                          fill="#e6e6e6"
-                          stroke="#1e1e1e"
+                          className="fill-foreground stroke-background"
                           strokeWidth={2.5}
                           paintOrder="stroke"
                           opacity={active || hovered ? 1 : 0.85}
@@ -3477,16 +4007,16 @@ function CloudTab({ data }: { data: DashboardData }) {
           ) : null}
 
           {panel ? (
-            <div className="absolute bottom-3 right-3 top-16 z-30 flex w-[min(340px,calc(100%-24px))] flex-col overflow-hidden rounded-lg border border-[#343434] bg-[#252526]/95 text-[#d6d6d6] shadow-2xl shadow-black/50 backdrop-blur-md">
-              <div className="flex items-center justify-between border-b border-white/10 px-3 py-2">
-                <div className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+            <div className="absolute bottom-3 right-3 top-16 z-30 flex w-[min(340px,calc(100%-24px))] flex-col overflow-hidden rounded-lg border border-border bg-card/95 text-foreground shadow-2xl shadow-black/50 backdrop-blur-md">
+              <div className="flex items-center justify-between border-b border-border px-3 py-2">
+                <div className="text-xs font-semibold uppercase tracking-wider text-foreground">
                   {panel === "metrics" ? "Показатели" : "Детали узла"}
                 </div>
                 <button
                   type="button"
                   aria-label="Закрыть панель"
                   onClick={() => setPanel(null)}
-                  className="rounded-md p-1 text-slate-400 transition-colors hover:bg-white/10 hover:text-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
+                  className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
                 >
                   <Icon name="X" className="size-3.5" aria-hidden />
                 </button>
@@ -3497,62 +4027,62 @@ function CloudTab({ data }: { data: DashboardData }) {
                     <div className="space-y-3 text-xs">
                       <div>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="rounded-full border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 text-[10px] text-sky-200">{CLOUD_KIND_LABEL[selected.kind] ?? selected.kind}</span>
-                          {selected.status ? <span className="rounded-full border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-slate-300">{selected.status}</span> : null}
-                          {selected.pinned ? <span className="rounded-full border border-amber-400/30 bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-200">pinned</span> : null}
+                          <span className="rounded-full border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 text-[10px] text-sky-700 dark:text-sky-300">{CLOUD_KIND_LABEL[selected.kind] ?? selected.kind}</span>
+                          {selected.status ? <span className="rounded-full border border-border bg-muted/50 px-2 py-0.5 text-[10px] text-foreground">{selected.status}</span> : null}
+                          {selected.pinned ? <span className="rounded-full border border-amber-400/30 bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">pinned</span> : null}
                           {selected.flags?.map((flag) => (
                             <span key={flag} className={cn(
                               "rounded-full border px-2 py-0.5 text-[10px]",
                               flag === "conflict" || flag === "blocking"
-                                ? "border-red-400/30 bg-red-500/15 text-red-200"
+                                ? "border-red-400/30 bg-red-500/15 text-red-700 dark:text-red-300"
                                 : flag === "drift"
-                                  ? "border-amber-400/30 bg-amber-500/15 text-amber-200"
-                                  : "border-white/15 bg-white/5 text-slate-300",
+                                  ? "border-amber-400/30 bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                  : "border-border bg-muted/50 text-foreground",
                             )}>{flag}</span>
                           ))}
                         </div>
-                        <div className="mt-2 break-words text-sm font-semibold leading-snug text-slate-50">{selected.label}</div>
-                        {selected.subtitle ? <div className="mt-0.5 break-words font-mono text-[10px] text-slate-400">{selected.subtitle}</div> : null}
+                        <div className="mt-2 break-words text-sm font-semibold leading-snug text-foreground">{selected.label}</div>
+                        {selected.subtitle ? <div className="mt-0.5 break-words font-mono text-[10px] text-muted-foreground">{selected.subtitle}</div> : null}
                       </div>
-                      <dl className="grid grid-cols-2 gap-x-3 gap-y-2 rounded-lg border border-white/10 bg-white/5 p-2.5 text-[11px]">
-                        <div><dt className="text-slate-500">confidence</dt><dd className="font-medium tabular-nums">{selected.confidence !== undefined ? selected.confidence.toFixed(2) : "—"}</dd></div>
-                        <div><dt className="text-slate-500">evidence</dt><dd className="font-medium tabular-nums">{selected.evidence_count ?? "—"}</dd></div>
-                        <div><dt className="text-slate-500">scope</dt><dd className="font-medium">{selected.scope ? SCOPE_LABEL[selected.scope] ?? selected.scope : "—"}</dd></div>
-                        <div><dt className="text-slate-500">канал</dt><dd className="font-medium">{selected.channel ?? "shared"}</dd></div>
-                        <div className="col-span-2"><dt className="text-slate-500">проект</dt><dd className="truncate font-mono text-[10px]">{selected.project_id ?? "—"}</dd></div>
+                      <dl className="grid grid-cols-2 gap-x-3 gap-y-2 rounded-lg border border-border bg-muted/50 p-2.5 text-[11px]">
+                        <div><dt className="text-muted-foreground">confidence</dt><dd className="font-medium tabular-nums">{selected.confidence !== undefined ? selected.confidence.toFixed(2) : "—"}</dd></div>
+                        <div><dt className="text-muted-foreground">evidence</dt><dd className="font-medium tabular-nums">{selected.evidence_count ?? "—"}</dd></div>
+                        <div><dt className="text-muted-foreground">scope</dt><dd className="font-medium">{selected.scope ? SCOPE_LABEL[selected.scope] ?? selected.scope : "—"}</dd></div>
+                        <div><dt className="text-muted-foreground">канал</dt><dd className="font-medium">{selected.channel ?? "shared"}</dd></div>
+                        <div className="col-span-2"><dt className="text-muted-foreground">проект</dt><dd className="truncate font-mono text-[10px]">{selected.project_id ?? "—"}</dd></div>
                       </dl>
                       {neighbors.length ? (
                         <div>
-                          <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">Связи</div>
+                          <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Связи</div>
                           <ul className="space-y-1">
                             {neighbors.map(({ relation, node }) => (
                               <li key={`${relation}-${node.id}`}>
                                 <button
                                   type="button"
-                                  className="flex w-full items-center gap-2 rounded-lg border border-white/10 bg-white/5 px-2 py-1.5 text-left text-[11px] transition-colors hover:border-sky-400/40 hover:bg-white/10"
+                                  className="flex w-full items-center gap-2 rounded-lg border border-border bg-muted/50 px-2 py-1.5 text-left text-[11px] transition-colors hover:border-sky-400/40 hover:bg-muted"
                                   onClick={() => setSelectedId(node.id)}
                                 >
-                                  <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] text-slate-400">{relation}</span>
-                                  <span className="min-w-0 truncate text-slate-200">{node.label}</span>
+                                  <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[9px] text-muted-foreground">{relation}</span>
+                                  <span className="min-w-0 truncate text-foreground">{node.label}</span>
                                 </button>
                               </li>
                             ))}
                           </ul>
                         </div>
-                      ) : <p className="text-[11px] text-slate-500">У выбранного узла пока нет связей.</p>}
+                      ) : <p className="text-[11px] text-muted-foreground">У выбранного узла пока нет связей.</p>}
                     </div>
-                  ) : <p className="text-[11px] text-slate-400">Кликните по узлу графа, чтобы открыть его детали и связи.</p>
+                  ) : <p className="text-[11px] text-muted-foreground">Кликните по узлу графа, чтобы открыть его детали и связи.</p>
                 ) : (
                   <div className="space-y-4 text-xs">
                     {typeEntries.length ? (
                       <div>
-                        <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">По типам</div>
+                        <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">По типам</div>
                         <div className="space-y-1.5">
                           {typeEntries.map(([type, count]) => (
                             <div key={type} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1">
-                              <span className="truncate text-slate-300">{type}</span>
-                              <span className="tabular-nums text-slate-200">{count}</span>
-                              <div className="col-span-2 h-1.5 overflow-hidden rounded-full bg-white/10">
+                              <span className="truncate text-foreground">{type}</span>
+                              <span className="tabular-nums text-foreground">{count}</span>
+                              <div className="col-span-2 h-1.5 overflow-hidden rounded-full bg-muted">
                                 <div className="h-full rounded-full bg-sky-400/80" style={{ width: `${Math.max(4, (count / maxType) * 100)}%` }} />
                               </div>
                             </div>
@@ -3562,13 +4092,13 @@ function CloudTab({ data }: { data: DashboardData }) {
                     ) : null}
                     {scopeEntries.length ? (
                       <div>
-                        <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">По scope</div>
+                        <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">По scope</div>
                         <div className="space-y-1.5">
                           {scopeEntries.map(([scope, count]) => (
                             <div key={scope} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1">
-                              <span className="truncate text-slate-300">{SCOPE_LABEL[scope] ?? scope}</span>
-                              <span className="tabular-nums text-slate-200">{count}</span>
-                              <div className="col-span-2 h-1.5 overflow-hidden rounded-full bg-white/10">
+                              <span className="truncate text-foreground">{SCOPE_LABEL[scope] ?? scope}</span>
+                              <span className="tabular-nums text-foreground">{count}</span>
+                              <div className="col-span-2 h-1.5 overflow-hidden rounded-full bg-muted">
                                 <div className="h-full rounded-full bg-emerald-400/80" style={{ width: `${Math.max(4, (count / maxScope) * 100)}%` }} />
                               </div>
                             </div>
@@ -3578,15 +4108,15 @@ function CloudTab({ data }: { data: DashboardData }) {
                     ) : null}
                     {byProject.length ? (
                       <div>
-                        <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">По проектам</div>
+                        <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">По проектам</div>
                         <ul className="space-y-1.5">
                           {byProject.map((project) => (
-                            <li key={project.id} className="rounded-lg border border-white/10 bg-white/5 p-2">
+                            <li key={project.id} className="rounded-lg border border-border bg-muted/50 p-2">
                               <div className="flex items-center justify-between gap-2">
-                                <span className="min-w-0 truncate font-medium text-slate-100">{project.name}</span>
-                                {project.code ? <span className="shrink-0 font-mono text-[9px] text-slate-500">{project.code}</span> : null}
+                                <span className="min-w-0 truncate font-medium text-foreground">{project.name}</span>
+                                {project.code ? <span className="shrink-0 font-mono text-[9px] text-muted-foreground">{project.code}</span> : null}
                               </div>
-                              <div className="mt-1 flex flex-wrap gap-x-2 text-[10px] text-slate-400">
+                              <div className="mt-1 flex flex-wrap gap-x-2 text-[10px] text-muted-foreground">
                                 <span>память {project.memories}</span>
                                 <span>актив. {project.active}</span>
                                 <span>задачи {project.done}/{project.tasks}</span>
@@ -3600,12 +4130,12 @@ function CloudTab({ data }: { data: DashboardData }) {
                     ) : null}
                     {taskStats.byStatus ? (
                       <div>
-                        <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">Задачи</div>
+                        <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">Задачи</div>
                         <div className="space-y-1">
                           {Object.entries(taskStats.byStatus).map(([status, count]) => (
                             <div key={status} className="flex items-center justify-between gap-2 text-[11px]">
-                              <span className="text-slate-400">{TASK_STATUS_LABEL[status] ?? status}</span>
-                              <span className="tabular-nums text-slate-200">{count}</span>
+                              <span className="text-muted-foreground">{TASK_STATUS_LABEL[status] ?? status}</span>
+                              <span className="tabular-nums text-foreground">{count}</span>
                             </div>
                           ))}
                         </div>
@@ -3618,18 +4148,21 @@ function CloudTab({ data }: { data: DashboardData }) {
           ) : null}
 
           <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex flex-wrap items-end justify-end gap-2">
-            {meta.truncated === true ? <span className="pointer-events-auto rounded-full border border-amber-400/30 bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-200">показано не всё</span> : null}
-            <div className="pointer-events-auto flex items-center gap-1 rounded-lg border border-[#343434] bg-[#252526]/90 p-1 text-[#c9c9c9] shadow-lg shadow-black/30 backdrop-blur-sm">
-              <button type="button" aria-label="Отдалить граф" onClick={() => setZoom((value) => Math.max(0.35, Number((value / 1.25).toFixed(2))))} className="inline-flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">−</button>
-              <button type="button" aria-label="Сбросить масштаб" onClick={() => { setZoom(1); setPan({ x: 700, y: 400 }); }} className="min-w-11 px-1 text-[11px] tabular-nums text-slate-300 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">{Math.round(zoom * 100)}%</button>
-              <button type="button" aria-label="Приблизить граф" onClick={() => setZoom((value) => Math.min(3, Number((value * 1.25).toFixed(2))))} className="inline-flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">+</button>
-              <button type="button" aria-label="Обновить граф памяти" onClick={() => load(filters)} disabled={loading} className="inline-flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">
+            {meta.truncated === true ? <span className="pointer-events-auto rounded-full border border-amber-400/30 bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">показано не всё</span> : null}
+            <div className="pointer-events-auto flex items-center gap-1 rounded-lg border border-border bg-card/90 p-1 text-foreground shadow-lg shadow-black/30 backdrop-blur-sm">
+              <button type="button" aria-label="Отдалить граф" onClick={() => setZoom((value) => Math.max(0.35, Number((value / 1.25).toFixed(2))))} className="inline-flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">−</button>
+              <button type="button" aria-label="Сбросить масштаб" onClick={() => { setZoom(1); setPan({ x: 700, y: 400 }); }} className="min-w-11 px-1 text-[11px] tabular-nums text-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">{Math.round(zoom * 100)}%</button>
+              <button type="button" aria-label="Приблизить граф" onClick={() => setZoom((value) => Math.min(3, Number((value * 1.25).toFixed(2))))} className="inline-flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">+</button>
+              <button type="button" aria-label="Обновить граф памяти" onClick={() => load(filters)} disabled={loading} className="inline-flex size-8 items-center justify-center rounded-lg transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60">
                 <Icon name="RefreshCw" className={cn("size-3.5", loading && "motion-safe:animate-spin")} aria-hidden />
               </button>
             </div>
           </div>
         </div>
       </section>
+      <ProposalNote>
+        Подписи всех узлов и перетаскивание узлов — предложение: раньше подписи были видны только у выбранного узла, а перемещался весь граф.
+      </ProposalNote>
     </div>
   );
 }
@@ -3858,6 +4391,18 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
 
       {status ? (
         <>
+          <SectionCard title="Как это устроено" hint="Модель аккаунтов, привязок, синхронизаций и конфликтов">
+            <dl className="grid gap-2 text-sm sm:grid-cols-[160px_minmax(0,1fr)]">
+              <dt className="text-muted-foreground">Аккаунт</dt>
+              <dd>Подключение к Jira или Confluence: адрес, тип авторизации и имя секрета. Токен вводится один раз и в интерфейс не возвращается.</dd>
+              <dt className="text-muted-foreground">Привязка</dt>
+              <dd>Связь проекта AKS с внешним проектом: ключ, направление и политика импорта.</dd>
+              <dt className="text-muted-foreground">Синхронизация</dt>
+              <dd>Задание, которое выполняет привязку. Видно его состояние и счётчики.</dd>
+              <dt className="text-muted-foreground">Конфликт</dt>
+              <dd>Поле, которое изменилось и в AKS, и в трекере. Решается выбором local, remote или merge.</dd>
+            </dl>
+          </SectionCard>
           <SectionCard
             title="Аккаунты трекеров"
             hint="Секреты хранятся только на хосте AKS; интерфейс получает только имя secret_ref и никогда не токен."
@@ -4085,19 +4630,21 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
                           <div className="mt-2 flex flex-wrap items-end gap-2">
                             <label className="text-xs text-muted-foreground">
                               Решение
-                              <select
-                                aria-label={`Решение конфликта #${conflict.id}`}
-                                className="mt-0.5 block h-8 rounded-md border border-input bg-transparent px-2 text-xs text-foreground"
+                              <SearchableSelect
+                                ariaLabel={`Решение конфликта #${conflict.id}`}
                                 value={draft.choice}
-                                onChange={(event) => setResolveDraft((previous) => ({
+                                onChange={(value) => setResolveDraft((previous) => ({
                                   ...previous,
-                                  [conflict.id]: { ...draft, choice: event.target.value as ResolveChoice },
+                                  [conflict.id]: { ...draft, choice: value as ResolveChoice },
                                 }))}
-                              >
-                                <option value="local">local — оставить AKS</option>
-                                <option value="remote">remote — принять Jira</option>
-                                <option value="merge">merge — объединить</option>
-                              </select>
+                                placeholder="Решение"
+                                className="w-[200px] max-w-full"
+                                options={[
+                                  { value: "local", label: "local — оставить AKS" },
+                                  { value: "remote", label: "remote — принять Jira" },
+                                  { value: "merge", label: "merge — объединить" },
+                                ]}
+                              />
                             </label>
                             <Input
                               aria-label={`Комментарий к конфликту #${conflict.id}`}
@@ -4162,38 +4709,38 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
                 value={accountForm.name}
                 onChange={(event) => setAccountForm({ ...accountForm, name: event.target.value })}
               />
-              <label className="text-xs text-muted-foreground">
-                Провайдер
-                <select
-                  aria-label="Провайдер аккаунта"
-                  className="mt-0.5 block h-8 w-full rounded-md border border-input bg-transparent px-2 text-xs text-foreground"
-                  value={accountForm.provider}
-                  onChange={(event) => setAccountForm({ ...accountForm, provider: event.target.value as "jira" | "confluence" })}
-                >
-                  <option value="jira">jira</option>
-                  <option value="confluence">confluence</option>
-                </select>
-              </label>
+              <SearchableSelect
+                label="Провайдер"
+                ariaLabel="Провайдер аккаунта"
+                value={accountForm.provider}
+                onChange={(value) => setAccountForm({ ...accountForm, provider: value as "jira" | "confluence" })}
+                placeholder="Поиск провайдера"
+                className="w-full"
+                options={[
+                  { value: "jira", label: "jira" },
+                  { value: "confluence", label: "confluence" },
+                ]}
+              />
               <Input
                 aria-label="URL Jira"
                 placeholder="jira.example.com"
                 value={accountForm.baseUrl}
                 onChange={(event) => setAccountForm({ ...accountForm, baseUrl: event.target.value })}
               />
-              <label className="text-xs text-muted-foreground">
-                Тип авторизации
-                <select
-                  aria-label="Тип авторизации"
-                  className="mt-0.5 block h-8 w-full rounded-md border border-input bg-transparent px-2 text-xs text-foreground"
-                  value={accountForm.authKind}
-                  onChange={(event) => setAccountForm({ ...accountForm, authKind: event.target.value as "pat" | "bearer" | "basic" | "oauth" })}
-                >
-                  <option value="pat">pat</option>
-                  <option value="bearer">bearer</option>
-                  <option value="basic">basic</option>
-                  <option value="oauth">oauth</option>
-                </select>
-              </label>
+              <SearchableSelect
+                label="Тип авторизации"
+                ariaLabel="Тип авторизации"
+                value={accountForm.authKind}
+                onChange={(value) => setAccountForm({ ...accountForm, authKind: value as "pat" | "bearer" | "basic" | "oauth" })}
+                placeholder="Поиск типа авторизации"
+                className="w-full"
+                options={[
+                  { value: "pat", label: "pat" },
+                  { value: "bearer", label: "bearer" },
+                  { value: "basic", label: "basic" },
+                  { value: "oauth", label: "oauth" },
+                ]}
+              />
               <Input
                 aria-label="Email для basic"
                 placeholder="agent@example.com"
@@ -4256,33 +4803,33 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
                 value={bindForm.externalProjectKey}
                 onChange={(event) => setBindForm({ ...bindForm, externalProjectKey: event.target.value })}
               />
-              <label className="text-xs text-muted-foreground">
-                Направление
-                <select
-                  aria-label="Направление привязки"
-                  className="mt-0.5 block h-8 w-full rounded-md border border-input bg-transparent px-2 text-xs text-foreground"
-                  value={bindForm.direction}
-                  onChange={(event) => setBindForm({ ...bindForm, direction: event.target.value as "push" | "pull" | "both" | "off" })}
-                >
-                  <option value="push">push</option>
-                  <option value="pull">pull</option>
-                  <option value="both">both</option>
-                  <option value="off">off</option>
-                </select>
-              </label>
-              <label className="text-xs text-muted-foreground">
-                Политика импорта
-                <select
-                  aria-label="Политика импорта"
-                  className="mt-0.5 block h-8 w-full rounded-md border border-input bg-transparent px-2 text-xs text-foreground"
-                  value={bindForm.importPolicy}
-                  onChange={(event) => setBindForm({ ...bindForm, importPolicy: event.target.value as "off" | "backlog" | "active" })}
-                >
-                  <option value="off">off</option>
-                  <option value="backlog">backlog</option>
-                  <option value="active">active</option>
-                </select>
-              </label>
+              <SearchableSelect
+                label="Направление"
+                ariaLabel="Направление привязки"
+                value={bindForm.direction}
+                onChange={(value) => setBindForm({ ...bindForm, direction: value as "push" | "pull" | "both" | "off" })}
+                placeholder="Поиск направления"
+                className="w-full"
+                options={[
+                  { value: "push", label: "push" },
+                  { value: "pull", label: "pull" },
+                  { value: "both", label: "both" },
+                  { value: "off", label: "off" },
+                ]}
+              />
+              <SearchableSelect
+                label="Политика импорта"
+                ariaLabel="Политика импорта"
+                value={bindForm.importPolicy}
+                onChange={(value) => setBindForm({ ...bindForm, importPolicy: value as "off" | "backlog" | "active" })}
+                placeholder="Поиск политики"
+                className="w-full"
+                options={[
+                  { value: "off", label: "off" },
+                  { value: "backlog", label: "backlog" },
+                  { value: "active", label: "active" },
+                ]}
+              />
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <Button
@@ -4689,6 +5236,29 @@ function SettingsTab({
           <div className="flex gap-2 sm:col-span-2"><dt className="w-44 text-muted-foreground">AKS_HOME</dt><dd className="font-mono text-xs break-all">{data.storage.memoryDb || "—"}</dd></div>
         </dl>
       </SectionCard>
+
+      <SectionCard title="Профили модулей" hint="Профили доступны только в командной строке">
+        <p className="text-sm text-muted-foreground">
+          Профили есть только в CLI: <span className="font-mono text-xs">bb aks modules profile ИМЯ</span>.
+          В интерфейсе набор модулей задаётся в разделе «Модули» — профили там не используются и данные не теряются.
+        </p>
+      </SectionCard>
+
+      <SectionCard
+        title="Что ещё можно вынести в настройки"
+        mark={<ProposalBadge />}
+        hint="Параметры есть в системе, но не редактируются в интерфейсе"
+      >
+        <dl className="grid gap-2 text-sm sm:grid-cols-[220px_minmax(0,1fr)]">
+          <dt className="text-muted-foreground">Срок хранения истории</dt>
+          <dd>Сейчас только показывается в «Контексте» — {data.config.retentionDays} дней</dd>
+          <dt className="text-muted-foreground">Лимит записей при поиске</dt>
+          <dd>Сейчас только показывается в «Контексте» — {data.config.recallLimit} записей</dd>
+          <dt className="text-muted-foreground">Каталог AKS</dt>
+          <dd>Сейчас выбирается в «Модулях» и «Настройках» как AKS_HOME</dd>
+        </dl>
+        <ProposalNote>Вынос срока хранения и лимита записей в настройки — предложение.</ProposalNote>
+      </SectionCard>
     </div>
   );
 }
@@ -4795,6 +5365,20 @@ function ModesTab({
           {error ? <span role="alert" className="text-xs text-destructive">{error}</span> : null}
         </div>
       </div>
+      <SectionCard title="Как это работает" hint="Кратко о режимах, ролях и моделях">
+        <dl className="grid gap-2 text-sm sm:grid-cols-[160px_minmax(0,1fr)]">
+          <dt className="text-muted-foreground">Режим</dt>
+          <dd>Кто отвечает в диалоге: выключен, стратег, оркестратор или исполнитель.</dd>
+          <dt className="text-muted-foreground">Роль</dt>
+          <dd>Что именно делает исполнитель: планирует, пишет тесты, реализует или проверяет.</dd>
+          <dt className="text-muted-foreground">Модель</dt>
+          <dd>Какая модель используется в этом режиме и роли по умолчанию.</dd>
+          <dt className="text-muted-foreground">Область</dt>
+          <dd>Глобально или для проекта. Проектная настройка наследует глобальную, пока её не изменили.</dd>
+          <dt className="text-muted-foreground">Где ещё</dt>
+          <dd>Режим и роль выбираются в диалоге кнопкой AKS — явный выбор не перезаписывается.</dd>
+        </dl>
+      </SectionCard>
       <div className="overflow-hidden min-w-0 border-t border-border">
         {THREAD_MODE_HELP.map((mode, index) => {
           const open = openMode === mode.id;
@@ -4886,6 +5470,16 @@ function ModesTab({
           );
         })}
       </div>
+      <SectionCard title="Plan и Build" hint="Что означают режимы провайдера">
+        <dl className="grid gap-2 text-sm sm:grid-cols-[180px_minmax(0,1fr)]">
+          <dt className="text-muted-foreground">Plan</dt>
+          <dd>Агент только читает и предлагает. Запись в файлы и память запрещена.</dd>
+          <dt className="text-muted-foreground">Build</dt>
+          <dd>Агент может менять файлы и память в рамках прав своей роли.</dd>
+          <dt className="text-muted-foreground">Роли только для чтения</dt>
+          <dd>Планировщик, проверяющий и исследователь всегда работают в Plan.</dd>
+        </dl>
+      </SectionCard>
     </div>
   );
 }

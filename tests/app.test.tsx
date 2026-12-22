@@ -240,7 +240,7 @@ describe("AKS Memory page", () => {
       expect(slot.getByRole("tablist", { name })).toBeTruthy();
     }
 
-    fireEvent.change(slot.getByRole("combobox", { name: "Перейти в раздел" }), { target: { value: "projects" } });
+    chooseSearchable(slot.getByRole("combobox", { name: "Перейти в раздел" }), "Проекты", "проек");
     await slot.findByText("Demo");
     const link = slot.getByRole("link", { name: /GitHub/ });
     expect(link.getAttribute("href")).toBe("https://github.com/acme/demo");
@@ -589,6 +589,10 @@ describe("AKS Memory page", () => {
     await slot.findByText("AKS Memory");
     fireEvent.click(slot.getByRole("tab", { name: /Граф/ }));
     await slot.findByText("Граф знаний");
+    expect(slot.getByRole("combobox", { name: "Фокус графа" })).toBeTruthy();
+    expect((slot.getByRole("checkbox", { name: "Память" }) as HTMLInputElement).checked).toBe(true);
+    expect((slot.getByRole("checkbox", { name: "Задачи" }) as HTMLInputElement).checked).toBe(false);
+    expect(slot.container.querySelector("svg text")?.textContent).toBe("Demo memory");
     const node = await slot.findByRole("button", { name: /память: Demo memory/ });
     expect(graphCall).toHaveBeenCalledWith(expect.objectContaining({ limit: 600, statuses: "active" }));
     fireEvent.click(node);
@@ -1058,7 +1062,7 @@ describe("AKS Memory page", () => {
     await slot.findByText("First task");
     expect(slot.getByText("Second task")).toBeTruthy();
 
-    fireEvent.change(slot.getByLabelText("Фильтр по статусу"), { target: { value: "in_progress" } });
+    chooseSearchable(slot.getByRole("combobox", { name: "Фильтр по статусу" }), "в работе", "раб");
     await vi.waitFor(() => expect(slot.queryByText("First task")).toBeNull());
     expect(slot.getByText("Second task")).toBeTruthy();
 
@@ -2828,7 +2832,7 @@ describe("AKS Memory page", () => {
       await vi.waitFor(() => expect(trackerSync).toHaveBeenCalledWith({ project: "BAK", direction: "both" }));
       await slot.findByText(/Синхронизация поставлена в очередь/);
 
-      fireEvent.change(slot.getByLabelText("Решение конфликта #7"), { target: { value: "remote" } });
+      chooseSearchable(slot.getByRole("combobox", { name: "Решение конфликта #7" }), "remote — принять Jira", "rem");
       fireEvent.change(slot.getByLabelText("Комментарий к конфликту #7"), { target: { value: "Беру Jira" } });
       fireEvent.click(slot.getByRole("button", { name: /Resolve conflict #7/ }));
       fireEvent.click(await slot.findByRole("button", { name: "Подтвердить" }));
@@ -2869,8 +2873,8 @@ describe("AKS Memory page", () => {
       fireEvent.click(within(bindAccountList).getByRole("option", { name: "jira-main" }));
       fireEvent.change(slot.getByLabelText("AKS проект для привязки"), { target: { value: "BAK" } });
       fireEvent.change(slot.getByLabelText("Внешний ключ для привязки"), { target: { value: "PROJ" } });
-      fireEvent.change(slot.getByLabelText("Направление привязки"), { target: { value: "both" } });
-      fireEvent.change(slot.getByLabelText("Политика импорта"), { target: { value: "backlog" } });
+      chooseSearchable(slot.getByRole("combobox", { name: "Направление привязки" }), "both", "bo");
+      chooseSearchable(slot.getByRole("combobox", { name: "Политика импорта" }), "backlog", "back");
       await vi.waitFor(() => expect((slot.getByRole("button", { name: "Привязать проект" }) as HTMLButtonElement).disabled).toBe(false));
       fireEvent.click(slot.getByRole("button", { name: "Привязать проект" }));
       await vi.waitFor(() => expect(trackerBind).toHaveBeenCalledWith({
@@ -3000,6 +3004,7 @@ it("previews module changes without profiles, shows dependency badges and suppor
   try {
     fireEvent.click(await slot.findByRole("tab", { name: "Модули" }));
     await slot.findByText("2 из 2 включено · MCP 1");
+    expect(slot.getByRole("heading", { name: "Знания" })).toBeTruthy();
     const scopeSelect = slot.getByRole("combobox", { name: "Область настроек" }) as HTMLInputElement;
     expect(scopeSelect.value).toBe("Глобальные настройки");
     fireEvent.focus(scopeSelect);
@@ -3105,12 +3110,19 @@ it("hides the Skills tab and content when the skills module is inactive and rest
     expect(slot.queryByRole("button", { name: "Синхронизировать источники" })).toBeNull();
     expect(slot.getByText("Состояние подключения")).toBeTruthy();
     const select = slot.getByRole("combobox", { name: "Перейти в раздел" });
-    expect(within(select).queryByRole("option", { name: "Skills" })).toBeNull();
+    fireEvent.focus(select);
+    const mobileList = document.getElementById(select.getAttribute("aria-controls")!)!;
+    expect(within(mobileList).queryByRole("option", { name: "Skills" })).toBeNull();
+    fireEvent.keyDown(select, { key: "Escape" });
 
     skillsActive = true;
     await slot.emitRealtime("dashboard-changed", null);
     await vi.waitFor(() => expect(slot.getByRole("tab", { name: /Skills/ })).toBeTruthy());
-    expect(within(slot.getByRole("combobox", { name: "Перейти в раздел" })).getByRole("option", { name: "Skills" })).toBeTruthy();
+    const mobileSelect = slot.getByRole("combobox", { name: "Перейти в раздел" });
+    fireEvent.focus(mobileSelect);
+    const mobileListAfter = document.getElementById(mobileSelect.getAttribute("aria-controls")!)!;
+    expect(within(mobileListAfter).getByRole("option", { name: "Skills" })).toBeTruthy();
+    fireEvent.keyDown(mobileSelect, { key: "Escape" });
 
     fireEvent.click(slot.getByRole("tab", { name: /Skills/ }));
     await slot.findByRole("button", { name: "Синхронизировать источники" });
@@ -3164,7 +3176,7 @@ it("switches tasks between list and kanban while keeping filters and empty state
     expect(slot.getAllByText("Other").length).toBeGreaterThan(0);
     expect(slot.getAllByText("Нет задач в этом статусе")).toHaveLength(3);
 
-    fireEvent.change(slot.getByLabelText("Фильтр по статусу"), { target: { value: "in_progress" } });
+    chooseSearchable(slot.getByRole("combobox", { name: "Фильтр по статусу" }), "в работе", "раб");
     await vi.waitFor(() => expect(slot.queryByText("First task")).toBeNull());
     expect(slot.getByText("Second task")).toBeTruthy();
     expect(slot.getAllByText("Нет задач в этом статусе")).toHaveLength(4);
@@ -3175,7 +3187,7 @@ it("switches tasks between list and kanban while keeping filters and empty state
     fireEvent.change(slot.getByPlaceholderText("Поиск по задачам"), { target: { value: "nothing" } });
     await slot.findByText("Задачи не найдены.");
     fireEvent.change(slot.getByPlaceholderText("Поиск по задачам"), { target: { value: "" } });
-    fireEvent.change(slot.getByLabelText("Фильтр по статусу"), { target: { value: "all" } });
+    chooseSearchable(slot.getByRole("combobox", { name: "Фильтр по статусу" }), "Все статусы");
     chooseSearchable(slot.getByRole("combobox", { name: "Фильтр по проекту" }), "Все проекты");
     fireEvent.click(slot.getByRole("button", { name: "Список" }));
     expect(listButton.getAttribute("aria-pressed")).toBe("true");
@@ -3251,9 +3263,9 @@ it("shows memory as a table with columns, filters, sorting and saved views", asy
     fireEvent.click(slot.getByRole("button", { name: "Сначала старые" }));
     expect(rowIds()).toEqual(["2", "1", "3"]);
 
-    fireEvent.change(slot.getByLabelText("Фильтр памяти по статусу"), { target: { value: "proposed" } });
+    chooseSearchable(slot.getByRole("combobox", { name: "Фильтр памяти по статусу" }), "предложена", "предл");
     expect(rowIds()).toEqual(["2"]);
-    fireEvent.change(slot.getByLabelText("Фильтр памяти по статусу"), { target: { value: "all" } });
+    chooseSearchable(slot.getByRole("combobox", { name: "Фильтр памяти по статусу" }), "Все статусы");
 
     const memoryProjectFilter = slot.getByRole("combobox", { name: "Фильтр памяти по проекту" });
     fireEvent.focus(memoryProjectFilter);
@@ -3285,7 +3297,7 @@ it("shows memory as a table with columns, filters, sorting and saved views", asy
     expect(headers()).toContain("Проект");
 
     promptSpy.mockReturnValueOnce("Активные Demo");
-    fireEvent.change(slot.getByLabelText("Фильтр памяти по статусу"), { target: { value: "active" } });
+    chooseSearchable(slot.getByRole("combobox", { name: "Фильтр памяти по статусу" }), "активна", "актив");
     chooseSearchable(slot.getByRole("combobox", { name: "Фильтр памяти по проекту" }), "Demo", "dem");
     fireEvent.click(slot.getByLabelText("Проект"));
     fireEvent.click(slot.getByLabelText("Тип"));
@@ -3303,7 +3315,7 @@ it("shows memory as a table with columns, filters, sorting and saved views", asy
       hiddenColumns: expect.arrayContaining(["project", "type"]),
     });
 
-    fireEvent.change(slot.getByLabelText("Фильтр памяти по статусу"), { target: { value: "all" } });
+    chooseSearchable(slot.getByRole("combobox", { name: "Фильтр памяти по статусу" }), "Все статусы");
     chooseSearchable(slot.getByRole("combobox", { name: "Фильтр памяти по проекту" }), "Все проекты");
     fireEvent.click(slot.getByLabelText("Проект"));
     fireEvent.click(slot.getByLabelText("Тип"));
@@ -3311,7 +3323,7 @@ it("shows memory as a table with columns, filters, sorting and saved views", asy
     expect(headers()).toEqual(["ID", "Запись", "Проект", "Тип", "Статус", "Область", "Обновлено"]);
 
     fireEvent.click(slot.getByRole("button", { name: "Активные Demo" }));
-    expect((slot.getByLabelText("Фильтр памяти по статусу") as HTMLSelectElement).value).toBe("active");
+    expect((slot.getByRole("combobox", { name: "Фильтр памяти по статусу" }) as HTMLInputElement).value).toBe("активна");
     expect((slot.getByRole("combobox", { name: "Фильтр памяти по проекту" }) as HTMLInputElement).value).toBe("Demo");
     expect((slot.getByRole("combobox", { name: "Фильтр памяти по типу" }) as HTMLInputElement).value).toBe("Все типы");
     expect(slot.getByRole("button", { name: "Сначала старые" })).toBeTruthy();
@@ -3327,6 +3339,65 @@ it("shows memory as a table with columns, filters, sorting and saved views", asy
     expect(JSON.parse(window.localStorage.getItem("aks-memory-views-v1") ?? "[]")).toEqual([]);
   } finally {
     promptSpy.mockRestore();
+    window.localStorage.clear();
+    slot.lifecycle.unmount();
+  }
+});
+
+it("renders approved v2 proposal blocks, task sorting, memory tabs and grouping and prompts sorting", async () => {
+  window.localStorage.clear();
+  const loaded = await loadPluginApp(() => import("../app"));
+  const base = dashboard();
+  const memories = [
+    { ...base.memories[0]!, id: 1, title: "Active memory", status: "active", type: "fact", projectId: "p_demo", projectName: "Demo" },
+    { ...base.memories[0]!, id: 2, title: "Proposed memory", status: "proposed", type: "decision", projectId: "p_demo", projectName: "Demo" },
+    { ...base.memories[0]!, id: 3, title: "Disputed memory", status: "disputed", type: "rule", projectId: "p_other", projectName: "Other" },
+  ];
+  const tasks = [
+    { ...base.tasks[0]!, id: "DEM-1", description: "Older task", status: "done", score: 9, createdAt: 1000, updatedAt: 2000 },
+    { ...base.tasks[0]!, id: "DEM-2", description: "Newer task", status: "in_progress", score: null, createdAt: 3000, updatedAt: 4000 },
+  ];
+  const slot = renderSlot(loaded.navPanels[0]!, { subPath: "" }, {
+    rpc: { dashboard: () => dashboard({ memories, tasks }) },
+    context: { projectId: null, threadId: null },
+    realtimeConnectionState: "connected",
+  });
+  try {
+    await slot.findByText("AKS Memory");
+    expect(slot.getByText("Польза от памяти")).toBeTruthy();
+    expect(slot.getByText("Требует решения")).toBeTruthy();
+    expect(slot.getAllByText("предложение").length).toBeGreaterThanOrEqual(2);
+    fireEvent.click(slot.getByRole("button", { name: "30 дней" }));
+    expect(slot.getByRole("button", { name: "30 дней" }).getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(slot.getByRole("tab", { name: /Задачи/ }));
+    await slot.findByText("Older task");
+    expect(slot.getByText("Возраст")).toBeTruthy();
+    chooseSearchable(slot.getByRole("combobox", { name: "Сортировка задач" }), "Сначала старые", "стар");
+    const rows = Array.from(slot.container.querySelectorAll("li")).map((item) => item.textContent ?? "");
+    expect(rows.findIndex((text) => text.includes("Older task"))).toBeLessThan(rows.findIndex((text) => text.includes("Newer task")));
+
+    fireEvent.click(slot.getByRole("tab", { name: /Память/ }));
+    await slot.findByText("Active memory");
+    expect(slot.getByRole("tab", { name: "Все записи" })).toBeTruthy();
+    fireEvent.click(slot.getByRole("tab", { name: "Предложения" }));
+    expect(slot.getByText("Proposed memory")).toBeTruthy();
+    expect(slot.queryByText("Active memory")).toBeNull();
+    fireEvent.click(slot.getByRole("tab", { name: "Все записи" }));
+    chooseSearchable(slot.getByRole("combobox", { name: "Группировка памяти" }), "По типу", "тип");
+    expect(slot.getByText("fact · 1")).toBeTruthy();
+    expect(slot.getByText("decision · 1")).toBeTruthy();
+
+    fireEvent.click(slot.getByRole("tab", { name: /Промпты/ }));
+    await slot.findByText("Fix the build");
+    expect(slot.getByRole("combobox", { name: "Сортировка промптов" })).toBeTruthy();
+
+    fireEvent.click(slot.getByRole("tab", { name: /Контекст/ }));
+    await slot.findByText("Динамика и стоимость");
+    fireEvent.click(slot.getByRole("tab", { name: /Настройки/ }));
+    await slot.findByText("Что ещё можно вынести в настройки");
+    expect(slot.getByText("Профили модулей")).toBeTruthy();
+  } finally {
     window.localStorage.clear();
     slot.lifecycle.unmount();
   }

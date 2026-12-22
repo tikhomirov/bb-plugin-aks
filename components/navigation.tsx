@@ -1,5 +1,6 @@
 import { useEffect, useMemo } from "react";
 import { Icon } from "@/components/ui/icon";
+import { SearchableSelect } from "./searchable-select";
 import { cn } from "@/lib/utils";
 
 export type TabId =
@@ -81,17 +82,19 @@ export function Navigation({ tab, setTab, badgeFor, hiddenTabs = [] }: {
 
   return (
     <nav className="min-w-0 @[840px]/aks:border-r @[840px]/aks:border-border @[840px]/aks:pr-3" aria-label="Разделы AKS">
-      <select aria-label="Перейти в раздел" className="w-full rounded-lg border border-border bg-card p-2 text-sm @[840px]/aks:hidden"
-        value={currentTab} onChange={(event) => {
-          const next = TABS.find(({ id }) => id === event.target.value);
-          if (next && visibleIds.includes(next.id)) setTab(next.id);
-        }}>
-        {visibleGroups.map(({ label, ids }) => (
-          <optgroup key={label} label={label}>
-            {ids.map(id => <option key={id} value={id}>{tabMeta(id).label}</option>)}
-          </optgroup>
-        ))}
-      </select>
+      <div className="@[840px]/aks:hidden">
+        <SearchableSelect
+          ariaLabel="Перейти в раздел"
+          value={currentTab}
+          onChange={(value) => {
+            const next = TABS.find(({ id }) => id === value);
+            if (next && visibleIds.includes(next.id)) setTab(next.id);
+          }}
+          placeholder="Поиск раздела"
+          className="w-full"
+          options={visibleIds.map((id) => ({ value: id, label: tabMeta(id).label }))}
+        />
+      </div>
       <aside className="hidden @[840px]/aks:block h-fit @[840px]/aks:sticky @[840px]/aks:top-4">
         {visibleGroups.map((group) => (
           <div key={group.label} className="mb-4 last:mb-0">

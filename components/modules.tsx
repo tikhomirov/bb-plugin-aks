@@ -7,6 +7,21 @@ import { Button } from "./ui/button";
 import { SearchableSelect } from "./searchable-select";
 
 const sources: Record<string, string> = { legacy: "По умолчанию", global: "Глобально", project: "Проект" };
+const MODULE_GROUPS: Record<string, string> = {
+  memory: "Знания",
+  skills: "Знания",
+  context: "Статистика",
+  history: "Статистика",
+  tasks: "Разработка",
+  quality: "Разработка",
+  models: "Разработка",
+  orchestrator: "Разработка",
+  strategy: "Разработка",
+  cycles: "Разработка",
+  analytics: "Статистика",
+  integrations: "Настройки",
+};
+const MODULE_GROUP_ORDER = ["Знания", "Разработка", "Статистика", "Настройки", "Прочее"];
 
 export function ModulesTab({ projects, onChanged }: { projects: DashboardData["projects"]; onChanged?: () => void }) {
   const [project, select] = useState("");
@@ -65,6 +80,12 @@ function Profile({ project, onChanged }: { project?: string; onChanged?: () => v
   const visible = entries.filter(([id, state]) => draft || [state.name, id, state.description]
     .join(" ").toLowerCase().includes(query.trim().toLowerCase()));
   const active = entries.filter(([, item]) => item.active).length;
+  const grouped = MODULE_GROUP_ORDER
+    .map((label) => ({
+      label,
+      items: visible.filter(([id]) => (MODULE_GROUPS[id] ?? "Прочее") === label),
+    }))
+    .filter((group) => group.items.length > 0);
   return <div className="space-y-4 text-sm" aria-busy={busy}>
     {error && <p role="alert" className="text-destructive">{error}</p>}
     {!view && !error && <p>Загрузка модулей…</p>}
@@ -98,8 +119,12 @@ function Profile({ project, onChanged }: { project?: string; onChanged?: () => v
       {!visible.length && <div role="status" className="py-4 text-center text-muted-foreground">
         Ничего не найдено <Button variant="link" onClick={() => search("")}>Очистить поиск</Button>
       </div>}
-      <div className="divide-y divide-border">
-        {visible.map(([id, state]) => (
+      <div className="space-y-4">
+        {grouped.map((group) => (
+          <section key={group.label} aria-label={`Группа модулей ${group.label}`}>
+            <h4 className="pb-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{group.label}</h4>
+            <div className="divide-y divide-border">
+        {group.items.map(([id, state]) => (
           <div key={id} className="flex items-start gap-3 py-3">
             <details className="min-w-0 flex-1">
               <summary className="group flex cursor-pointer list-none items-start gap-2 rounded-md focus-visible:ring-2 focus-visible:ring-ring">
@@ -139,7 +164,16 @@ function Profile({ project, onChanged }: { project?: string; onChanged?: () => v
             </button>
           </div>
         ))}
+            </div>
+          </section>
+        ))}
       </div>
+      <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+        <span className="inline-flex items-center rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400" title="Предложение: такой функции пока нет в плагине">
+          предложение
+        </span>
+        Отключённые разделы могли бы оставаться в меню с замком и объяснением вместо скрытия — это нужно согласовать отдельно.
+      </p>
     </>}
   </div>;
 }
