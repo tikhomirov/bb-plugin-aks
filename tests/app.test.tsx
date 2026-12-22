@@ -1732,7 +1732,11 @@ describe("AKS Memory page", () => {
       const trigger = popupSlot.getByText(label).parentElement!;
       expect(trigger.className).toContain("cursor-default");
       fireEvent.mouseEnter(trigger);
-      expect(popupSlot.getByRole("tooltip").textContent).toBe(tooltip);
+      const tooltipNode = popupSlot.getByRole("tooltip");
+      expect(tooltipNode.textContent).toBe(tooltip);
+      // Portaled to the document so popup/panel overflow cannot clip it.
+      expect(trigger.contains(tooltipNode)).toBe(false);
+      expect(tooltipNode.parentElement).toBe(document.body);
       fireEvent.mouseLeave(trigger);
       expect(popupSlot.queryByRole("tooltip")).toBeNull();
     }

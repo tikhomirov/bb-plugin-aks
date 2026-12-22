@@ -221,8 +221,53 @@ function HoverTip({
 }) {
   const [open, setOpen] = useState(false);
   const id = useId();
+  const anchorRef = useRef<HTMLSpanElement | null>(null);
+  const tipRef = useRef<HTMLSpanElement | null>(null);
+  const [style, setStyle] = useState<CSSProperties | null>(null);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setStyle(null);
+      return;
+    }
+    const update = () => {
+      const anchor = anchorRef.current;
+      const tip = tipRef.current;
+      if (!anchor || !tip) return;
+      const anchorRect = anchor.getBoundingClientRect();
+      const tipRect = tip.getBoundingClientRect();
+      const viewportWidth = window.innerWidth || document.documentElement.clientWidth;
+      const viewportHeight = window.innerHeight || document.documentElement.clientHeight;
+      const gap = 6;
+      const margin = 8;
+      // A portal tooltip is not clipped by the popup or panel it belongs to,
+      // so keep it inside the viewport instead of the trigger's container.
+      const fitsBelow = anchorRect.bottom + gap + tipRect.height <= viewportHeight - margin;
+      const top = fitsBelow
+        ? anchorRect.bottom + gap
+        : Math.max(margin, anchorRect.top - gap - tipRect.height);
+      const left = Math.min(
+        Math.max(margin, anchorRect.left),
+        Math.max(margin, viewportWidth - tipRect.width - margin),
+      );
+      setStyle({ position: "fixed", top, left, zIndex: 80 });
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
+    if (anchorRef.current && resizeObserver) resizeObserver.observe(anchorRef.current);
+    if (tipRef.current && resizeObserver) resizeObserver.observe(tipRef.current);
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+      resizeObserver?.disconnect();
+    };
+  }, [open]);
+
   return (
     <span
+      ref={anchorRef}
       className={cn("relative inline-flex cursor-default", className)}
       {...(focusable ? { tabIndex: 0 } : {})}
       aria-describedby={open ? id : undefined}
@@ -235,15 +280,20 @@ function HoverTip({
       }}
     >
       {children}
-      {open ? (
-        <span
-          role="tooltip"
-          id={id}
-          className="pointer-events-none absolute left-0 top-full z-50 mt-1.5 w-max max-w-72 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-normal leading-snug text-foreground shadow-md"
-        >
-          {label}
-        </span>
-      ) : null}
+      {open
+        ? createPortal(
+            <span
+              ref={tipRef}
+              role="tooltip"
+              id={id}
+              style={style ?? { position: "fixed", visibility: "hidden" }}
+              className="pointer-events-none z-50 block w-max max-w-72 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-normal leading-snug text-foreground shadow-md"
+            >
+              {label}
+            </span>,
+            document.body,
+          )
+        : null}
     </span>
   );
 }
