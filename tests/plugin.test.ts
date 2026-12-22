@@ -30,8 +30,10 @@ async function setup(options: {
   environmentPaths?: Record<string, string>;
   threadMetadata?: Record<string, Record<string, unknown>>;
   providers?: unknown[];
+  failPluginMetadata?: (args: { threadId: string }) => Error | null;
   threads?: {
     get?: (args: any) => unknown;
+    getPluginMetadata?: (args: any) => unknown;
     list?: (args: any) => unknown;
     wait?: (args: any) => unknown;
     output?: (args: any) => unknown;
@@ -153,9 +155,12 @@ async function setup(options: {
             parentThreadId: null,
           };
         },
-        getPluginMetadata: async ({ threadId }: { threadId: string }) => ({
-          ...(threadMetadata.get(threadId) ?? {}),
-        }),
+        getPluginMetadata: async ({ threadId }: { threadId: string }) => {
+          const failure = options.failPluginMetadata?.({ threadId });
+          if (failure) throw failure;
+          if (options.threads?.getPluginMetadata) return options.threads.getPluginMetadata({ threadId });
+          return { ...(threadMetadata.get(threadId) ?? {}) };
+        },
         updatePluginMetadata: async ({
           threadId,
           set,
@@ -2696,6 +2701,11 @@ describe("AKS modes, roles and BB thread orchestration", () => {
           status: "idle",
           parentThreadId: null,
         }),
+        experimental_headState: async ({ threadId }: { threadId: string }) => ({
+          sessionOptions: threadId === "thr_pending_oc"
+            ? [{ id: "mode", type: "select", label: "Mode", value: "plan", pendingValue: null, values: [] }]
+            : [],
+        }),
       },
     });
     expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
@@ -2743,14 +2753,14 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(1);
   });
 
-  it("requires /plan for read-only worker roles on OpenCode dispatch without changing session options", async () => {
+  it("requires /plan for read-only worker roles on a plan-command provider without changing session options", async () => {
     const ctx = await setup({
       threads: {
         get: async ({ threadId }: { threadId: string }) => ({
           id: threadId,
           projectId: "proj_plan_guard",
           environmentId: null,
-          providerId: "acp-opencode",
+          providerId: "claude",
           title: `Thread ${threadId}`,
           status: "idle",
           parentThreadId: null,
@@ -2768,7 +2778,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       initiator: "user",
       input: { text: "привет", blocks },
       project: { id: "proj_plan_guard", kind: "standard", name: "Guard", gitRemoteUrl: null },
-      thread: { id: "thr_plan_guard", projectId: "proj_plan_guard", providerId: "acp-opencode" },
+      thread: { id: "thr_plan_guard", projectId: "proj_plan_guard", providerId: "claude" },
     } as never) as Promise<Record<string, any>>;
     const planBlocks = [{
       type: "text",
@@ -2787,6 +2797,152 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(String(rejected.message)).toMatch(/\/plan/i);
     expect(await dispatch(planBlocks)).toEqual({ action: "proceed" });
     expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
+  });
+
+  it("fails closed when stale aksReadOnlyMode disagrees with the actual provider or Plan session", async () => {
+    const planHead = {
+      sessionOptions: [{ id: "mode", type: "select", label: "Mode", value: "plan", pendingValue: null, values: [] }],
+    };
+    const buildHead = {
+      sessionOptions: [{ id: "mode", type: "select", label: "Mode", value: "build", pendingValue: null, values: [] }],
+    };
+    const ctx = await setup({
+      providers: [
+        {
+          id: "acp-opencode",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "full"] },
+          composerActions: [],
+        },
+        {
+          id: "claude",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "full"] },
+          composerActions: [{ kind: "plan", command: { trigger: "/", name: "plan", trailingText: " " } }],
+        },
+      ],
+      threadMetadata: {
+        thr_oc_build: {
+          aksMode: "worker",
+          aksRole: "verifier",
+          aksTaskId: "V-1",
+          aksReadOnlyMode: "opencode-session",
+        },
+        thr_oc_plan: {
+          aksMode: "worker",
+          aksRole: "verifier",
+          aksTaskId: "V-2",
+          aksReadOnlyMode: "opencode-session",
+        },
+        thr_oc_stale_plan: {
+          aksMode: "worker",
+          aksRole: "planner",
+          aksReadOnlyMode: "plan-command",
+        },
+      },
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => ({
+          id: threadId,
+          projectId: "proj_stale_ro",
+          environmentId: null,
+          providerId: threadId === "thr_plan_command" ? "claude" : "acp-opencode",
+          title: `Thread ${threadId}`,
+          status: "idle",
+          parentThreadId: null,
+        }),
+        experimental_headState: async ({ threadId }: { threadId: string }) => (
+          threadId === "thr_oc_plan" ? planHead : buildHead
+        ),
+      },
+    });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
+    expect(hook).toBeTruthy();
+    const planBlocks = [{
+      type: "text",
+      text: "/plan привет",
+      mentions: [{
+        start: 0, end: 5,
+        resource: {
+          kind: "command", trigger: "/", name: "plan", source: "command",
+          origin: "builtin", label: "plan", argumentHint: null,
+        },
+      }],
+    }];
+    const providerFor = (threadId: string) => threadId === "thr_plan_command" ? "claude" : "acp-opencode";
+    const dispatch = (threadId: string, blocks: unknown[]) => hook!({
+      initiator: "user",
+      input: { text: "привет", blocks },
+      project: { id: "proj_stale_ro", kind: "standard", name: "Stale ReadOnly", gitRemoteUrl: null },
+      thread: { id: threadId, projectId: "proj_stale_ro", providerId: providerFor(threadId) },
+    } as never) as Promise<Record<string, any>>;
+
+    // A read-only verifier whose OpenCode session moved from Plan to Build
+    // must not proceed on stale opencode-session metadata, even with /plan.
+    for (const blocks of [[], planBlocks]) {
+      const rejected = await dispatch("thr_oc_build", blocks);
+      expect(rejected.action).toBe("reject");
+      expect(String(rejected.message)).toMatch(/read-only|plan/i);
+    }
+    // No automatic Plan switch or reset of the user's session choice.
+    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
+
+    // An explicitly selected Plan session stays untouched and needs no /plan.
+    expect(await dispatch("thr_oc_plan", [])).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.get("thr_oc_plan")).toMatchObject({
+      aksRole: "verifier",
+      aksReadOnlyMode: "opencode-session",
+    });
+    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
+
+    // Stale plan-command metadata cannot override the actual OpenCode session.
+    const staleOpenCode = await dispatch("thr_oc_stale_plan", planBlocks);
+    expect(staleOpenCode.action).toBe("reject");
+    expect(ctx.threadMetadata.get("thr_oc_stale_plan")?.aksReadOnlyMode).toBe("opencode-session");
+
+    // Stale opencode-session metadata cannot bypass /plan on a plan-command provider.
+    ctx.setThreadMode("thr_plan_command", "worker", {
+      aksRole: "verifier",
+      aksReadOnlyMode: "opencode-session",
+    });
+    const missingPlan = await dispatch("thr_plan_command", []);
+    expect(missingPlan.action).toBe("reject");
+    expect(String(missingPlan.message)).toMatch(/\/plan/i);
+    expect(ctx.threadMetadata.get("thr_plan_command")?.aksReadOnlyMode).toBe("plan-command");
+    expect(await dispatch("thr_plan_command", planBlocks)).toEqual({ action: "proceed" });
+    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
+  });
+
+  it("fails closed when plugin metadata cannot be read for worker guards and dispatch", async () => {
+    const ctx = await setup({
+      threadMetadata: { thr_meta_orchestrator: { aksMode: "orchestrator" } },
+      failPluginMetadata: ({ threadId }) => (
+        threadId === "thr_meta_worker"
+          ? new Error("plugin metadata backend unavailable")
+          : null
+      ),
+    });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    const context = { projectId: "proj_default", threadId: "thr_meta_orchestrator" };
+    for (const [toolName, input, sdkMethod] of [
+      ["aks_worker_send", { threadId: "thr_meta_worker", message: "hello" }, "threads.send"],
+      ["aks_worker_wait", { threadId: "thr_meta_worker", timeoutMs: 10 }, "threads.wait"],
+      ["aks_worker_output", { threadId: "thr_meta_worker" }, "threads.output"],
+    ] as const) {
+      await expect(ctx.harness.behavior.callAgentTool(toolName, input, context))
+        .rejects.toThrow(/plugin metadata backend unavailable/i);
+      expect(ctx.harness.inspection.sdk.callsTo(sdkMethod)).toHaveLength(0);
+    }
+    const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
+    expect(hook).toBeTruthy();
+    const decision = await hook!({
+      initiator: "user",
+      input: { text: "привет", blocks: [] },
+      project: { id: "proj_default", kind: "standard", name: "Default", gitRemoteUrl: null },
+      thread: { id: "thr_meta_worker", projectId: "proj_default", providerId: "claude" },
+    } as never) as Record<string, any>;
+    expect(decision.action).toBe("reject");
+    expect(String(decision.message)).toMatch(/plugin metadata backend unavailable/i);
   });
 
   it("binds pending mode only through a trusted plugin submission, never FIFO by creation time", async () => {
@@ -4304,6 +4460,9 @@ describe("AKS task scope metadata regression", () => {
           title: `Thread ${threadId}`,
           status: "idle",
           parentThreadId: null,
+        }),
+        experimental_headState: async () => ({
+          sessionOptions: [{ id: "mode", type: "select", label: "Mode", value: "plan", pendingValue: null, values: [] }],
         }),
       },
     });

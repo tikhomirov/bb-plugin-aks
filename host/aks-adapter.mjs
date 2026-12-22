@@ -2655,13 +2655,14 @@ try {
     const { args, project, preview } = request.input ?? {};
     if (request.role || !Array.isArray(args) || args.some(arg => typeof arg !== 'string')) throw new Error('Invalid module request');
     const p = paths({ home: request.home || undefined });
-    const skillsBefore = moduleStatus(p, undefined).modules.skills?.active === true;
     result = configureModules(p, args, {
       ...(project === undefined ? { global: true } : { project }), 'dry-run': preview === true,
     });
-    if (args.length > 0 && preview !== true) {
-      const skillsAfter = moduleStatus(p, undefined).modules.skills?.active === true;
-      if (skillsBefore !== skillsAfter) applySkillsModuleState(p, { home: userHomeFor(request) });
+    // Config is persisted before lifecycle application. Always reconcile
+    // managed skill links after a global change: an earlier attempt may have
+    // saved the config and then failed, leaving equal before/after states.
+    if (args.length > 0 && preview !== true && project === undefined) {
+      applySkillsModuleState(p, { home: userHomeFor(request) });
     }
   } else if (request.operation === 'status') {
     result = { apiVersion: store.version };

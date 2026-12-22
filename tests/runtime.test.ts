@@ -278,6 +278,74 @@ it("Skills module toggle detaches and restores managed agent links in the bundle
   expect(await readFile(row!.path, "utf8")).toContain("Keep the skill file");
 });
 
+it("re-applies managed skill links after a failed module lifecycle step on repeated disable and enable", async () => {
+  const config = await fixture();
+  const userHome = await mkdtemp(join(tmpdir(), "aks-runtime-lifecycle-retry-home-"));
+  dirs.push(userHome);
+  const opencodeSkills = join(userHome, ".config", "opencode", "skills");
+  await mkdir(opencodeSkills, { recursive: true });
+  const base = { serverId: "server", externalProjectId: "lifecycle-retry", projectName: "Retry", threadId: "thr-retry" };
+  const call = (operation: string, input: Record<string, unknown> = {}) => runKnowledge(config, { ...base, operation, input });
+  await call("skills_draft", {
+    name: "retry-skill",
+    description: "Use when verifying repeated module lifecycle application after failures",
+    body: "1. Keep the skill row.\n2. Retry the failed lifecycle transition.",
+  });
+  await call("skills_transition", { name: "retry-skill", action: "promote" });
+  const db = new DatabaseSync(join(config.home, "data", "aks.db"), { readOnly: true });
+  const row = db.prepare("SELECT path FROM skills WHERE name = ?").get("retry-skill") as { path: string } | undefined;
+  db.close();
+  expect(row?.path).toBeTruthy();
+  const source = dirname(row!.path);
+  const link = join(opencodeSkills, "retry-skill");
+  await symlink(source, link, "dir");
+
+  // Config is written before the lifecycle step; a filesystem failure leaves
+  // the managed symlink behind while the module is already disabled.
+  await chmod(opencodeSkills, 0o500);
+  try {
+    await expect(call("modules", {
+      args: ["disable", "skills"],
+      preview: false,
+      bbHome: userHome,
+    })).rejects.toThrow();
+  } finally {
+    await chmod(opencodeSkills, 0o700);
+  }
+  expect((await lstat(link)).isSymbolicLink()).toBe(true);
+
+  // Repeating the same disable must still run the lifecycle and detach links.
+  const disabled = await call("modules", {
+    args: ["disable", "skills"],
+    preview: false,
+    bbHome: userHome,
+  }) as Record<string, any>;
+  expect(disabled.modules.skills.active).toBe(false);
+  await expect(lstat(link)).rejects.toMatchObject({ code: "ENOENT" });
+
+  // The same retry guarantee applies when enabling fails to create links.
+  await chmod(opencodeSkills, 0o500);
+  try {
+    await expect(call("modules", {
+      args: ["enable", "skills"],
+      preview: false,
+      bbHome: userHome,
+    })).rejects.toThrow();
+  } finally {
+    await chmod(opencodeSkills, 0o700);
+  }
+  await expect(lstat(link)).rejects.toMatchObject({ code: "ENOENT" });
+  const enabled = await call("modules", {
+    args: ["enable", "skills"],
+    preview: false,
+    bbHome: userHome,
+  }) as Record<string, any>;
+  expect(enabled.modules.skills.active).toBe(true);
+  expect((await lstat(link)).isSymbolicLink()).toBe(true);
+  expect(resolve(opencodeSkills, await readlink(link))).toBe(resolve(source));
+  expect(await readFile(row!.path, "utf8")).toContain("Retry the failed lifecycle transition");
+});
+
 it("checks bound project profiles on global skill reads", async () => {
   const config = await fixture();
   const context = { serverId: "bb", externalProjectId: "demo", projectName: "Demo" };

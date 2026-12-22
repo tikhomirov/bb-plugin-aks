@@ -2170,10 +2170,18 @@ export default async function plugin(bb: BbPluginApi) {
     return typeof callId === "string" && callId.trim() ? callId.trim() : randomUUID();
   }
 
+  async function readThreadMetadataStrict(threadId: string): Promise<Record<string, unknown>> {
+    const meta = await bb.sdk.threads.getPluginMetadata({ threadId }) as unknown;
+    if (meta === null || meta === undefined) return {};
+    if (typeof meta !== "object" || Array.isArray(meta)) {
+      throw new Error(`AKS plugin metadata for thread ${threadId} is invalid`);
+    }
+    return meta as Record<string, unknown>;
+  }
+
   async function readThreadMetadata(threadId: string): Promise<Record<string, unknown>> {
     try {
-      const meta = await bb.sdk.threads.getPluginMetadata({ threadId }) as unknown;
-      return meta && typeof meta === "object" && !Array.isArray(meta) ? meta as Record<string, unknown> : {};
+      return await readThreadMetadataStrict(threadId);
     } catch {
       return {};
     }
@@ -2590,7 +2598,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function assertWorkerSpawnAttemptReady(threadId: string): Promise<void> {
-    const meta = await readThreadMetadata(threadId);
+    const meta = await readThreadMetadataStrict(threadId);
     const key = typeof meta.aksSpawnAttemptKey === "string" && meta.aksSpawnAttemptKey.trim()
       ? meta.aksSpawnAttemptKey.trim()
       : "";
@@ -2711,8 +2719,27 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  async function isProviderPlanMode(threadId: string): Promise<boolean> {
+    const threads = bb.sdk.threads as unknown as {
+      experimental_headState?: (args: { threadId: string }) => Promise<unknown>;
+    };
+    if (typeof threads.experimental_headState !== "function") return false;
+    try {
+      const head = asRecord(await threads.experimental_headState({ threadId }));
+      const options = Array.isArray(head.sessionOptions) ? head.sessionOptions : [];
+      const modeOption = options
+        .map((entry) => asRecord(entry))
+        .find((entry) => entry.id === "mode");
+      if (!modeOption) return false;
+      return modeOption.value === "plan" || modeOption.pendingValue === "plan";
+    } catch (error) {
+      bb.log.warn(`AKS could not read provider plan mode for thread ${threadId}: ${messageOf(error)}`);
+      return false;
+    }
+  }
+
   async function currentThreadState(threadId: string): Promise<ThreadModeState> {
-    return parseThreadMetadata(await readThreadMetadata(threadId));
+    return parseThreadMetadata(await readThreadMetadataStrict(threadId));
   }
 
   async function ensureToolAllowed(toolName: string, ctx: { threadId: string }): Promise<ThreadModeState> {
@@ -6083,6 +6110,7 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     async execute(input, ctx) {
       await ensureToolAllowed("aks_worker_send", ctx);
+      await assertWorkerSpawnAttemptReady(input.threadId);
       const result = asRecord(await bb.sdk.threads.send({
         threadId: input.threadId,
         input: [{ type: "text", text: input.message, mentions: [] }],
@@ -6297,7 +6325,7 @@ export default async function plugin(bb: BbPluginApi) {
           message: `AKS project mismatch: context project ${context.project.id} does not match thread project ${context.thread.projectId}.`,
         };
       }
-      let meta = await readThreadMetadata(threadId);
+      let meta = await readThreadMetadataStrict(threadId);
       let state = parseThreadMetadata(meta);
 
       const spawnAttemptKey = typeof meta.aksSpawnAttemptKey === "string" && meta.aksSpawnAttemptKey.trim()
@@ -6353,7 +6381,7 @@ export default async function plugin(bb: BbPluginApi) {
             set: { aksMode: "orchestrator" },
             ...(remove.length ? { remove } : {}),
           });
-          meta = await readThreadMetadata(threadId);
+          meta = await readThreadMetadataStrict(threadId);
           state = parseThreadMetadata(meta);
           safeRealtimePublish("aks-thread-state", {
             threadId,
@@ -6400,7 +6428,7 @@ export default async function plugin(bb: BbPluginApi) {
               if (readOnlyMode) set.aksReadOnlyMode = readOnlyMode;
               else remove.push("aksReadOnlyMode");
               await updateThreadMetadata(threadId, { set, ...(remove.length ? { remove } : {}) });
-              meta = await readThreadMetadata(threadId);
+              meta = await readThreadMetadataStrict(threadId);
               state = parseThreadMetadata(meta);
               safeRealtimePublish("aks-thread-state", {
                 threadId,
@@ -6414,19 +6442,38 @@ export default async function plugin(bb: BbPluginApi) {
       }
 
       const activePolicy = policyForState(state);
-      if (!activePolicy.readOnlyCode && meta.aksReadOnlyMode !== undefined) {
-        await updateThreadMetadata(threadId, { remove: ["aksReadOnlyMode"] });
-        meta = await readThreadMetadata(threadId);
+      if (!activePolicy.readOnlyCode) {
+        if (meta.aksReadOnlyMode !== undefined) {
+          await updateThreadMetadata(threadId, { remove: ["aksReadOnlyMode"] });
+          meta = await readThreadMetadataStrict(threadId);
+          state = parseThreadMetadata(meta);
+        }
+        return { action: "proceed" };
+      }
+      const roleLabel = state.mode === "worker" ? `worker role ${state.role}` : state.mode;
+      const providerId = (typeof context.requestedExecution?.providerId === "string" && context.requestedExecution.providerId.trim())
+        || (typeof context.thread?.providerId === "string" && context.thread.providerId.trim())
+        || await threadProviderId(threadId);
+      const providerInfo = await providerInfoFor(providerId);
+      const actualReadOnlyMode = readOnlyModeForProvider(providerId, providerInfo);
+      if (!actualReadOnlyMode) throw readOnlyProviderUnsupportedError(roleLabel, providerId);
+      if (meta.aksReadOnlyMode !== actualReadOnlyMode) {
+        await updateThreadMetadata(threadId, { set: { aksReadOnlyMode: actualReadOnlyMode } });
+        meta = await readThreadMetadataStrict(threadId);
         state = parseThreadMetadata(meta);
       }
-      if (activePolicy.readOnlyCode && meta.aksReadOnlyMode !== "opencode-session") {
-        const roleLabel = state.mode === "worker" ? `worker role ${state.role}` : state.mode;
+      if (actualReadOnlyMode === "plan-command") {
         if (!hasPlanCommandMention(blocks)) {
           return {
             action: "reject",
             message: `AKS ${roleLabel} is read-only. Start the message with /plan (the composer adds it automatically) or switch to a write-capable worker role or off.`,
           };
         }
+      } else if (!(await isProviderPlanMode(threadId))) {
+        return {
+          action: "reject",
+          message: `AKS ${roleLabel} is read-only. Plan mode is off in the current provider session — enable Plan in BB or switch to a write-capable worker role or off.`,
+        };
       }
       return { action: "proceed" };
     } catch (error) {
