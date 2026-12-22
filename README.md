@@ -56,7 +56,7 @@ You should see the CSV decision in the second result. Repeat the recall with the
 
 ## Version boundary
 
-The vendored AKS core in this plugin is `tikhomirov/aks@4870bdc8b02fccefc8a5ebea109b599fe54bd6c4` (see `source` in `vendor/aks-core.json`); BB exposes only Jira tracker sync. GitHub Issues and Confluence sync are standalone AKS CLI features and are not included in the BB plugin.
+The vendored AKS core in this plugin is `tikhomirov/aks@30ecd3ea96d8b8c54bbc0114b2096f6638947da4` (see `source` in `vendor/aks-core.json`); BB exposes only Jira tracker sync. GitHub Issues and Confluence sync are standalone AKS CLI features and are not included in the BB plugin.
 
 | Mode | Purpose |
 | --- | --- |
