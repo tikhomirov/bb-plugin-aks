@@ -1,13 +1,11 @@
 import { AKSApp } from "./components/panel";
 import { mountNativeProjectSettings } from "./components/native-project-settings";
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties, ReactNode, RefObject } from "react";
-import { createPortal } from "react-dom";
+import { useCallback, useEffect, useState } from "react";
+import type { ReactNode } from "react";
 import { forceCenter, forceCollide, forceLink, forceManyBody, forceSimulation, forceX, forceY } from "d3-force";
 import {
   definePluginApp,
-  experimental_FileLink as FileLink,
-  experimental_ProviderModelPicker as ProviderModelPicker,
+  experimental_showErrorToast,
   experimental_ThreadTitleText as ThreadTitleText,
   experimental_threadDisplayTitle as threadDisplayTitle,
   experimental_useThread as useThread,
@@ -21,10 +19,8 @@ import type {
   DashboardData,
   GraphData,
   ModuleStatus,
-  PendingThreadModeState,
   PlanningState,
   PluginSettingsValues,
-  ProjectState,
   rpcContract,
   SemanticStatus,
   ThreadState,
@@ -33,13 +29,26 @@ import type {
   TrackerStatusData,
 } from "./server";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
+import { COARSE_POINTER_PROMPT_ACTION_BUTTON_CLASS } from "@/components/ui/coarse-pointer-sizing";
 import { cn } from "@/lib/utils";
 import { DEFAULT_WORKER_ROLE, requiresPlanMode } from "./lib/role-policy";
 
 import { tabMeta, type TabId } from "./components/navigation";
-import { SearchableSelect } from "./components/searchable-select";
 
 type AksThreadMode = "off" | "strategist" | "orchestrator" | "worker";
 
@@ -68,17 +77,6 @@ const SCOPE_LABEL: Record<string, string> = {
   domain: "домен",
   task: "задача",
   agent: "агент",
-};
-
-type Tone = "neutral" | "success" | "info" | "warn" | "danger" | "violet";
-
-const TONE_CLASSES: Record<Tone, string> = {
-  neutral: "border-border bg-muted/60 text-muted-foreground",
-  success: "border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400",
-  info: "border-sky-500/25 bg-sky-500/10 text-sky-600 dark:text-sky-400",
-  warn: "border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-400",
-  danger: "border-destructive/30 bg-destructive/10 text-destructive",
-  violet: "border-violet-500/25 bg-violet-500/10 text-violet-600 dark:text-violet-400",
 };
 
 type ModeDefaultValue = ExperimentalProviderModelPickerValue;
@@ -127,194 +125,6 @@ function parseModeDefaults(raw: unknown): ModeDefaultsMap {
     };
   }
   return result;
-}
-
-const THREAD_MODE_HELP: Array<{
-  id: AksThreadMode;
-  tone: Tone;
-  tagline: string;
-  readOnly?: boolean;
-  points: string[];
-  roles?: Array<{ id: string; readOnly?: boolean; summary: string }>;
-}> = [
-  {
-    id: "off",
-    tone: "neutral",
-    tagline: "обычный BB-агент",
-    points: [
-      "Только память AKS: aks_recall, aks_remember, aks_get, aks_history, aks_skills.",
-      "Без цикла задач, ролей и worker-диалогов.",
-      "Код и файлы доступны как в обычном BB-агенте.",
-      "Переход в orchestrator: /aks или «используй AKS».",
-    ],
-  },
-  {
-    id: "strategist",
-    tone: "violet",
-    tagline: "направление и стратегия",
-    points: [
-      "Ценность, стратегии, планы, циклы, метрики и guardrails: aks_strategy, aks_plan, aks_cycle, aks_decision.",
-      "Blocking-решения блокируют старт и разблокировку задач.",
-      "Может запускать worker-диалоги для декомпозиции и проверки направления.",
-      "Plan mode не навязывается: режим BB выбирает пользователь, делегирование остаётся предпочтительным.",
-      "Отличие от orchestrator: определяет «зачем и что делать», а не исполняет конкретные задачи.",
-    ],
-  },
-  {
-    id: "orchestrator",
-    tone: "success",
-    tagline: "цикл задач и worker-диалоги",
-    points: [
-      "DoR, роли, worker-диалоги и закрытие задач: aks_project_status, aks_task_start, aks_task_set_dor, aks_task_assign, aks_spawn_worker, aks_worker_*, aks_task_done, aks_retro.",
-      "Предпочитает делегировать реализацию ролям; Plan mode не навязывается и не блокирует работу в выбранном режиме BB.",
-      "Проверяет доказательства на текущей ревизии и закрывает только после гейтов TDD/DoR/DoD.",
-      "Отличие от strategist: исполняет задачи в выбранном направлении, а не задаёт продуктовую стратегию.",
-    ],
-  },
-  {
-    id: "worker",
-    tone: "warn",
-    tagline: "дочерний диалог с ролью",
-    points: [
-      "Запускается оркестратором через aks_spawn_worker или открывается в режиме worker.",
-      "Работает только с назначенной задачей из aksTaskId; без оркестрации, субагентов и фоновых процессов.",
-      "Роль по умолчанию — implementer.",
-    ],
-    roles: [
-      { id: "planner", readOnly: true, summary: "Строит план и граф задач, заполняет DoR и план тестов." },
-      { id: "test-writer", summary: "Пишет падающий RED-тест и фиксирует реальный прогон." },
-      { id: "implementer", summary: "Делает минимальное изменение под GREEN, запускает проверки, ведёт отчёт." },
-      { id: "verifier", readOnly: true, summary: "Независимо проверяет задачу на той же ревизии и выносит вердикт." },
-      { id: "researcher", readOnly: true, summary: "Read-only исследование проекта: факты, риски и рекомендации." },
-    ],
-  },
-];
-
-function Badge({
-  children,
-  tone = "neutral",
-  className,
-  title,
-}: {
-  children: ReactNode;
-  tone?: Tone;
-  className?: string;
-  title?: string;
-}) {
-  return (
-    <span title={title} className={cn(
-      "inline-flex shrink-0 items-center whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium",
-      TONE_CLASSES[tone],
-      className,
-    )}>
-      {children}
-    </span>
-  );
-}
-
-function HoverTip({
-  label,
-  children,
-  focusable = true,
-  className,
-}: {
-  label: string;
-  children: ReactNode;
-  focusable?: boolean;
-  className?: string;
-}) {
-  const [open, setOpen] = useState(false);
-  const id = useId();
-  const anchorRef = useRef<HTMLSpanElement | null>(null);
-  const tipRef = useRef<HTMLSpanElement | null>(null);
-  const [style, setStyle] = useState<CSSProperties | null>(null);
-
-  useLayoutEffect(() => {
-    if (!open) {
-      setStyle(null);
-      return;
-    }
-    const update = () => {
-      const anchor = anchorRef.current;
-      const tip = tipRef.current;
-      if (!anchor || !tip) return;
-      const anchorRect = anchor.getBoundingClientRect();
-      const tipRect = tip.getBoundingClientRect();
-      const viewportWidth = window.innerWidth || document.documentElement.clientWidth;
-      const viewportHeight = window.innerHeight || document.documentElement.clientHeight;
-      const gap = 6;
-      const margin = 8;
-      // A portal tooltip is not clipped by the popup or panel it belongs to,
-      // so keep it inside the viewport instead of the trigger's container.
-      const fitsBelow = anchorRect.bottom + gap + tipRect.height <= viewportHeight - margin;
-      const top = fitsBelow
-        ? anchorRect.bottom + gap
-        : Math.max(margin, anchorRect.top - gap - tipRect.height);
-      const left = Math.min(
-        Math.max(margin, anchorRect.left),
-        Math.max(margin, viewportWidth - tipRect.width - margin),
-      );
-      setStyle({ position: "fixed", top, left, zIndex: 80 });
-    };
-    update();
-    window.addEventListener("resize", update);
-    window.addEventListener("scroll", update, true);
-    const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
-    if (anchorRef.current && resizeObserver) resizeObserver.observe(anchorRef.current);
-    if (tipRef.current && resizeObserver) resizeObserver.observe(tipRef.current);
-    return () => {
-      window.removeEventListener("resize", update);
-      window.removeEventListener("scroll", update, true);
-      resizeObserver?.disconnect();
-    };
-  }, [open]);
-
-  return (
-    <span
-      ref={anchorRef}
-      className={cn("relative inline-flex cursor-default", className)}
-      {...(focusable ? { tabIndex: 0 } : {})}
-      aria-describedby={open ? id : undefined}
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={() => setOpen(false)}
-      onFocus={() => setOpen(true)}
-      onBlur={() => setOpen(false)}
-      onKeyDown={(event) => {
-        if (event.key === "Escape") setOpen(false);
-      }}
-    >
-      {children}
-      {open
-        ? createPortal(
-            <span
-              ref={tipRef}
-              role="tooltip"
-              id={id}
-              style={style ?? { position: "fixed", visibility: "hidden" }}
-              className="pointer-events-none z-50 block w-max max-w-72 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-normal leading-snug text-foreground shadow-md"
-            >
-              {label}
-            </span>,
-            document.body,
-          )
-        : null}
-    </span>
-  );
-}
-
-function taskTone(status: string): Tone {
-  if (status === "done") return "success";
-  if (status === "in_progress") return "info";
-  if (status === "blocked") return "warn";
-  if (status === "not_done" || status === "cancelled") return "danger";
-  return "neutral";
-}
-
-function memoryTone(status: string): Tone {
-  if (status === "active") return "success";
-  if (status === "proposed") return "info";
-  if (status === "disputed") return "danger";
-  return "neutral";
 }
 
 function formatBytes(bytes: number): string {
@@ -520,16 +330,6 @@ function SettingRow({
 
 type ComposerScope = ReturnType<typeof useComposer>["scope"];
 
-const GATE_TOOLTIPS = {
-  tdd: "TDD — сначала падающий тест, потом код",
-  dor: "DoR — до старта есть цель, критерии приёмки и план тестов",
-  dod: "DoD — перед закрытием пройдены тесты нужных типов, mutation и статанализ, готов отчёт и есть независимая проверка",
-} as const;
-
-function projectFileTarget(hostId: string | null | undefined, path: string | null | undefined) {
-  if (!hostId || !path) return null;
-  return { kind: "host" as const, hostId, path };
-}
 const WORKER_ROLE_OPTIONS = ["planner", "test-writer", "implementer", "verifier", "researcher"] as const;
 type WorkerRoleOption = (typeof WORKER_ROLE_OPTIONS)[number];
 
@@ -680,14 +480,37 @@ function aksModeDescription(mode: string, role: string | null): string {
   return "Обычный BB-агент: доступна только память AKS, задачи и гейты не создаются";
 }
 
-function modeNotice(mode: AksThreadMode, role: string | null, forNewThread: boolean): string {
-  const label = mode === "worker" ? `worker: ${role ?? DEFAULT_WORKER_ROLE}` : mode;
-  return forNewThread
-    ? `Режим нового диалога: ${label}. Применится к первому сообщению.`
-    : `Режим диалога: ${label}. Изменение применится к следующему сообщению.`;
+type ComposerProjectState = ThreadState["project"];
+
+type ProjectReadiness = {
+  adopted: boolean;
+  ready: boolean;
+};
+
+function projectReadiness(project: ComposerProjectState): ProjectReadiness {
+  const quality = project?.quality;
+  const gates = quality?.gates ?? {};
+  const gatesReady = Boolean(quality?.hasQualityFile && gates.tdd && gates.dor && gates.dod);
+  const adopted = Boolean(quality?.adopted);
+  return { adopted, ready: adopted && gatesReady };
 }
 
-function useAksComposerMode(): { mode: string; role: string | null; readOnlyMode: string | null } {
+function reportModeError(cause: unknown, fallbackMessage: string): void {
+  const message = errorMessage(cause);
+  experimental_showErrorToast({
+    error: cause instanceof Error ? cause : new Error(message),
+    fallbackMessage,
+  });
+}
+
+function useAksComposerMode(): {
+  mode: string;
+  role: string | null;
+  readOnlyMode: string | null;
+  project: ComposerProjectState;
+  busy: boolean;
+  applyMode: (mode: AksThreadMode, role?: WorkerRoleOption) => void;
+} {
   const composer = useComposer();
   const rpc = useRpc<typeof rpcContract>();
   const scope = composer.scope;
@@ -699,6 +522,8 @@ function useAksComposerMode(): { mode: string; role: string | null; readOnlyMode
   const [mode, setMode] = useState<string>("off");
   const [role, setRole] = useState<string | null>(null);
   const [readOnlyMode, setReadOnlyMode] = useState<string | null>(null);
+  const [project, setProject] = useState<ComposerProjectState>(null);
+  const [busy, setBusy] = useState(false);
 
   const load = useCallback(() => {
     if (threadId) {
@@ -706,8 +531,14 @@ function useAksComposerMode(): { mode: string; role: string | null; readOnlyMode
         setMode(state.mode);
         setRole(state.role);
         setReadOnlyMode(state.readOnlyMode ?? null);
+        setProject(state.project);
       }, () => { /* mode indicator is best effort */ });
       return;
+    }
+    if (projectId) {
+      rpc.call("project_state", { projectId }).then((next) => {
+        setProject(next);
+      }, () => { /* project readiness is best effort */ });
     }
     if (isNewThread && projectId && intentId && pendingModeSupported) {
       rpc.call("aks_thread_pending_state", { projectId, intentId }).then((pending) => {
@@ -742,7 +573,6 @@ function useAksComposerMode(): { mode: string; role: string | null; readOnlyMode
   }, [composer, draftText, needsPlan, planMentionPresent, providerId]);
 
   useEffect(() => {
-    const api = composer as unknown as PlanAwareComposer;
     if (typeof api.experimental_setSubmissionData !== "function") return;
     if (isNewThread && projectId && intentId && mode !== "off") {
       api.experimental_setSubmissionData({ intentId });
@@ -753,7 +583,6 @@ function useAksComposerMode(): { mode: string; role: string | null; readOnlyMode
 
   useEffect(() => {
     if (!isNewThread || !projectId || !intentId || !pendingModeSupported) return;
-    const api = composer as unknown as PlanAwareComposer;
     if (typeof api.onSubmitted !== "function") return;
     return api.onSubmitted((event?: { pluginSubmission?: { pluginId?: string; data?: unknown } }) => {
       const submission = event?.pluginSubmission;
@@ -776,57 +605,311 @@ function useAksComposerMode(): { mode: string; role: string | null; readOnlyMode
     load();
   });
 
-  return { mode, role, readOnlyMode };
+  const applyModeDefault = async (nextMode: AksThreadMode, nextRole: string | null) => {
+    const modeDefaults = parseModeDefaults(project?.modeDefaults);
+    const profile = nextMode === "worker" ? workerDefaultKey(nextRole) : null;
+    const configured = (profile ? modeDefaults[profile] : undefined) ?? modeDefaults[nextMode];
+    if (!configured) return;
+    if (typeof api.setSelection !== "function") throw new Error("эта версия BB не поддерживает выбор модели через composer");
+    const selection: Record<string, unknown> = {
+      model: configured.model,
+      reasoningLevel: configured.reasoningLevel,
+    };
+    if (configured.serviceTier) selection.serviceTier = configured.serviceTier;
+    if (!threadId) {
+      selection.providerId = configured.providerId;
+    } else {
+      const currentProviderId = api.selection?.providerId;
+      if (!currentProviderId || currentProviderId !== configured.providerId) return;
+    }
+    await api.setSelection(selection);
+  };
+
+  const applyMode = (nextMode: AksThreadMode, nextRole?: WorkerRoleOption) => {
+    if (busy) return;
+    const workerRole = nextMode === "worker"
+      ? (nextRole ?? (role as WorkerRoleOption | null) ?? DEFAULT_WORKER_ROLE)
+      : undefined;
+    if (!threadId && !pendingModeSupported) {
+      reportModeError(
+        new Error("Выбор режима AKS до создания диалога недоступен в этой версии BB"),
+        "Выбор режима AKS до создания диалога недоступен: создайте диалог и выберите режим в панели AKS этого диалога.",
+      );
+      return;
+    }
+    if (!threadId && !projectId) {
+      reportModeError(new Error("Не выбран проект для нового диалога"), "Не выбран проект для нового диалога");
+      return;
+    }
+    setBusy(true);
+    const run = async () => {
+      try {
+        let nextReadOnlyMode: string | null = readOnlyMode;
+        if (threadId) {
+          const result = await rpc.call("aks_thread_mode", {
+            threadId,
+            mode: nextMode,
+            ...(workerRole ? { role: workerRole } : {}),
+          });
+          setMode(result.state.mode);
+          setRole(result.state.role);
+          nextReadOnlyMode = result.state.readOnlyMode ?? null;
+          setReadOnlyMode(nextReadOnlyMode);
+          setProject(result.state.project);
+        } else if (projectId) {
+          const result = await rpc.call("aks_thread_pending_mode", {
+            projectId,
+            mode: nextMode,
+            ...(workerRole ? { role: workerRole } : {}),
+            ...(intentId ? { intentId } : {}),
+          });
+          setMode(result.state.mode);
+          setRole(result.state.role);
+          if (intentId && pendingModeSupported) {
+            api.experimental_setSubmissionData?.(nextMode === "off" ? null : { intentId });
+          }
+        }
+        const effectiveRole = nextMode === "worker" ? (workerRole ?? role) : null;
+        try {
+          await applyModeDefault(nextMode, effectiveRole);
+        } catch (cause) {
+          reportModeError(
+            cause,
+            `Режим изменён, но модель по умолчанию не применена: ${errorMessage(cause)}`,
+          );
+        }
+        const needsPlan = modeNeedsPlan(nextMode, effectiveRole, {
+          providerId: composerProviderId(composer),
+          readOnlyMode: nextReadOnlyMode,
+        });
+        if (needsPlan) ensurePlanMention(composer);
+        else removePlanMention(composer);
+      } catch (cause) {
+        reportModeError(cause, errorMessage(cause));
+      } finally {
+        setBusy(false);
+      }
+    };
+    void run();
+  };
+
+  return { mode, role, readOnlyMode, project, busy, applyMode };
 }
 
-function AksComposerChip({
-  mode,
-  role,
-  onClick,
-}: {
-  mode: string;
-  role: string | null;
-  onClick: () => void;
-}) {
+type ModeTone = "off" | "ready" | "orchestrator" | "worker";
+
+const MODE_TONES: Record<ModeTone, {
+  icon: string;
+  dot: string;
+  active: string;
+  menuFocus: string;
+}> = {
+  off: {
+    icon: "text-muted-foreground",
+    dot: "bg-muted-foreground/50",
+    active: "border-border bg-background/60 text-muted-foreground hover:border-primary/40 hover:text-foreground",
+    menuFocus: "focus:bg-state-active",
+  },
+  ready: {
+    icon: "text-sky-500",
+    dot: "bg-sky-400",
+    active: "border-sky-500/40 bg-sky-500/10 text-sky-700 hover:bg-sky-500/15 dark:text-sky-300",
+    menuFocus: "focus:bg-sky-500/10",
+  },
+  orchestrator: {
+    icon: "text-emerald-500",
+    dot: "bg-emerald-500",
+    active: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300",
+    menuFocus: "focus:bg-emerald-500/10",
+  },
+  worker: {
+    icon: "text-amber-500",
+    dot: "bg-amber-400",
+    active: "border-amber-500/40 bg-amber-500/10 text-amber-700 hover:bg-amber-500/15 dark:text-amber-300",
+    menuFocus: "focus:bg-amber-500/10",
+  },
+};
+
+function modeTone(mode: string, readiness: ProjectReadiness): ModeTone {
+  if (mode === "worker") return "worker";
+  if (mode === "orchestrator" || mode === "strategist") return "orchestrator";
+  return readiness.ready ? "ready" : "off";
+}
+
+const MODE_MENU_OPTIONS: ReadonlyArray<{
+  value: Exclude<AksThreadMode, "worker">;
+  label: string;
+  hint: string;
+}> = [
+  { value: "off", label: "off", hint: "Обычный BB-агент: только память AKS" },
+  { value: "orchestrator", label: "orchestrator", hint: "Цикл задач и worker-диалоги" },
+  { value: "strategist", label: "strategist", hint: "Стратегия, планы и решения" },
+];
+
+const WORKER_ROLE_HINTS: Record<WorkerRoleOption, string> = {
+  planner: "План, DoR и граф задач",
+  "test-writer": "Падающий RED-тест",
+  implementer: "Минимальный код до GREEN",
+  verifier: "Независимая проверка и вердикт",
+  researcher: "Read-only исследование проекта",
+};
+
+function projectStatusText(project: ComposerProjectState, readiness: ProjectReadiness): string {
+  if (!project) return "Проект не определён — откройте AKS Memory";
+  if (readiness.ready) return "AKS внедрён в проект и готов к работе";
+  if (readiness.adopted) return "AKS внедрён, но проверки не настроены";
+  return "AKS пока не внедрён в проект";
+}
+
+function AksModeMenu() {
+  const composer = useComposer();
+  const navigate = useBbNavigate();
+  const { mode, role, project, busy, applyMode } = useAksComposerMode();
+  const scope = composer.scope;
+  const threadId = composerThreadId(scope);
+  const isNewThread = scope.kind === "new-thread";
+  const pendingModeSupported = composerSupportsSubmissionData(composer);
+  const modesEnabled = !isNewThread || pendingModeSupported;
+  const readiness = projectReadiness(project);
+  const indicator = modeTone(mode, readiness);
+  const tone = MODE_TONES[indicator];
   const active = mode !== "off";
   const label = aksModeLabel(mode, role);
   const description = mode === "worker"
     ? `AKS: worker, роль ${role ?? DEFAULT_WORKER_ROLE}`
     : `AKS: ${mode}`;
-  const indicatorTone = mode === "strategist"
-    ? "bg-violet-400"
-    : mode === "orchestrator"
-      ? "bg-emerald-500"
-      : mode === "worker"
-        ? "bg-amber-400"
-        : "bg-muted-foreground/50";
-  const activeClasses = mode === "worker"
-    ? "border-amber-500/40 bg-amber-500/10 text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
-    : mode === "strategist"
-      ? "border-violet-500/40 bg-violet-500/10 text-violet-700 hover:bg-violet-500/15 dark:text-violet-300"
-      : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300";
+  const activeWorkerRole = mode === "worker" ? (role ?? DEFAULT_WORKER_ROLE) : null;
+
   return (
-    <button
-      type="button"
-      aria-pressed={active}
-      aria-label={`${description}. Открыть панель AKS`}
-      title={`${description}. ${aksModeDescription(mode, role)}`}
-      className={cn(
-        "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors",
-        active
-          ? activeClasses
-          : "border-border bg-background/60 text-muted-foreground hover:border-primary/40 hover:text-foreground",
-      )}
-      onClick={onClick}
-    >
-      <span
-        aria-hidden
-        data-aks-indicator={mode}
-        title={description}
-        className={cn("size-1.5 rounded-full", indicatorTone)}
-      />
-      {label}
-    </button>
+    <DropdownMenu modal={false}>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          data-aks-mode={mode}
+          aria-label={`${description}. Открыть меню режимов AKS`}
+          title={`${description}. ${aksModeDescription(mode, role)}`}
+          className={cn(
+            "inline-flex shrink-0 items-center gap-1.5 rounded-md border text-xs font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            COARSE_POINTER_PROMPT_ACTION_BUTTON_CLASS,
+            active ? tone.active : MODE_TONES.off.active,
+          )}
+        >
+          <span
+            aria-hidden
+            data-aks-indicator={indicator}
+            className={cn("inline-flex shrink-0", tone.icon)}
+          >
+            <Icon name="Brain" className="size-4" />
+          </span>
+          {label}
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent
+        align="start"
+        side={threadId ? "bottom" : "top"}
+        sideOffset={6}
+        aria-label="Режим AKS"
+        data-aks-mode-menu=""
+        className="w-64"
+      >
+        <DropdownMenuLabel>Режим диалога</DropdownMenuLabel>
+        <DropdownMenuRadioGroup
+          value={mode}
+          onValueChange={(value) => applyMode(value as AksThreadMode)}
+        >
+          {MODE_MENU_OPTIONS.map((option) => {
+            const optionTone = modeTone(option.value, readiness);
+            const selected = mode === option.value;
+            return (
+              <DropdownMenuRadioItem
+                key={option.value}
+                value={option.value}
+                disabled={busy || !modesEnabled}
+                className={cn(selected && MODE_TONES[optionTone].menuFocus)}
+              >
+                <span
+                  aria-hidden
+                  className={cn("size-1.5 shrink-0 rounded-full", MODE_TONES[optionTone].dot)}
+                />
+                <span className="flex min-w-0 flex-col gap-0.5">
+                  <span className="font-medium">{option.label}</span>
+                  <span className="text-[11px] font-normal text-muted-foreground">{option.hint}</span>
+                </span>
+              </DropdownMenuRadioItem>
+            );
+          })}
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger
+              disabled={busy || !modesEnabled}
+              className={cn(activeWorkerRole && MODE_TONES.worker.menuFocus)}
+            >
+              <span
+                aria-hidden
+                className={cn("size-1.5 shrink-0 rounded-full", MODE_TONES.worker.dot)}
+              />
+              <span className="flex min-w-0 flex-col gap-0.5">
+                <span className="font-medium">worker</span>
+                <span className="text-[11px] font-normal text-muted-foreground">
+                  {activeWorkerRole ? `Роль: ${activeWorkerRole}` : "Дочерний диалог с ролью"}
+                </span>
+              </span>
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent aria-label="Роль worker" className="w-56">
+              <DropdownMenuLabel>Роль worker</DropdownMenuLabel>
+              <DropdownMenuRadioGroup
+                value={activeWorkerRole ?? ""}
+                onValueChange={(value) => applyMode("worker", value as WorkerRoleOption)}
+              >
+                {WORKER_ROLE_OPTIONS.map((workerRole) => (
+                  <DropdownMenuRadioItem
+                    key={workerRole}
+                    value={workerRole}
+                    disabled={busy}
+                    className={cn(
+                      activeWorkerRole === workerRole && MODE_TONES.worker.menuFocus,
+                    )}
+                  >
+                    <span
+                      aria-hidden
+                      className={cn("size-1.5 shrink-0 rounded-full", MODE_TONES.worker.dot)}
+                    />
+                    <span className="flex min-w-0 flex-col gap-0.5">
+                      <span className="font-medium">{workerRole}</span>
+                      <span className="text-[11px] font-normal text-muted-foreground">
+                        {WORKER_ROLE_HINTS[workerRole]}
+                      </span>
+                    </span>
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+        </DropdownMenuRadioGroup>
+        <DropdownMenuSeparator />
+        {modesEnabled ? (
+          <p
+            data-aks-project-status=""
+            className="px-2 py-1 text-[11px] leading-snug text-muted-foreground"
+          >
+            {projectStatusText(project, readiness)}
+          </p>
+        ) : (
+          <p
+            role="status"
+            data-aks-pending-unavailable=""
+            className="px-2 py-1 text-[11px] leading-snug text-amber-700 dark:text-amber-300"
+          >
+            Выбор режима AKS до создания диалога недоступен в этой версии BB: новый диалог стартует как off.
+          </p>
+        )}
+        <DropdownMenuItem
+          onSelect={() => navigate.toPluginPanel("status", { experimental_search: "tab=modes" })}
+        >
+          <Icon name="Brain" className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+          Открыть в AKS Memory
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
@@ -893,695 +976,15 @@ function AksThreadHeaderTitle({ threadId }: { threadId: string }) {
 }
 
 function AksComposerAction() {
-  const composer = useComposer();
-  const { mode, role } = useAksComposerMode();
-  return (
-    <AksComposerChip
-      mode={mode}
-      role={role}
-      onClick={() => {
-        composer.experimental_openPopup("aks-panel");
-      }}
-    />
-  );
+  return <AksModeMenu />;
 }
 
 function AksComposerBanner() {
   const composer = useComposer();
-  const { mode, role } = useAksComposerMode();
   if (composer.layout !== "compact") return null;
   return (
     <div className="flex min-h-7 items-center" data-aks-banner="">
-      <AksComposerChip
-        mode={mode}
-        role={role}
-        onClick={() => {
-          composer.experimental_openPopup("aks-panel");
-        }}
-      />
-    </div>
-  );
-}
-
-function AnchoredComposerMenu({
-  open,
-  anchorRef,
-  label,
-  menuId,
-  widthClass,
-  children,
-}: {
-  open: boolean;
-  anchorRef: RefObject<HTMLDivElement | null>;
-  label: string;
-  menuId: "worker";
-  widthClass: string;
-  children: ReactNode;
-}) {
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const [style, setStyle] = useState<CSSProperties | null>(null);
-
-  useLayoutEffect(() => {
-    if (!open) {
-      setStyle(null);
-      return;
-    }
-    const update = () => {
-      const anchor = anchorRef.current;
-      const menu = menuRef.current;
-      if (!anchor || !menu) return;
-      const anchorRect = anchor.getBoundingClientRect();
-      const menuRect = menu.getBoundingClientRect();
-      const viewportWidth = window.innerWidth || document.documentElement.clientWidth;
-      const viewportHeight = window.innerHeight || document.documentElement.clientHeight;
-      const gap = 4;
-      const margin = 8;
-      const fitsBelow = anchorRect.bottom + gap + menuRect.height <= viewportHeight - margin;
-      const top = fitsBelow
-        ? anchorRect.bottom + gap
-        : Math.max(margin, anchorRect.top - gap - menuRect.height);
-      const left = Math.min(
-        Math.max(margin, anchorRect.right - menuRect.width),
-        Math.max(margin, viewportWidth - menuRect.width - margin),
-      );
-      setStyle({ position: "fixed", top, left, zIndex: 80 });
-    };
-    update();
-    window.addEventListener("resize", update);
-    window.addEventListener("scroll", update, true);
-    const resizeObserver = typeof ResizeObserver === "undefined"
-      ? null
-      : new ResizeObserver(update);
-    if (anchorRef.current && resizeObserver) resizeObserver.observe(anchorRef.current);
-    if (menuRef.current && resizeObserver) resizeObserver.observe(menuRef.current);
-    return () => {
-      window.removeEventListener("resize", update);
-      window.removeEventListener("scroll", update, true);
-      resizeObserver?.disconnect();
-    };
-  }, [anchorRef, open]);
-
-  if (!open) return null;
-  return createPortal(
-    <div
-      ref={menuRef}
-      role="menu"
-      aria-label={label}
-      data-aks-role-menu={menuId}
-      style={style ?? { position: "fixed", visibility: "hidden" }}
-      className={cn(
-        "overflow-hidden rounded-md border border-border bg-background p-1 text-xs text-foreground shadow-md",
-        widthClass,
-      )}
-    >
-      {children}
-    </div>,
-    document.body,
-  );
-}
-
-function AksPanel() {
-  const composer = useComposer();
-  const navigate = useBbNavigate();
-  const rpc = useRpc<typeof rpcContract>();
-  const scope = composer.scope;
-  const threadId = composerThreadId(scope);
-  const projectId = composerProjectId(scope);
-  const intentId = composerIntentId(composer);
-  const isNewThread = !threadId;
-  const pendingModeSupported = composerSupportsSubmissionData(composer);
-  const [state, setState] = useState<ThreadState | null>(null);
-  const [pending, setPending] = useState<PendingThreadModeState | null>(null);
-  const [projectState, setProjectState] = useState<ProjectState | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [workerMenuOpen, setWorkerMenuOpen] = useState(false);
-  const workerMenuRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!workerMenuOpen) return;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node;
-      const targetElement = target instanceof Element ? target : null;
-      const inWorkerMenu = Boolean(targetElement?.closest("[data-aks-role-menu='worker']"));
-      if (workerMenuRef.current && !workerMenuRef.current.contains(target) && !inWorkerMenu) {
-        setWorkerMenuOpen(false);
-      }
-
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setWorkerMenuOpen(false);
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [workerMenuOpen]);
-
-  const load = useCallback(() => {
-    setError(null);
-    if (threadId) {
-      setLoading(true);
-      rpc.call("aks_thread_state", { threadId }).then((next) => {
-        setState(next);
-      }, (cause: unknown) => {
-        setError(errorMessage(cause));
-      }).finally(() => setLoading(false));
-      return;
-    }
-    if (projectId) {
-      setLoading(true);
-      if (!pendingModeSupported) {
-        setPending(null);
-        rpc.call("project_state", { projectId }).then((next) => {
-          setProjectState(next);
-        }, (cause: unknown) => {
-          setError(errorMessage(cause));
-        }).finally(() => setLoading(false));
-        return;
-      }
-      void Promise.allSettled([
-        rpc.call("project_state", { projectId }),
-        rpc.call("aks_thread_pending_state", {
-          projectId,
-          ...(intentId ? { intentId } : {}),
-        }),
-      ]).then(([projectResult, pendingResult]) => {
-        if (projectResult.status === "fulfilled") {
-          setProjectState(projectResult.value);
-        } else {
-          setError(errorMessage(projectResult.reason));
-        }
-        setPending(pendingResult.status === "fulfilled"
-          ? pendingResult.value
-          : { projectId, mode: "off", role: null, updatedAt: null });
-      }).finally(() => setLoading(false));
-      return;
-    }
-    setLoading(false);
-  }, [intentId, pendingModeSupported, projectId, rpc, threadId]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  useRealtime("aks-thread-state", () => {
-    if (threadId) {
-      void load();
-      return;
-    }
-    if (projectId && pendingModeSupported) {
-      rpc.call("aks_thread_pending_state", {
-        projectId,
-        ...(intentId ? { intentId } : {}),
-      }).then((next) => {
-        setPending(next);
-      }, () => { /* pending mode is best effort */ });
-    }
-  });
-
-  const currentMode: AksThreadMode = threadId
-    ? ((state?.mode as AksThreadMode | undefined) ?? "off")
-    : ((pending?.mode as AksThreadMode | undefined) ?? "off");
-  const currentRole = threadId ? (state?.role ?? null) : (pending?.role ?? null);
-  const active = currentMode !== "off";
-  const project = state?.project ?? projectState;
-  const modeDefaults = parseModeDefaults(project?.modeDefaults);
-
-  const applyModeDefault = async (mode: AksThreadMode, role: string | null) => {
-    const profile = mode === "worker" ? workerDefaultKey(role) : null;
-    const configured = (profile ? modeDefaults[profile] : undefined) ?? modeDefaults[mode];
-    if (!configured) return;
-    const api = composer as unknown as PlanAwareComposer;
-    if (typeof api.setSelection !== "function") throw new Error("эта версия BB не поддерживает выбор модели через composer");
-    const selection: Record<string, unknown> = {
-      model: configured.model,
-      reasoningLevel: configured.reasoningLevel,
-    };
-    if (configured.serviceTier) selection.serviceTier = configured.serviceTier;
-    if (isNewThread) {
-      selection.providerId = configured.providerId;
-    } else {
-      const currentProviderId = api.selection?.providerId;
-      if (!currentProviderId || currentProviderId !== configured.providerId) {
-        return;
-      }
-    }
-    await api.setSelection(selection);
-  };
-
-  const applyMode = (mode: AksThreadMode, role?: WorkerRoleOption) => {
-    setWorkerMenuOpen(false);
-    setBusy(true);
-    setNotice(null);
-    setError(null);
-    const workerRole = mode === "worker"
-      ? (role ?? (currentRole as WorkerRoleOption | null) ?? DEFAULT_WORKER_ROLE)
-      : undefined;
-    if (!threadId && !pendingModeSupported) {
-      setBusy(false);
-      setError("Выбор режима AKS до создания диалога недоступен в этой версии BB: создайте диалог и выберите режим в панели AKS этого диалога.");
-      return;
-    }
-    if (!threadId && !projectId) {
-      setBusy(false);
-      setError("Не выбран проект для нового диалога");
-      return;
-    }
-    const run = async () => {
-      try {
-        let nextReadOnlyMode: string | null = null;
-        if (threadId) {
-          const result = await rpc.call("aks_thread_mode", {
-            threadId,
-            mode,
-            ...(workerRole ? { role: workerRole } : {}),
-          });
-          setState(result.state);
-          nextReadOnlyMode = result.state.readOnlyMode ?? null;
-        } else if (projectId) {
-          const result = await rpc.call("aks_thread_pending_mode", {
-            projectId,
-            mode,
-            ...(workerRole ? { role: workerRole } : {}),
-            ...(intentId ? { intentId } : {}),
-          });
-          setPending(result.state);
-          const api = composer as unknown as PlanAwareComposer;
-          if (intentId && pendingModeSupported) {
-            api.experimental_setSubmissionData?.(mode === "off" ? null : { intentId });
-          }
-        }
-        const effectiveRole = mode === "worker" ? (workerRole ?? currentRole) : null;
-        try {
-          await applyModeDefault(mode, effectiveRole);
-        } catch (cause) {
-          setError(`Режим изменён, но модель по умолчанию не применена: ${errorMessage(cause)}`);
-        }
-        const needsPlan = modeNeedsPlan(mode, effectiveRole, {
-          providerId: composerProviderId(composer),
-          readOnlyMode: nextReadOnlyMode,
-        });
-        const readOnlyRequired = requiresPlanMode({ mode: mode as AksThreadMode, role: effectiveRole });
-        if (needsPlan) ensurePlanMention(composer);
-        else removePlanMention(composer);
-        const readOnlyHint = readOnlyRequired
-          ? (needsPlan
-            ? " Режим read-only: /plan добавляется автоматически."
-            : " Режим read-only: используется Plan mode сессии OpenCode.")
-          : "";
-        setNotice(`${modeNotice(mode, workerRole ? workerRole : currentRole, isNewThread)}${readOnlyHint}`);
-      } catch (cause) {
-        setError(errorMessage(cause));
-      } finally {
-        setBusy(false);
-      }
-    };
-    void run();
-  };
-
-  const duplicates = project?.duplicates ?? [];
-  const hasDuplicates = duplicates.length > 0;
-  const [fixPreview, setFixPreview] = useState<string | null>(null);
-  const [fixBusy, setFixBusy] = useState(false);
-
-  const previewFixDuplicate = () => {
-    if (!project?.bbProjectId) return;
-    setFixBusy(true);
-    setNotice(null);
-    setError(null);
-    rpc.call("projects_binding", {
-      action: "dedupe",
-      projectId: project.bbProjectId,
-      dryRun: true,
-    }).then((result) => {
-      if (!result.ok) {
-        setError(result.message || "Не удалось проверить перенос");
-        return;
-      }
-      setFixPreview(result.message);
-    }, (cause: unknown) => {
-      setError(errorMessage(cause));
-    }).finally(() => setFixBusy(false));
-  };
-
-  const confirmFixDuplicate = () => {
-    if (!project?.bbProjectId) return;
-    setFixBusy(true);
-    setNotice(null);
-    setError(null);
-    rpc.call("projects_binding", {
-      action: "dedupe",
-      projectId: project.bbProjectId,
-    }).then((result) => {
-      if (!result.ok) {
-        setError(result.message || "Не удалось убрать дубль");
-        return;
-      }
-      setNotice(result.message || "Дубль убран");
-      setFixPreview(null);
-      load();
-    }, (cause: unknown) => {
-      setError(errorMessage(cause));
-    }).finally(() => setFixBusy(false));
-  };
-
-  const adoptProject = () => {
-    const targetProjectId = project?.bbProjectId ?? project?.id ?? projectId;
-    if (!targetProjectId) return;
-    setBusy(true);
-    setNotice(null);
-    setError(null);
-    rpc.call("project_adopt", {
-      projectId: targetProjectId,
-      ...(threadId ? { threadId } : {}),
-    }).then((result) => {
-      if (result.ok) {
-        setNotice(result.message);
-        load();
-      } else {
-        setError(result.message || "Не удалось внедрить AKS в проект");
-      }
-    }, (cause: unknown) => {
-      setError(errorMessage(cause));
-    }).finally(() => setBusy(false));
-  };
-
-  const quality = project?.quality ?? null;
-  const gates = quality?.gates ?? {};
-  const warnings = quality?.warnings ?? [];
-  const projectLoading = loading && !project;
-  const gatesReady = Boolean(quality?.hasQualityFile && gates.tdd && gates.dor && gates.dod);
-  const adopted = Boolean(quality?.adopted);
-  const projectTarget = projectFileTarget(project?.hostId, project?.path);
-  const qualityTarget = projectFileTarget(project?.hostId, quality?.qualityFile);
-
-  return (
-    <div className="@container/composer w-full min-w-0 space-y-3 p-3 text-sm">
-      <header className="flex items-start justify-between gap-3">
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Icon name="Brain" className="size-4 text-muted-foreground" aria-hidden />
-            <span className="font-semibold">AKS</span>
-            {threadId ? (
-              <Badge tone={active ? "violet" : "neutral"}>{state?.mode ?? currentMode}</Badge>
-            ) : (
-              <>
-                <Badge tone="info">новый диалог</Badge>
-                <Badge tone={active ? "violet" : "neutral"}>{currentMode}</Badge>
-              </>
-            )}
-            {currentRole ? <Badge tone="info">{currentRole}</Badge> : null}
-            {state?.taskId ? <Badge tone="success">{state.taskId}</Badge> : null}
-          </div>
-          <p className="mt-1 text-xs leading-snug text-muted-foreground">
-            {threadId
-              ? aksModeDescription(currentMode, currentRole)
-              : pendingModeSupported
-                ? "Режим AKS нового диалога. Выбранный режим применится к первому сообщению; проект можно проверить и внедрить заранее."
-                : "Выбор режима AKS до создания диалога недоступен в этой версии BB: новый диалог стартует как обычный BB-агент (off)."}
-          </p>
-        </div>
-        <Button variant="ghost" size="sm" className="shrink-0" onClick={() => composer.experimental_closePopup()}>
-          Закрыть
-        </Button>
-      </header>
-
-      {error ? (
-        <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-          {error}
-        </div>
-      ) : null}
-      {notice ? (
-        <div role="status" className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
-          {notice}
-        </div>
-      ) : null}
-
-      <div className="grid min-w-0 items-stretch gap-3 @md/composer:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
-      <section className="flex min-w-0 flex-col border-t border-border pt-3" aria-label="Режим AKS">
-        <span className="text-xs font-medium text-muted-foreground">
-          {threadId ? "Режим диалога" : "Режим нового диалога"}
-        </span>
-        {!threadId && !pendingModeSupported ? (
-          <div
-            role="status"
-            data-aks-pending-unavailable=""
-            className="mt-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-700 dark:text-amber-300"
-          >
-            Выбор режима AKS до создания диалога недоступен в этой версии BB: новый диалог стартует как off. Создайте диалог и выберите режим в панели AKS этого диалога.
-          </div>
-        ) : (
-        <>
-            <div className="mt-2 grid grid-cols-2 gap-1 rounded-lg bg-muted/60 p-1" role="group" aria-label="Выбор режима AKS">
-              <Button
-                type="button"
-                size="sm"
-                variant={currentMode === "off" ? "default" : "ghost"}
-                aria-pressed={currentMode === "off"}
-                className="h-9 min-w-0 text-xs px-2"
-                disabled={busy || loading}
-                onClick={() => applyMode("off")}
-              >
-                off
-              </Button>
-              {(["orchestrator", "strategist"] as const).map(mode => (
-                <Button
-                  key={mode}
-                  type="button"
-                  size="sm"
-                  variant={currentMode === mode ? "default" : "ghost"}
-                  aria-pressed={currentMode === mode}
-                  className="h-9 min-w-0 text-xs px-1"
-                  disabled={busy || loading}
-                  onClick={() => applyMode(mode)}
-                >
-                  {mode}
-                </Button>
-              ))}
-              <div ref={workerMenuRef} className="relative flex min-w-0">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={currentMode === "worker" ? "default" : "ghost"}
-                  aria-pressed={currentMode === "worker"}
-                  className="h-9 min-w-0 flex-1 rounded-r-none px-1 text-xs"
-                  disabled={busy || loading}
-                  onClick={() => applyMode("worker")}
-                >
-                  worker
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={currentMode === "worker" ? "default" : "ghost"}
-                  aria-label={`Роль worker${currentRole ? `: ${currentRole}` : ""}`}
-                  aria-haspopup="menu"
-                  aria-expanded={workerMenuOpen}
-                  className={cn(
-                    "h-9 w-7 shrink-0 rounded-l-none px-0",
-                    currentMode === "worker"
-                      ? "border-l border-l-background/25"
-                      : "border-l-0",
-                  )}
-                  disabled={busy || loading}
-                  onClick={() => {
-                    setWorkerMenuOpen((open) => !open);
-                  }}
-                >
-                  <Icon name="ChevronDown" className="size-3.5" aria-hidden />
-                </Button>
-                <AnchoredComposerMenu
-                  open={workerMenuOpen}
-                  anchorRef={workerMenuRef}
-                  label="Роль worker"
-                  menuId="worker"
-                  widthClass="w-44"
-                >
-                  {WORKER_ROLE_OPTIONS.map((role) => {
-                    const selected = currentMode === "worker" && (currentRole ?? DEFAULT_WORKER_ROLE) === role;
-                    return (
-                      <button
-                        key={role}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={selected}
-                        className={cn(
-                          "flex w-full cursor-pointer items-center justify-between gap-2 rounded-sm px-1.5 py-1.5 text-left transition-colors hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none",
-                          selected ? "font-medium text-foreground" : "text-muted-foreground",
-                        )}
-                        onClick={() => applyMode("worker", role)}
-                      >
-                        <span>{role}</span>
-                        {selected ? <Icon name="Check" className="size-3.5" aria-hidden /> : null}
-                      </button>
-                    );
-                  })}
-                </AnchoredComposerMenu>
-              </div>
-            </div>
-            {loading && (threadId ? !state : !pending) ? (
-              <p className="mt-1 text-xs text-muted-foreground">Загрузка состояния…</p>
-            ) : null}
-            {!threadId && currentMode !== "off" ? (
-              <p className="mt-1 text-xs text-muted-foreground">
-                Применится к первому сообщению нового диалога и сохранится в его metadata.
-              </p>
-            ) : null}
-            {threadId && state?.mode === "worker" ? (
-              <p className="mt-1 text-xs text-muted-foreground">
-                Режим worker обычно задаёт оркестратор через aks_spawn_worker; смена режима здесь изменит metadata диалога.
-              </p>
-            ) : null}
-            <button
-              type="button"
-              onClick={() => navigate.toPluginPanel("status", { experimental_search: "tab=modes" })}
-              className="mt-auto self-start pt-2 inline-flex text-xs font-medium text-primary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:underline"
-            >
-              Справка по режимам в настройках
-            </button>
-        </>
-        )}
-      </section>
-
-      <section
-        className="flex min-w-0 flex-col border-t border-border pt-3"
-        aria-label="Проект"
-        aria-busy={projectLoading || undefined}
-      >
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <span className="text-xs font-medium text-muted-foreground">Проект</span>
-          {project ? (
-            <>
-              <span className="min-w-0 truncate font-medium">{project.name}</span>
-              {project.code ? <Badge tone="violet">{project.code}</Badge> : null}
-              {quality?.hasQualityFile ? (
-                qualityTarget ? (
-                  <HoverTip label="Открыть .ai/quality.yml" focusable={false}>
-                    <FileLink
-                      target={qualityTarget}
-                      className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
-                    >
-                      <Badge
-                        tone="info"
-                        className="underline decoration-sky-500/40 underline-offset-2 transition-colors hover:bg-sky-500/20"
-                      >
-                        quality.yml
-                      </Badge>
-                    </FileLink>
-                  </HoverTip>
-                ) : (
-                  <Badge tone="info">quality.yml</Badge>
-                )
-              ) : (
-                <Badge tone="warn">нет quality.yml</Badge>
-              )}
-            </>
-          ) : projectLoading ? (
-            <div aria-hidden="true" className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <span className="h-4 w-24 animate-pulse rounded-sm bg-muted motion-reduce:animate-none" />
-              <span className="h-5 w-10 animate-pulse rounded-full bg-muted motion-reduce:animate-none" />
-              <span className="h-5 w-16 animate-pulse rounded-full bg-muted motion-reduce:animate-none" />
-            </div>
-          ) : null}
-        </div>
-        {project ? (
-          <div className="mt-1 space-y-1.5">
-            {projectTarget ? (
-              <HoverTip label="Открыть папку проекта" focusable={false} className="flex w-full min-w-0">
-                <FileLink
-                  target={projectTarget}
-                  className="block min-w-0 max-w-full truncate rounded-sm font-mono text-[11px] text-muted-foreground underline decoration-muted-foreground/40 underline-offset-2 transition-colors hover:text-foreground hover:decoration-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
-                >
-                  {project.path}
-                </FileLink>
-              </HoverTip>
-            ) : (
-              <div className="truncate font-mono text-[11px] text-muted-foreground" title={project.path ?? undefined}>
-                {project.path ?? project.id}
-              </div>
-            )}
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-              <span>Проверки</span>
-              <HoverTip label={GATE_TOOLTIPS.tdd}>
-                <Badge className="border-transparent bg-transparent px-0.5" tone={gates.tdd ? "success" : "warn"}>TDD {gates.tdd ? "вкл" : "нет"}</Badge>
-              </HoverTip>
-              <HoverTip label={GATE_TOOLTIPS.dor}>
-                <Badge className="border-transparent bg-transparent px-0.5" tone={gates.dor ? "success" : "warn"}>DoR {gates.dor ? "вкл" : "нет"}</Badge>
-              </HoverTip>
-              <HoverTip label={GATE_TOOLTIPS.dod}>
-                <Badge className="border-transparent bg-transparent px-0.5" tone={gates.dod ? "success" : "warn"}>DoD {gates.dod ? "вкл" : "нет"}</Badge>
-              </HoverTip>
-            </div>
-            {!gatesReady ? (
-              <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
-                Гейты не настроены. Кнопка ниже создаст <span className="font-mono">.ai/quality.yml</span>,
-                {" "}документы и проектные навыки и проверит историю чатов проекта.
-              </p>
-            ) : null}
-            {warnings.length > 0 ? (
-              <ul className="space-y-0.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
-                {warnings.slice(0, 3).map((warning) => <li key={warning}>⚠ {warning}</li>)}
-              </ul>
-            ) : null}
-            {hasDuplicates && project?.bbProjectId ? (
-              fixPreview ? (
-                <div className="rounded-md border border-primary/40 bg-primary/10 px-2 py-1.5 text-[11px]">
-                  <p className="font-medium">{fixPreview}</p>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                    <Button size="sm" onClick={confirmFixDuplicate} disabled={fixBusy}>
-                      {fixBusy ? "Переношу…" : "Перенести и убрать дубль"}
-                    </Button>
-                    <Button variant="ghost" size="sm" onClick={() => setFixPreview(null)} disabled={fixBusy}>
-                      Отмена
-                    </Button>
-                  </div>
-                </div>
-              ) : (
-                <Button variant="outline" size="sm" onClick={previewFixDuplicate} disabled={fixBusy}>
-                  {fixBusy ? "Проверяю…" : "Убрать дубль"}
-                </Button>
-              )
-            ) : null}
-            {adopted ? (
-              <div role="status" className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                <Icon name="Check" className="size-3.5" aria-hidden />
-                AKS внедрён в проект
-              </div>
-            ) : (
-              <Button variant={gatesReady ? "outline" : "default"} size="sm" onClick={adoptProject} disabled={busy}>
-                {busy ? "Внедряю AKS…" : "Внедрить AKS в проект"}
-              </Button>
-            )}
-          </div>
-        ) : projectLoading ? (
-          <div className="mt-1 space-y-2" role="status" data-testid="aks-project-skeleton">
-            <span className="sr-only">Загрузка проекта…</span>
-            <div aria-hidden="true" className="space-y-2">
-              <div className="h-3 w-4/5 animate-pulse rounded-sm bg-muted motion-reduce:animate-none" />
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="h-3 w-10 animate-pulse rounded-sm bg-muted motion-reduce:animate-none" />
-                <span className="h-5 w-14 animate-pulse rounded-full bg-muted motion-reduce:animate-none" />
-                <span className="h-5 w-14 animate-pulse rounded-full bg-muted motion-reduce:animate-none" />
-                <span className="h-5 w-14 animate-pulse rounded-full bg-muted motion-reduce:animate-none" />
-              </div>
-              <div className="h-8 w-44 animate-pulse rounded-md bg-muted motion-reduce:animate-none" />
-            </div>
-          </div>
-        ) : (
-          <p className="mt-1 text-xs text-muted-foreground">
-            Проект не определён или AKS ещё не готов. Выберите проект в композере и проверьте привязку.
-          </p>
-        )}
-      </section>
-      </div>
-
+      <AksModeMenu />
     </div>
   );
 }
@@ -1628,8 +1031,5 @@ export default definePluginApp((app) => {
     scopes: ["thread", "new-thread", "queued-message"],
     actions: [{ id: "aks", component: AksComposerAction }],
     banners: [{ id: "aks-compact", chrome: "bare", component: AksComposerBanner }],
-    experimental_popups: [
-      { id: "aks-panel", label: "AKS", component: AksPanel },
-    ],
   });
 });
