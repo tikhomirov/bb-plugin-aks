@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { t } from "@/lib/i18n";
 import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
 
@@ -67,65 +68,67 @@ type Template = {
   body: string;
 };
 
-const TEMPLATES: Template[] = [
+function skillTemplates(): Template[] {
+  return [
   {
     id: "review",
-    title: "Код-ревью",
-    hint: "Проверка изменений перед коммитом или PR",
+    title: t("code-review"),
+    hint: t("review-changes-before-a-commit-or-pr"),
     description: "Use when reviewing code changes for bugs, regressions, and missing tests.",
     body: [
-      "## Когда применять",
-      "Используйте, когда нужно проверить изменения перед коммитом или PR.",
+      t("when-to-use"),
+      t("use-when-you-need-to-review-changes-before-a-com"),
       "",
-      "## Порядок действий",
-      "1. Прочитайте описание задачи и просмотрите дифф целиком.",
-      "2. Проверьте граничные случаи, обработку ошибок и обратную совместимость.",
-      "3. Убедитесь, что изменения покрыты тестами, и запустите нужные проверки.",
-      "4. Перечислите найденные проблемы по важности и дайте конкретные рекомендации.",
+      t("steps"),
+      t("1-read-the-task-description-and-review-the-whole"),
+      t("2-check-edge-cases-error-handling-and-backward-c"),
+      t("3-make-sure-the-changes-are-covered-by-tests-and"),
+      t("4-list-the-problems-you-found-by-severity-and-gi"),
       "",
-      "## Результат",
-      "Краткий отчёт: блокеры, замечания и что именно было проверено.",
+      t("result"),
+      t("a-short-report-blockers-remarks-and-what-exactly"),
     ].join("\n"),
   },
   {
     id: "debug",
-    title: "Отладка",
-    hint: "Поиск причины ошибки или падающего теста",
+    title: t("debugging"),
+    hint: t("find-the-cause-of-an-error-or-a-failing-test"),
     description: "Use when investigating a bug, failing test, or unexpected behavior.",
     body: [
-      "## Когда применять",
-      "Используйте при воспроизведении ошибки, падении теста или неожиданном поведении.",
+      t("when-to-use"),
+      t("use-when-reproducing-an-error-a-failing-test-or"),
       "",
-      "## Порядок действий",
-      "1. Сформулируйте ожидаемое и фактическое поведение.",
-      "2. Соберите минимальный воспроизводимый пример и логи.",
-      "3. Проверяйте гипотезы по одной, фиксируя результат каждой проверки.",
-      "4. Исправьте причину, добавьте регрессионный тест и прогоните проверки.",
+      t("steps"),
+      t("1-state-the-expected-and-the-actual-behavior"),
+      t("2-collect-a-minimal-reproducible-example-and-the"),
+      t("3-test-hypotheses-one-at-a-time-recording-the-re"),
+      t("4-fix-the-cause-add-a-regression-test-and-run-th"),
       "",
-      "## Результат",
-      "Причина, исправление и тест, который не позволит ошибке вернуться.",
+      t("result"),
+      t("the-cause-the-fix-and-a-test-that-keeps-the-bug"),
     ].join("\n"),
   },
   {
     id: "docs",
-    title: "Документация",
-    hint: "Обновление README, гайдов и описаний команд",
+    title: t("documentation"),
+    hint: t("update-readme-guides-and-command-descriptions"),
     description: "Use when updating README, guides, or API documentation.",
     body: [
-      "## Когда применять",
-      "Используйте, когда изменился публичный контракт, команда или пользовательский сценарий.",
+      t("when-to-use"),
+      t("use-when-a-public-contract-a-command-or-a-user-s"),
       "",
-      "## Порядок действий",
-      "1. Найдите все места, где упоминается изменившееся поведение.",
-      "2. Обновите примеры и команды так, чтобы их можно было скопировать.",
-      "3. Проверьте ссылки, скриншоты и формулировки на актуальность.",
-      "4. Пройдите инструкцию глазами нового пользователя.",
+      t("steps"),
+      t("1-find-every-place-that-mentions-the-changed-beh"),
+      t("2-update-examples-and-commands-so-they-can-be-co"),
+      t("3-check-links-screenshots-and-wording-for-accura"),
+      t("4-walk-through-the-instructions-as-a-new-user"),
       "",
-      "## Результат",
-      "Документация совпадает с фактическим поведением продукта.",
+      t("result"),
+      t("the-documentation-matches-how-the-product-actual"),
     ].join("\n"),
   },
-];
+  ];
+}
 
 type GlyphName =
   | "alert"
@@ -244,9 +247,9 @@ function formatNumber(value: number): string {
 function usageWord(value: number): string {
   const mod10 = value % 10;
   const mod100 = value % 100;
-  if (mod10 === 1 && mod100 !== 11) return "использование";
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return "использования";
-  return "использований";
+  if (mod10 === 1 && mod100 !== 11) return t("use");
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return t("uses");
+  return t("uses-2");
 }
 
 function renderInline(text: string, keyPrefix: string): ReactNode[] {
@@ -374,7 +377,7 @@ function MarkdownPreview({ body }: { body: string }) {
     <div className="min-h-[320px] px-4 py-3 text-sm text-foreground md:min-h-[380px]">
       {blocks.length > 0 ? blocks : (
         <p className="text-sm text-muted-foreground">
-          Здесь появится предпросмотр навыка: заголовки, списки, команды и примеры кода.
+          {t("the-skill-preview-appears-here-headings-lists-co")}
         </p>
       )}
     </div>
@@ -456,24 +459,24 @@ export function SkillEditorModal({
   const descriptionValue = description.trim();
   const bodyValue = body.trim();
   const nameError = !nameValue
-    ? "Имя навыка обязательно."
+    ? t("a-skill-name-is-required")
     : nameValue.length < SKILL_EDITOR_LIMITS.nameMin || nameValue.length > nameMax || !SKILL_NAME_RULE.test(nameValue)
-      ? "Имя: 2–60 символов, только строчные латинские буквы, цифры и дефис."
+      ? t("name-2-60-characters-lowercase-latin-letters-dig")
       : null;
   const descriptionError = !descriptionValue
-    ? "Опишите, когда использовать навык."
+    ? t("describe-when-to-use-the-skill")
     : descriptionValue.length > descriptionMax
-      ? `Описание не должно быть длиннее ${descriptionMax} символов.`
+      ? t("the-description-must-not-be-longer-than-p0-chara", { p0: descriptionMax })
       : !SKILL_DESCRIPTION_TRIGGER.test(descriptionValue)
-        ? "Начните описание с триггера «Use when…» или «Используй…»."
+        ? t("start-the-description-with-a-trigger-such-as-use")
         : null;
   const combinedChars = descriptionValue.length + bodyValue.length;
   const bodyError = !bodyValue
-    ? "Добавьте пошаговую процедуру для агента."
+    ? t("add-a-step-by-step-procedure-for-the-agent")
     : bodyValue.length < SKILL_EDITOR_LIMITS.bodyMin
-      ? `Процедура должна быть не короче ${SKILL_EDITOR_LIMITS.bodyMin} символов.`
+      ? t("the-procedure-must-be-at-least-p0-characters-lon", { p0: SKILL_EDITOR_LIMITS.bodyMin })
       : bodyValue.length > bodyMax || combinedChars > SKILL_EDITOR_LIMITS.totalMax
-        ? `Описание и процедура вместе не должны превышать ${SKILL_EDITOR_LIMITS.totalMax} символов.`
+        ? t("description-and-procedure-together-must-not-exce", { p0: SKILL_EDITOR_LIMITS.totalMax })
         : null;
   const showNameError = Boolean(nameError && (submitAttempted || touched.name));
   const showDescriptionError = Boolean(descriptionError && (submitAttempted || touched.description));
@@ -487,9 +490,9 @@ export function SkillEditorModal({
   const bodyChars = bodyValue.length;
   const linesCount = body ? body.split(/\r?\n/).length : 0;
   const checks = [
-    { ok: !nameError, soft: false, label: "Имя навыка корректно" },
-    { ok: !descriptionError, soft: false, label: "Триггер и описание корректны" },
-    { ok: !bodyError, soft: false, label: "Процедура описана подробно (от 40 символов)" },
+    { ok: !nameError, soft: false, label: t("skill-name-is-valid") },
+    { ok: !descriptionError, soft: false, label: t("trigger-and-description-are-valid") },
+    { ok: !bodyError, soft: false, label: t("procedure-is-detailed-40-characters") },
   ];
   const completeCount = checks.filter((check) => check.ok).length;
   const completeness = Math.round((completeCount / checks.length) * 100);
@@ -537,7 +540,7 @@ export function SkillEditorModal({
         onSuccess(result.message);
         return;
       }
-      setSaveError(result.message || "Не удалось сохранить навык");
+      setSaveError(result.message || t("could-not-save-the-skill"));
     }, (cause: unknown) => {
       setSaveError(cause instanceof Error ? cause.message : String(cause));
     }).finally(() => setSaving(false));
@@ -594,7 +597,7 @@ export function SkillEditorModal({
     setAiMessage(null);
   };
 
-  const insertMarkdown = (before: string, after = "", placeholder = "текст") => {
+  const insertMarkdown = (before: string, after = "", placeholder = t("text")) => {
     const node = bodyRef.current;
     const start = node && typeof node.selectionStart === "number" ? node.selectionStart : body.length;
     const end = node && typeof node.selectionEnd === "number" ? node.selectionEnd : body.length;
@@ -638,7 +641,7 @@ export function SkillEditorModal({
       skillScope: projectId ? "project" : "global",
     }).then((result) => {
       if (!result.ok) {
-        setAiError(result.message || "Не удалось обновить навык с помощью агента");
+        setAiError(result.message || t("could-not-update-the-skill-with-the-agent"));
         return;
       }
       let changed = false;
@@ -662,13 +665,13 @@ export function SkillEditorModal({
         }
       }
       if (!changed) {
-        setAiMessage("Агент не изменил выбранный текст.");
+        setAiMessage(t("the-agent-did-not-change-the-selected-text"));
         return;
       }
-      const baseMessage = result.message?.trim() || "Текст обновлён агентом.";
-      setAiMessage(baseMessage.includes("не сохран")
+      const baseMessage = result.message?.trim() || t("the-text-was-updated-by-the-agent");
+      setAiMessage(baseMessage.includes(t("not-saved"))
         ? baseMessage
-        : `${baseMessage} Изменения не сохранены — проверьте и нажмите «Сохранить».`);
+        : t("p0-changes-are-not-saved-review-them-and-click-s", { p0: baseMessage }));
     }, (cause: unknown) => {
       setAiError(cause instanceof Error ? cause.message : String(cause));
     }).finally(() => setAiBusy(null));
@@ -681,7 +684,7 @@ export function SkillEditorModal({
     setBody(previous);
     setSaveError(null);
     setAiError(null);
-    setAiMessage("Содержимое возвращено к версии до ИИ-обновления. Изменения не сохранены.");
+    setAiMessage(t("content-restored-to-the-version-before-the-ai-up"));
   };
 
   const aiButton = (
@@ -696,7 +699,7 @@ export function SkillEditorModal({
         type="button"
         aria-label={ariaLabel}
         aria-busy={busy || undefined}
-        title={`${ariaLabel}. Модель берётся из настроек «Режимы диалога».`}
+        title={t("p0-the-model-comes-from-the-chat-modes-settings", { p0: ariaLabel })}
         disabled={!onAiUpdate || locked || !name.trim()}
         onClick={() => runAi(target)}
         className={cn(
@@ -718,10 +721,10 @@ export function SkillEditorModal({
   };
 
   const scopeBadge = mode === "edit"
-    ? meta?.scope === "project" ? (meta.projectName ?? "Проект") : "Глобально"
-    : targetProject ? targetProject.name : "Глобально";
-  const statusLabel = meta?.status === "draft" ? "Черновик" : meta?.status === "active" ? "Активен" : null;
-  const ariaTitle = mode === "edit" ? `Редактор Skills · ${initial.name}` : "Новый Skill";
+    ? meta?.scope === "project" ? (meta.projectName ?? t("common.project")) : t("common.global")
+    : targetProject ? targetProject.name : t("common.global");
+  const statusLabel = meta?.status === "draft" ? t("common.draft") : meta?.status === "active" ? t("active") : null;
+  const ariaTitle = mode === "edit" ? t("skills-editor-p0", { p0: initial.name }) : t("new-skill");
 
   return createPortal(
     <div data-bb-plugin="aks">
@@ -750,11 +753,11 @@ export function SkillEditorModal({
                   Skills
                 </span>
                 <span aria-hidden="true">/</span>
-                <span>{isNew ? "Новый навык" : "Редактор навыка"}</span>
+                <span>{isNew ? t("new-skill-2") : t("skill-editor")}</span>
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-2">
                 <h2 className="text-lg font-semibold leading-tight">
-                  {isNew ? "Новый Skill" : "Редактор навыка"}
+                  {isNew ? t("new-skill") : t("skill-editor")}
                 </h2>
                 {!isNew ? (
                   <span className="rounded-md bg-muted px-2 py-0.5 font-mono text-xs text-muted-foreground">
@@ -781,8 +784,8 @@ export function SkillEditorModal({
             <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
-                aria-label={expanded ? "Свернуть редактор" : "Развернуть редактор"}
-                title={expanded ? "Свернуть редактор" : "Развернуть на весь экран"}
+                aria-label={expanded ? t("collapse-editor") : t("expand-editor")}
+                title={expanded ? t("collapse-editor") : t("expand-to-full-screen")}
                 onClick={() => setExpanded((current) => !current)}
                 className="inline-flex size-9 cursor-pointer items-center justify-center rounded-lg border border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
@@ -790,8 +793,8 @@ export function SkillEditorModal({
               </button>
               <button
                 type="button"
-                aria-label="Закрыть"
-                title="Закрыть (Esc)"
+                aria-label={t("common.close")}
+                title={t("skillsSh.closeEsc")}
                 onClick={requestClose}
                 className="inline-flex size-9 cursor-pointer items-center justify-center rounded-lg border border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
@@ -820,21 +823,21 @@ export function SkillEditorModal({
                 <div className="min-w-0">
                   <label htmlFor={nameId} className="block">
                     <span className="flex items-center justify-between gap-2 text-sm font-medium">
-                      <span>Имя (slug)</span>
+                      <span>{t("name-slug")}</span>
                       <span className={cn("font-mono text-[11px] tabular-nums", name.length > nameMax ? "text-destructive" : "text-muted-foreground")}>
                         {name.length} / {nameMax}
                       </span>
                     </span>
                     <span className="mt-1 block text-xs text-muted-foreground">
                       {isNew
-                        ? "2–60 символов: строчные латинские буквы, цифры и дефис. Например, release-check."
-                        : "Имя существующего навыка нельзя изменить, чтобы не сломать ссылки на него."}
+                        ? t("2-60-characters-lowercase-latin-letters-digits-a")
+                        : t("the-name-of-an-existing-skill-cannot-be-changed")}
                     </span>
                     <input
                       ref={nameRef}
                       id={nameId}
                       name="skill-name"
-                      aria-label="Имя навыка"
+                      aria-label={t("skill-name")}
                       aria-invalid={showNameError || undefined}
                       aria-describedby={showNameError ? `${nameId}-error` : undefined}
                       value={name}
@@ -876,14 +879,14 @@ export function SkillEditorModal({
                 </div>
 
                 <div className="min-w-0">
-                  <span className="block text-sm font-medium">Область</span>
+                  <span className="block text-sm font-medium">{t("common.scope")}</span>
                   {isNew ? (
                     <>
                       <span className="mt-1 block text-xs text-muted-foreground">
-                        Глобально или в одном проекте BB.
+                        {t("global-or-within-a-single-bb-project")}
                       </span>
                       <select
-                        aria-label="Область навыка"
+                        aria-label={t("skill-scope")}
                         value={projectId}
                         disabled={locked}
                         onChange={(event) => {
@@ -894,7 +897,7 @@ export function SkillEditorModal({
                         }}
                         className={cn(FIELD_CLASS, "mt-2 cursor-pointer")}
                       >
-                        <option value="">Глобально</option>
+                        <option value="">{t("common.global")}</option>
                         {projectOptions.map((project) => (
                           <option key={project.id} value={project.bbProjectId ?? ""}>{project.name}</option>
                         ))}
@@ -903,7 +906,7 @@ export function SkillEditorModal({
                   ) : (
                     <>
                       <span className="mt-1 block text-xs text-muted-foreground">
-                        {meta?.scope === "project" ? "Проектный навык" : "Общий каталог AKS"}
+                        {meta?.scope === "project" ? t("project-skill") : t("shared-aks-catalog")}
                       </span>
                       <div className="mt-2 flex min-h-10 items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-sm text-muted-foreground">
                         <Glyph name="file" className="size-4" />
@@ -917,21 +920,21 @@ export function SkillEditorModal({
               <div className="mt-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <label htmlFor={descriptionId} className="text-sm font-medium">Когда использовать</label>
-                    {aiButton("description", "Улучшить", "Улучшить описание с агентом")}
+                    <label htmlFor={descriptionId} className="text-sm font-medium">{t("when-to-use-2")}</label>
+                    {aiButton("description", t("improve"), t("improve-description-with-the-agent"))}
                   </div>
                   <span className={cn("font-mono text-[11px] tabular-nums", description.length > descriptionMax ? "text-destructive" : description.length > descriptionMax * 0.9 ? "text-amber-600 dark:text-amber-300" : "text-muted-foreground")}>
                     {description.length} / {descriptionMax}
                   </span>
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Одно-два предложения до {descriptionMax} символов с триггером «Use when…» или «Используй…»: когда агенту открывать навык.
+                  {t("one-or-two-sentences-up-to")} {descriptionMax} {t("characters-with-a-use-when-or-trigger-when-the-a")}
                 </p>
                 <input
                   ref={descriptionRef}
                   id={descriptionId}
                   name="skill-description"
-                  aria-label="Когда использовать"
+                  aria-label={t("when-to-use-2")}
                   aria-invalid={showDescriptionError || undefined}
                   aria-describedby={showDescriptionError ? `${descriptionId}-error` : undefined}
                   value={description}
@@ -968,27 +971,27 @@ export function SkillEditorModal({
               <div className="mt-5">
                 <div className="flex flex-wrap items-end justify-between gap-2">
                   <div className="min-w-0">
-                    <label htmlFor={bodyId} className="text-sm font-medium">Процедура</label>
+                    <label htmlFor={bodyId} className="text-sm font-medium">{t("procedure")}</label>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      Пошаговая инструкция для агента. Поддерживается Markdown: заголовки, списки, команды и блоки кода.
+                      {t("step-by-step-instructions-for-the-agent-markdown")}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center justify-end gap-2">
                     {bodyHistory.length > 0 ? (
                       <button
                         type="button"
-                        aria-label="Откатить содержимое к версии до ИИ"
-                        title="Вернуть содержимое, которое было до ИИ-обновления"
+                        aria-label={t("revert-content-to-the-pre-ai-version")}
+                        title={t("restore-the-content-from-before-the-ai-update")}
                         disabled={locked}
                         onClick={rollbackBody}
                         className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
                       >
                         <Glyph name="undo" className="size-3.5" />
-                        Откатить
+                        {t("revert")}
                         {bodyHistory.length > 1 ? <span className="tabular-nums opacity-70">{bodyHistory.length}</span> : null}
                       </button>
                     ) : null}
-                    {aiButton("body", "Улучшить", "Улучшить содержимое с агентом")}
+                    {aiButton("body", t("improve"), t("improve-content-with-the-agent"))}
                     <div className="inline-flex shrink-0 rounded-lg border border-border bg-muted/40 p-0.5">
                       <button
                         type="button"
@@ -1000,7 +1003,7 @@ export function SkillEditorModal({
                         )}
                       >
                         <Glyph name="edit" className="size-3.5" />
-                        Редактор
+                        {t("editor")}
                       </button>
                       <button
                         type="button"
@@ -1012,7 +1015,7 @@ export function SkillEditorModal({
                         )}
                       >
                         <Glyph name="eye" className="size-3.5" />
-                        Предпросмотр
+                        {t("preview")}
                       </button>
                     </div>
                   </div>
@@ -1024,11 +1027,11 @@ export function SkillEditorModal({
                       <div className="flex flex-wrap items-center gap-1">
                         <button
                           type="button"
-                          aria-label="Добавить заголовок"
-                          title="Заголовок раздела"
+                          aria-label={t("add-heading")}
+                          title={t("section-heading")}
                           disabled={locked}
                           onMouseDown={(event) => event.preventDefault()}
-                          onClick={() => insertMarkdown("## ", "\n", "Заголовок раздела")}
+                          onClick={() => insertMarkdown("## ", "\n", t("section-heading"))}
                           className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
                         >
                           <Glyph name="heading" className="size-3.5" />
@@ -1036,45 +1039,45 @@ export function SkillEditorModal({
                         </button>
                         <button
                           type="button"
-                          aria-label="Добавить жирный текст"
-                          title="Жирный текст"
+                          aria-label={t("add-bold-text")}
+                          title={t("bold-text")}
                           disabled={locked}
                           onMouseDown={(event) => event.preventDefault()}
-                          onClick={() => insertMarkdown("**", "**", "важно")}
+                          onClick={() => insertMarkdown("**", "**", t("important"))}
                           className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
                         >
                           <Glyph name="bold" className="size-3.5" />
-                          Жирный
+                          {t("bold")}
                         </button>
                         <button
                           type="button"
-                          aria-label="Добавить список"
-                          title="Маркированный список"
+                          aria-label={t("add-list")}
+                          title={t("bulleted-list")}
                           disabled={locked}
                           onMouseDown={(event) => event.preventDefault()}
-                          onClick={() => insertMarkdown("- ", "\n", "Пункт списка")}
+                          onClick={() => insertMarkdown("- ", "\n", t("list-item"))}
                           className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
                         >
                           <Glyph name="list" className="size-3.5" />
-                          Список
+                          {t("list")}
                         </button>
                         <button
                           type="button"
-                          aria-label="Добавить блок кода"
-                          title="Блок кода"
+                          aria-label={t("add-code-block")}
+                          title={t("code-block")}
                           disabled={locked}
                           onMouseDown={(event) => event.preventDefault()}
-                          onClick={() => insertMarkdown("\n```\n", "\n```\n", "команда")}
+                          onClick={() => insertMarkdown("\n```\n", "\n```\n", t("command"))}
                           className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
                         >
                           <Glyph name="code" className="size-3.5" />
-                          Код
+                          {t("common.code")}
                         </button>
                       </div>
                     ) : (
                       <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
                         <Glyph name="eye" className="size-3.5" />
-                        Так навык увидят агенты после публикации
+                        {t("this-is-how-agents-will-see-the-skill-after-publ")}
                       </span>
                     )}
                     <span className="text-[11px] text-muted-foreground">Markdown</span>
@@ -1085,7 +1088,7 @@ export function SkillEditorModal({
                       ref={bodyRef}
                       id={bodyId}
                       name="skill-body"
-                      aria-label="Процедура навыка"
+                      aria-label={t("skill-procedure")}
                       aria-invalid={showBodyError || undefined}
                       aria-describedby={showBodyError ? `${bodyId}-error` : `${bodyId}-counter`}
                       value={body}
@@ -1100,7 +1103,7 @@ export function SkillEditorModal({
                         }
                       }}
                       onChange={(event) => updateBody(event.target.value)}
-                      placeholder={"## Порядок действий\n1. Проверьте условие.\n2. Выполните команду `npm test`.\n3. Опишите результат."}
+                      placeholder={t("steps-1-check-the-condition-2-run-npm-test-3-des")}
                       className="block min-h-[320px] w-full resize-y border-0 bg-background px-4 py-3 font-mono text-base leading-6 text-foreground outline-none placeholder:text-muted-foreground/60 focus-visible:ring-0 disabled:bg-muted/30 sm:text-[13px] md:min-h-[380px]"
                     />
                   </div>
@@ -1111,7 +1114,7 @@ export function SkillEditorModal({
                           {name.trim() || "skill-name"}
                         </div>
                         <p className="mt-1 text-xs text-muted-foreground">
-                          {description.trim() || "Описание появится здесь"}
+                          {description.trim() || t("the-description-will-appear-here")}
                         </p>
                       </div>
                       <MarkdownPreview body={body} />
@@ -1121,14 +1124,14 @@ export function SkillEditorModal({
 
                 <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
                   <span id={`${bodyId}-counter`}>
-                    {linesCount} строк · {body.length} / {bodyMax} символов
+                    {linesCount} {t("lines")} {body.length} / {bodyMax} {t("characters")}
                   </span>
                   <span className={bodyError ? "text-destructive" : "text-emerald-700 dark:text-emerald-300"}>
                     {bodyChars < SKILL_EDITOR_LIMITS.bodyMin
-                      ? `Ещё ${Math.max(0, SKILL_EDITOR_LIMITS.bodyMin - bodyChars)} симв. до минимума`
+                      ? t("p0-more-chars-to-the-minimum", { p0: Math.max(0, SKILL_EDITOR_LIMITS.bodyMin - bodyChars) })
                       : combinedChars > SKILL_EDITOR_LIMITS.totalMax
-                        ? "Превышен общий лимит описания и процедуры"
-                        : "Процедура достаточно подробная"}
+                        ? t("description-and-procedure-exceed-the-combined-li")
+                        : t("procedure-is-detailed-enough")}
                   </span>
                 </div>
                 {showBodyError ? (
@@ -1149,19 +1152,19 @@ export function SkillEditorModal({
                   <section className="rounded-xl border border-primary/20 bg-primary/5 p-3.5">
                     <h3 className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
                       <Glyph name="sparkles" className="size-3.5 text-primary" />
-                      ИИ-помощник
+                      {t("ai-assistant")}
                     </h3>
                     <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
-                      Использует модель из настроек «Режимы диалога». Результат не сохраняется автоматически — проверьте и нажмите «Сохранить».
+                      {t("uses-the-model-from-the-chat-modes-settings-the")}
                     </p>
                     {aiButton(
                       "skill",
-                      "Улучшить навык целиком",
-                      "Улучшить весь навык с агентом",
+                      t("improve-the-whole-skill"),
+                      t("improve-the-entire-skill-with-the-agent"),
                       "mt-2.5 w-full",
                     )}
                     <p className="mt-2 text-[11px] leading-4 text-muted-foreground">
-                      Отдельные поля можно обновить кнопками с иконкой магии рядом с описанием и содержимым.
+                      {t("individual-fields-can-be-updated-with-the-magic")}
                     </p>
                   </section>
                 ) : null}
@@ -1169,26 +1172,26 @@ export function SkillEditorModal({
                 {!isNew && meta ? (
                   <section className="rounded-xl border border-border bg-background p-3.5">
                     <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-                      О навыке
+                      {t("about-the-skill")}
                     </h3>
                     <dl className="mt-2.5 grid gap-2 text-xs">
                       <div className="flex items-center justify-between gap-2">
-                        <dt className="text-muted-foreground">Использований</dt>
+                        <dt className="text-muted-foreground">{t("uses-3")}</dt>
                         <dd className="font-medium tabular-nums">
-                          {`${formatNumber(meta.usageCount ?? 0)} ${usageWord(meta.usageCount ?? 0)} за 30 дней`}
+                          {t("p0-p1-in-30-days", { p0: formatNumber(meta.usageCount ?? 0), p1: usageWord(meta.usageCount ?? 0) })}
                         </dd>
                       </div>
                       <div className="flex items-center justify-between gap-2">
-                        <dt className="text-muted-foreground">Обновлён</dt>
+                        <dt className="text-muted-foreground">{t("native.updated")}</dt>
                         <dd className="font-medium">{formatUpdatedAt(meta.updatedAt)}</dd>
                       </div>
                       <div className="flex items-center justify-between gap-2">
-                        <dt className="text-muted-foreground">Статус</dt>
+                        <dt className="text-muted-foreground">{t("common.status")}</dt>
                         <dd className="font-medium">{statusLabel ?? "—"}</dd>
                       </div>
                     </dl>
                     <p className="mt-2.5 border-t border-border pt-2.5 text-[11px] leading-4 text-muted-foreground">
-                      Изменения сохраняются как черновик. Опубликуйте навык в списке, чтобы он стал доступен агентам.
+                      {t("changes-are-saved-as-a-draft-publish-the-skill-i")}
                     </p>
                   </section>
                 ) : null}
@@ -1197,13 +1200,13 @@ export function SkillEditorModal({
                   <section className="rounded-xl border border-border bg-background p-3.5">
                     <h3 className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
                       <Glyph name="file" className="size-3.5 text-primary" />
-                      Быстрый старт
+                      {t("quick-start")}
                     </h3>
                     <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
-                      Готовая основа процедуры — её можно сразу дополнить под задачу.
+                      {t("a-ready-made-procedure-skeleton-you-can-extend-f")}
                     </p>
                     <div className="mt-2.5 grid gap-1.5">
-                      {TEMPLATES.map((template) => (
+                      {skillTemplates().map((template) => (
                         <button
                           key={template.id}
                           type="button"
@@ -1225,7 +1228,7 @@ export function SkillEditorModal({
 
                 <section className="rounded-xl border border-border bg-background p-3.5">
                   <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-semibold text-foreground">Готовность</h3>
+                    <h3 className="text-xs font-semibold text-foreground">{t("readiness")}</h3>
                     <span className="text-[11px] tabular-nums text-muted-foreground">{completeness}%</span>
                   </div>
                   <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted">
@@ -1249,26 +1252,26 @@ export function SkillEditorModal({
                 <section className="rounded-xl border border-primary/15 bg-primary/5 p-3.5">
                   <h3 className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
                     <Glyph name="bulb" className="size-3.5 text-primary" />
-                    Подсказки
+                    {t("tips")}
                   </h3>
                   <ul className="mt-2 space-y-2 text-[11px] leading-4 text-muted-foreground">
-                    <li>Триггер в «Когда использовать» помогает роутеру выбрать навык среди остальных.</li>
-                    <li>Пишите процедуру шагами: что проверить, какие команды запустить и как убедиться в результате.</li>
-                    <li>Несохранённый черновик не попадёт к агентам до публикации в списке.</li>
+                    <li>{t("the-trigger-in-when-to-use-helps-the-router-pick")}</li>
+                    <li>{t("write-the-procedure-in-steps-what-to-check-which")}</li>
+                    <li>{t("an-unsaved-draft-will-not-reach-agents-until-it")}</li>
                   </ul>
                 </section>
 
                 <section className="rounded-xl border border-border bg-background p-3.5">
-                  <h3 className="text-xs font-semibold text-foreground">Горячие клавиши</h3>
+                  <h3 className="text-xs font-semibold text-foreground">{t("keyboard-shortcuts")}</h3>
                   <div className="mt-2 grid gap-1.5 text-[11px] text-muted-foreground">
                     <div className="flex items-center justify-between gap-2">
-                      <span>Сохранить</span>
+                      <span>{t("common.save")}</span>
                       <kbd className="rounded border border-border bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-foreground">
                         {shortcutModifier} + S
                       </kbd>
                     </div>
                     <div className="flex items-center justify-between gap-2">
-                      <span>Закрыть</span>
+                      <span>{t("common.close")}</span>
                       <kbd className="rounded border border-border bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-foreground">
                         Esc
                       </kbd>
@@ -1283,8 +1286,8 @@ export function SkillEditorModal({
             {confirmDiscard ? (
               <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
                 <div>
-                  <b className="block text-sm">Закрыть без сохранения?</b>
-                  <span>Изменения в навыке ещё не сохранены.</span>
+                  <b className="block text-sm">{t("close-without-saving")}</b>
+                  <span>{t("the-skill-changes-are-not-saved-yet")}</span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
@@ -1292,14 +1295,14 @@ export function SkillEditorModal({
                     onClick={() => setConfirmDiscard(false)}
                     className="cursor-pointer rounded-lg border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
-                    Остаться
+                    {t("stay")}
                   </button>
                   <button
                     type="button"
                     onClick={onClose}
                     className="cursor-pointer rounded-lg border border-amber-600/40 bg-amber-600/15 px-2.5 py-1.5 text-xs font-medium text-amber-900 transition-colors hover:bg-amber-600/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-amber-100"
                   >
-                    Закрыть без сохранения
+                    {t("close-without-saving-2")}
                   </button>
                 </div>
               </div>
@@ -1318,15 +1321,15 @@ export function SkillEditorModal({
                 {aiBusy ? (
                   <span className="inline-flex items-center gap-1.5 text-primary">
                     <Glyph name="sparkles" className="size-3.5 motion-safe:animate-pulse" />
-                    Агент обновляет навык…
+                    {t("the-agent-is-updating-the-skill")}
                   </span>
                 ) : dirty ? (
                   <span className="inline-flex items-center gap-1.5 text-amber-700 dark:text-amber-300">
                     <span className="size-1.5 rounded-full bg-amber-500" aria-hidden="true" />
-                    Есть несохранённые изменения
+                    {t("there-are-unsaved-changes")}
                   </span>
                 ) : (
-                  <span>Изменений нет</span>
+                  <span>{t("no-changes")}</span>
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -1336,14 +1339,14 @@ export function SkillEditorModal({
                   onClick={requestClose}
                   className="cursor-pointer rounded-lg border border-border bg-background px-3 py-1.5 text-sm text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
                 >
-                  Отмена
+                  {t("common.cancel")}
                 </button>
                 <button
                   type="button"
                   disabled={!canSave}
                   aria-busy={saving || undefined}
                   onClick={submit}
-                  title={`Сохранить (${shortcutModifier}+S)`}
+                  title={t("save-p0-s", { p0: shortcutModifier })}
                   className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-primary px-3.5 py-1.5 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
                 >
                   {saving ? (
@@ -1354,7 +1357,7 @@ export function SkillEditorModal({
                   ) : (
                     <Glyph name="save" className="size-4" />
                   )}
-                  Сохранить
+                  {t("common.save")}
                 </button>
               </div>
             </div>

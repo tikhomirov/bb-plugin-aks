@@ -2,8 +2,24 @@
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, within } from "@testing-library/react";
-import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import { loadPluginApp as loadPluginAppRaw, renderSlot as renderSlotRaw } from "@get-bb/plugin-sdk/testing/app";
+import { setLocale } from "../lib/i18n";
 import { SearchableSelect } from "../components/searchable-select";
+
+// Most UI tests assert the Russian wording, so they pin the Russian locale.
+// English is the default base locale and is covered by tests/i18n.test.ts.
+const loadPluginApp: typeof loadPluginAppRaw = ((...args: Parameters<typeof loadPluginAppRaw>) => {
+  setLocale("ru");
+  return loadPluginAppRaw(...args);
+}) as typeof loadPluginAppRaw;
+
+const renderSlot: typeof renderSlotRaw = ((registration: Parameters<typeof renderSlotRaw>[0], props: never, options?: Parameters<typeof renderSlotRaw>[2]) => {
+  setLocale("ru");
+  return renderSlotRaw(registration, props, {
+    ...options,
+    settings: { uiLanguage: "ru", ...(options?.settings ?? {}) },
+  } as Parameters<typeof renderSlotRaw>[2]);
+}) as typeof renderSlotRaw;
 import { NativeProjectSettingsSection, parseNativeProjectSettingsRoute } from "../components/native-project-settings";
 import app from "../app";
 
@@ -75,6 +91,7 @@ function dashboard(overrides: Record<string, unknown> = {}) {
       error: null,
     },
     settings: {
+      uiLanguage: "ru",
       autoDisableConflicts: true,
       extraConflictingPlugins: "",
       memoryHostId: "",
@@ -1226,7 +1243,7 @@ describe("AKS Memory page", () => {
       fireEvent.click(slot.getByRole("button", { name: /предложений памяти/ }));
       await vi.waitFor(() => expect(
         (slot.getByRole("combobox", { name: "Фильтр" }) as HTMLSelectElement).value,
-      ).toBe("Предложена"));
+      ).toBe("proposed"));
     } finally {
       slot.lifecycle.unmount();
     }
@@ -1549,7 +1566,7 @@ describe("AKS Memory page", () => {
     try {
       await slot.findByText("m_1 · Active fact");
       expect(slot.getByRole("columnheader", { name: "Версия" })).toBeTruthy();
-      fireEvent.change(slot.getByRole("combobox", { name: "Фильтр" }), { target: { value: "Предложена" } });
+      fireEvent.change(slot.getByRole("combobox", { name: "Фильтр" }), { target: { value: "proposed" } });
       await vi.waitFor(() => expect(slot.queryByText("m_1 · Active fact")).toBeNull());
       expect(slot.getByText("m_2 · Proposed rule")).toBeTruthy();
       fireEvent.click(slot.getByText("Поля таблицы"));
@@ -2430,10 +2447,10 @@ it("renders AKS project settings inside native project settings", async () => {
       "/api/v1/plugins/aks/rpc/dashboard",
       expect.objectContaining({ method: "POST" }),
     );
-    expect(view.getByText("AKS внедрён")).toBeTruthy();
+    expect(view.getByText("AKS adopted")).toBeTruthy();
     expect(view.getByText("quality.yml")).toBeTruthy();
     expect(view.getByText(/Check quality.yml gates/)).toBeTruthy();
-    const projectLink = view.getByRole("link", { name: "Открыть настройки проекта" });
+    const projectLink = view.getByRole("link", { name: "Open project settings" });
     expect(projectLink.getAttribute("href")).toBe("/plugins/aks/status?tab=projects&project=p_demo");
   } finally {
     view.unmount();

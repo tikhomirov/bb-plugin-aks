@@ -792,7 +792,7 @@ describe("vendored AKS tracker runtime", () => {
     expect(source).not.toMatch(/\bEventSource\b/);
     expect(source).not.toMatch(/\bsendBeacon\b/);
     expect(source).not.toMatch(/https?:\/\//);
-    expect(source).toContain("Интеграции");
+    expect(source).toContain("nav.integrations");
     expect(source).toContain("tracker_status");
   });
 });

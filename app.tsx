@@ -1,4 +1,5 @@
 import { AKSApp } from "./components/panel";
+import { applyLocale, normalizeLocale, t } from "@/lib/i18n";
 import { mountNativeProjectSettings } from "./components/native-project-settings";
 import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
@@ -13,6 +14,7 @@ import {
   useComposer,
   useRealtime,
   useRpc,
+  useSettings,
   type ExperimentalProviderModelPickerValue,
 } from "@get-bb/plugin-sdk/app";
 import type {
@@ -52,32 +54,13 @@ import { tabMeta, type TabId } from "./components/navigation";
 
 type AksThreadMode = "off" | "strategist" | "orchestrator" | "worker";
 
+/** The AKS plugin setting decides the interface language of every app surface. */
+function useAksUiLocale(): void {
+  const settings = useSettings();
+  applyLocale(normalizeLocale(settings.values?.uiLanguage));
+}
 
 
-const TASK_STATUS_LABEL: Record<string, string> = {
-  in_progress: "в работе",
-  blocked: "заблокирована",
-  done: "готово",
-  not_done: "не выполнено",
-  cancelled: "отменена",
-};
-
-const MEMORY_STATUS_LABEL: Record<string, string> = {
-  active: "активна",
-  proposed: "предложена",
-  disputed: "спорная",
-  stale: "устарела",
-  superseded: "заменена",
-  archived: "в архиве",
-};
-
-const SCOPE_LABEL: Record<string, string> = {
-  project: "проект",
-  global: "глобально",
-  domain: "домен",
-  task: "задача",
-  agent: "агент",
-};
 
 type ModeDefaultValue = ExperimentalProviderModelPickerValue;
 type ModeDefaultKey = AksThreadMode | `worker:${WorkerRoleOption}`;
@@ -128,8 +111,8 @@ function parseModeDefaults(raw: unknown): ModeDefaultsMap {
 }
 
 function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 Б";
-  const units = ["Б", "КБ", "МБ", "ГБ"];
+  if (!Number.isFinite(bytes) || bytes <= 0) return t("0-b");
+  const units = [t("b"), t("kb"), t("mb"), t("gb")];
   let value = bytes;
   let index = 0;
   while (value >= 1024 && index < units.length - 1) {
@@ -160,8 +143,8 @@ function formatDateTime(ms: number | null): string {
 function formatAge(createdAt: number | null): string {
   if (!createdAt) return "—";
   const days = Math.max(0, Math.floor((Date.now() - createdAt) / 86_400_000));
-  if (days === 0) return "сегодня";
-  return `${days} ${days === 1 ? "день" : days >= 2 && days <= 4 ? "дня" : "дней"}`;
+  if (days === 0) return t("today");
+  return `${days} ${days === 1 ? t("day") : days >= 2 && days <= 4 ? t("days") : t("days-2")}`;
 }
 
 function truncateMiddle(value: string, max = 52): string {
@@ -237,7 +220,7 @@ function RepoLink({ project }: { project: DashboardData["projects"][number] }) {
       title={project.repoUrl}
     >
       <Icon name={project.repoLabel === "GitHub" ? "GithubLogo" : "Globe"} className="size-3.5 shrink-0" aria-hidden />
-      <span className="truncate">{project.repoLabel ?? "Репозиторий"}</span>
+      <span className="truncate">{project.repoLabel ?? t("repository")}</span>
       <Icon name="ExternalLink" className="size-3 shrink-0" aria-hidden />
     </a>
   );
@@ -469,15 +452,15 @@ function aksModeLabel(mode: string, role: string | null): string {
 
 function aksModeDescription(mode: string, role: string | null): string {
   if (mode === "strategist") {
-    return "Роль стратега в режиме оркестратора: направление, ценность, стратегии, планы, циклы, решения и оркестрация worker-диалогов";
+    return t("strategist-role-in-orchestrator-mode-direction-v");
   }
   if (mode === "orchestrator") {
-    return "Режим оркестратора: задачи, гейты, проектные навыки, worker-диалоги BB и роль стратега";
+    return t("orchestrator-mode-tasks-gates-project-skills-bb");
   }
   if (mode === "worker") {
-    return `Worker-диалог (${role ?? DEFAULT_WORKER_ROLE}): только инструменты и обязанности этой роли, без оркестрации`;
+    return t("worker-chat-p0-only-the-tools-and-duties-of-this", { p0: role ?? DEFAULT_WORKER_ROLE });
   }
-  return "Обычный BB-агент: доступна только память AKS, задачи и гейты не создаются";
+  return t("regular-bb-agent-only-aks-memory-is-available-ta");
 }
 
 type ComposerProjectState = ThreadState["project"];
@@ -608,7 +591,7 @@ function useAksComposerMode(): {
     const profile = nextMode === "worker" ? workerDefaultKey(nextRole) : null;
     const configured = (profile ? modeDefaults[profile] : undefined) ?? modeDefaults[nextMode];
     if (!configured) return;
-    if (typeof api.setSelection !== "function") throw new Error("эта версия BB не поддерживает выбор модели через composer");
+    if (typeof api.setSelection !== "function") throw new Error(t("this-bb-version-does-not-support-model-selection"));
     const selection: Record<string, unknown> = {
       model: configured.model,
       reasoningLevel: configured.reasoningLevel,
@@ -629,13 +612,13 @@ function useAksComposerMode(): {
       : undefined;
     if (!threadId && !pendingModeSupported) {
       reportModeError(
-        new Error("Выбор режима AKS до создания диалога недоступен в этой версии BB"),
-        "Выбор режима AKS до создания диалога недоступен: создайте диалог и выберите режим в панели AKS этого диалога.",
+        new Error(t("choosing-the-aks-mode-before-creating-a-chat-is")),
+        t("choosing-the-aks-mode-before-creating-a-chat-is-2"),
       );
       return;
     }
     if (!threadId && !projectId) {
-      reportModeError(new Error("Не выбран проект для нового диалога"), "Не выбран проект для нового диалога");
+      reportModeError(new Error(t("no-project-selected-for-the-new-chat")), t("no-project-selected-for-the-new-chat"));
       return;
     }
     const run = async () => {
@@ -671,7 +654,7 @@ function useAksComposerMode(): {
         } catch (cause) {
           reportModeError(
             cause,
-            `Режим изменён, но модель по умолчанию не применена: ${errorMessage(cause)}`,
+            t("mode-changed-but-the-default-model-was-not-appli", { p0: errorMessage(cause) }),
           );
         }
         const needsPlan = modeNeedsPlan(nextMode, effectiveRole, {
@@ -732,39 +715,44 @@ function modeTone(mode: string, readiness: ProjectReadiness): ModeTone {
 
 type OrchestratorRoleOption = "orchestrator" | "strategist";
 
-const MODE_MENU_OPTIONS: ReadonlyArray<{
+function modeMenuOptions(): ReadonlyArray<{
   value: "off";
   label: string;
   hint: string;
-}> = [
-  { value: "off", label: "off", hint: "Обычный BB-агент: только память AKS" },
-];
+}> {
+  return [{ value: "off", label: "off", hint: t("regular-bb-agent-aks-memory-only") }];
+}
 
-const ORCHESTRATOR_ROLE_OPTIONS: ReadonlyArray<{
+function orchestratorRoleOptions(): ReadonlyArray<{
   value: OrchestratorRoleOption;
   label: string;
   hint: string;
-}> = [
-  { value: "orchestrator", label: "orchestrator", hint: "Цикл задач, worker-диалоги и гейты" },
-  { value: "strategist", label: "strategist", hint: "Стратегия, планы и решения" },
-];
+}> {
+  return [
+    { value: "orchestrator", label: "orchestrator", hint: t("task-cycle-worker-chats-and-gates") },
+    { value: "strategist", label: "strategist", hint: t("strategy-plans-and-decisions") },
+  ];
+}
 
-const WORKER_ROLE_HINTS: Record<WorkerRoleOption, string> = {
-  planner: "План, DoR и граф задач",
-  "test-writer": "Падающий RED-тест",
-  implementer: "Минимальный код до GREEN",
-  verifier: "Независимая проверка и вердикт",
-  researcher: "Read-only исследование проекта",
-};
+function workerRoleHints(): Record<WorkerRoleOption, string> {
+  return {
+    planner: t("plan-dor-and-the-task-graph"),
+    "test-writer": t("failing-red-test"),
+    implementer: t("minimal-code-to-green"),
+    verifier: t("independent-verification-and-verdict"),
+    researcher: t("read-only-project-research"),
+  };
+}
 
 function projectStatusText(project: ComposerProjectState, readiness: ProjectReadiness): string {
-  if (!project) return "Проект не определён — откройте AKS Memory";
-  if (readiness.ready) return "AKS внедрён в проект и готов к работе";
-  if (readiness.adopted) return "AKS внедрён, но проверки не настроены";
-  return "AKS пока не внедрён в проект";
+  if (!project) return t("project-not-determined-open-aks-memory");
+  if (readiness.ready) return t("aks-is-adopted-in-the-project-and-ready-to-work");
+  if (readiness.adopted) return t("aks-is-adopted-but-checks-are-not-configured");
+  return t("aks-is-not-adopted-in-the-project-yet");
 }
 
 function AksModeMenu() {
+  useAksUiLocale();
   const composer = useComposer();
   const navigate = useBbNavigate();
   const { mode, role, project, applyMode } = useAksComposerMode();
@@ -779,7 +767,7 @@ function AksModeMenu() {
   const active = mode !== "off";
   const label = aksModeLabel(mode, role);
   const description = mode === "worker"
-    ? `AKS: worker, роль ${role ?? DEFAULT_WORKER_ROLE}`
+    ? t("aks-worker-role-p0", { p0: role ?? DEFAULT_WORKER_ROLE })
     : aksModeLabel(mode, role);
   const activeOrchestratorRole: OrchestratorRoleOption | null = mode === "orchestrator" || mode === "strategist"
     ? mode
@@ -792,7 +780,7 @@ function AksModeMenu() {
         <button
           type="button"
           data-aks-mode={mode}
-          aria-label={`${description}. Открыть меню режимов AKS`}
+          aria-label={t("p0-open-the-aks-mode-menu", { p0: description })}
           title={`${description}. ${aksModeDescription(mode, role)}`}
           className={cn(
             "inline-flex shrink-0 items-center gap-1.5 rounded-md border text-xs font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
@@ -814,16 +802,16 @@ function AksModeMenu() {
         align="start"
         side={threadId ? "bottom" : "top"}
         sideOffset={6}
-        aria-label="Режим AKS"
+        aria-label={t("aks-mode")}
         data-aks-mode-menu=""
         className="w-64"
       >
-        <DropdownMenuLabel>Режим диалога</DropdownMenuLabel>
+        <DropdownMenuLabel>{t("chat-mode")}</DropdownMenuLabel>
         <DropdownMenuRadioGroup
           value={mode}
           onValueChange={(value) => applyMode(value as AksThreadMode)}
         >
-          {MODE_MENU_OPTIONS.map((option) => {
+          {modeMenuOptions().map((option) => {
             const optionTone = modeTone(option.value, readiness);
             const selected = mode === option.value;
             return (
@@ -857,18 +845,18 @@ function AksModeMenu() {
                 <span className="font-medium">orchestrator</span>
                 <span className="text-[11px] font-normal text-muted-foreground">
                   {activeOrchestratorRole
-                    ? `Роль: ${activeOrchestratorRole}`
-                    : "Задачи, worker-диалоги и стратегия"}
+                    ? t("role-p0", { p0: activeOrchestratorRole })
+                    : t("tasks-worker-chats-and-strategy")}
                 </span>
               </span>
             </DropdownMenuSubTrigger>
-            <DropdownMenuSubContent aria-label="Роль оркестратора" className="w-64">
-              <DropdownMenuLabel>Роль оркестратора</DropdownMenuLabel>
+            <DropdownMenuSubContent aria-label={t("orchestrator-role")} className="w-64">
+              <DropdownMenuLabel>{t("orchestrator-role")}</DropdownMenuLabel>
               <DropdownMenuRadioGroup
                 value={activeOrchestratorRole ?? ""}
                 onValueChange={(value) => applyMode(value as OrchestratorRoleOption)}
               >
-                {ORCHESTRATOR_ROLE_OPTIONS.map((option) => (
+                {orchestratorRoleOptions().map((option) => (
                   <DropdownMenuRadioItem
                     key={option.value}
                     value={option.value}
@@ -903,12 +891,12 @@ function AksModeMenu() {
               <span className="flex min-w-0 flex-col gap-0.5">
                 <span className="font-medium">worker</span>
                 <span className="text-[11px] font-normal text-muted-foreground">
-                  {activeWorkerRole ? `Роль: ${activeWorkerRole}` : "Дочерний диалог с ролью"}
+                  {activeWorkerRole ? t("role-p0", { p0: activeWorkerRole }) : t("child-chat-with-a-role")}
                 </span>
               </span>
             </DropdownMenuSubTrigger>
-            <DropdownMenuSubContent aria-label="Роль worker" className="w-56">
-              <DropdownMenuLabel>Роль worker</DropdownMenuLabel>
+            <DropdownMenuSubContent aria-label={t("worker-role")} className="w-56">
+              <DropdownMenuLabel>{t("worker-role")}</DropdownMenuLabel>
               <DropdownMenuRadioGroup
                 value={activeWorkerRole ?? ""}
                 onValueChange={(value) => applyMode("worker", value as WorkerRoleOption)}
@@ -928,7 +916,7 @@ function AksModeMenu() {
                     <span className="flex min-w-0 flex-col gap-0.5">
                       <span className="font-medium">{workerRole}</span>
                       <span className="text-[11px] font-normal text-muted-foreground">
-                        {WORKER_ROLE_HINTS[workerRole]}
+                        {workerRoleHints()[workerRole]}
                       </span>
                     </span>
                   </DropdownMenuRadioItem>
@@ -951,14 +939,14 @@ function AksModeMenu() {
             data-aks-pending-unavailable=""
             className="px-2 py-1 text-[11px] leading-snug text-amber-700 dark:text-amber-300"
           >
-            Выбор режима AKS до создания диалога недоступен в этой версии BB: новый диалог стартует как off.
+            {t("choosing-the-aks-mode-before-creating-a-chat-is-3")}
           </p>
         )}
         <DropdownMenuItem
           onSelect={() => navigate.toPluginPanel("status", { experimental_search: "tab=modes" })}
         >
           <Icon name="Brain" className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-          Открыть в AKS Memory
+          {t("settings.openInAks")}
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
@@ -989,6 +977,7 @@ function useAksThreadState(threadId: string): ThreadState | null {
 }
 
 function AksThreadHeaderTitle({ threadId }: { threadId: string }) {
+  useAksUiLocale();
   const state = useAksThreadState(threadId);
   const threadState = useThread(threadId);
   if (threadState.status !== "ready") return null;
@@ -998,10 +987,10 @@ function AksThreadHeaderTitle({ threadId }: { threadId: string }) {
   const role = state?.role ?? DEFAULT_WORKER_ROLE;
   const roleLabel = mode === "worker" ? role : mode;
   const description = mode === "worker"
-    ? `Роль AKS: ${role}`
+    ? t("aks-role-p0", { p0: role })
     : mode === "strategist"
-      ? "Роль AKS: strategist (режим orchestrator)"
-      : `Режим AKS: ${mode}`;
+      ? t("aks-role-strategist-orchestrator-mode")
+      : t("aks-mode-p0", { p0: mode });
   const badgeClasses = mode === "worker"
     ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
     : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
@@ -1042,6 +1031,7 @@ function AksComposerBanner() {
 }
 
 function ModeSettingsSection() {
+  useAksUiLocale();
   const navigate = useBbNavigate();
   return (
     <div className="flex justify-end">
@@ -1050,7 +1040,7 @@ function ModeSettingsSection() {
         variant="outline"
         onClick={() => navigate.toPluginPanel("status", { experimental_search: "tab=modes" })}
       >
-        Открыть в AKS Memory
+        {t("settings.openInAks")}
       </Button>
     </div>
   );
@@ -1066,8 +1056,8 @@ export default definePluginApp((app) => {
   });
   app.slots.settingsSection({
     id: "mode-defaults",
-    title: "Режимы диалога",
-    description: "Модели по умолчанию для режимов и справка.",
+    title: t("nav.modes"),
+    description: t("default-models-for-modes-and-help"),
     component: ModeSettingsSection,
   });
   app.slots.experimental_threadHeaderTitle({

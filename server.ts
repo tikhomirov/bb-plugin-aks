@@ -132,6 +132,7 @@ const dashboardProjectSchema = z.object({
 });
 
 export const settingsSchema = z.object({
+  uiLanguage: z.string(),
   autoDisableConflicts: z.boolean(),
   extraConflictingPlugins: z.string(),
   memoryHostId: z.string(),
@@ -1767,6 +1768,15 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   const settings = bb.settings.define({
+    uiLanguage: {
+      type: "string",
+      label: "Interface language: English, Russian, Spanish, German, French, Chinese or Japanese",
+      default: "en",
+      experimental_schema: z.string().refine(
+        (value) => ["en", "ru", "es", "de", "fr", "zh", "ja"].includes(value),
+        "uiLanguage must be one of: en, ru, es, de, fr, zh, ja",
+      ),
+    },
     autoDisableConflicts: {
       type: "boolean",
       label: "Disable conflicting memory plugins automatically",
@@ -1853,6 +1863,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   function settingsPublic(values: Awaited<ReturnType<typeof settings.get>>): PluginSettingsValues {
     return {
+      uiLanguage: values.uiLanguage,
       autoDisableConflicts: values.autoDisableConflicts,
       extraConflictingPlugins: values.extraConflictingPlugins,
       memoryHostId: values.memoryHostId,

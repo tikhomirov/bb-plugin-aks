@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { LOCALES, LOCALE_LABELS, t, type MessageKey } from "@/lib/i18n";
 import { createPortal } from "react-dom";
 import {
   experimental_ProviderModelPicker as ProviderModelPicker,
@@ -19,39 +20,54 @@ import type {
   rpcContract,
 } from "../server";
 import { cn } from "@/lib/utils";
-import { Navigation, tabFromSearch, tabMeta, type TabId } from "./navigation";
+import { Navigation, tabFromSearch, tabLabel, type TabId } from "./navigation";
 import { ModulesTab } from "./modules";
 import { SkillEditorModal, type SkillAiUpdateInput, type SkillAiUpdateResult, type SkillEditorValue } from "./skill-editor";
 import { SkillsShSearchModal } from "./skills-sh-search";
 
-const TASK_STATUS_LABEL: Record<string, string> = {
-  in_progress: "в работе",
-  blocked: "заблокирована",
-  done: "готово",
-  not_done: "не выполнено",
-  cancelled: "отменена",
+const TASK_STATUS_KEY: Record<string, MessageKey> = {
+  in_progress: "in-progress",
+  blocked: "blocked",
+  done: "done",
+  not_done: "not-done",
+  cancelled: "cancelled",
 };
 
-const MEMORY_STATUS_LABEL: Record<string, string> = {
-  active: "Активна",
-  proposed: "Предложена",
-  disputed: "Спорная",
-  stale: "Устарела",
-  superseded: "Заменена",
-  archived: "В архиве",
+function taskStatusLabel(status: string): string {
+  const key = TASK_STATUS_KEY[status];
+  return key ? t(key) : status;
+}
+
+const MEMORY_STATUS_KEY: Record<string, MessageKey> = {
+  active: "active-2",
+  proposed: "proposed",
+  disputed: "disputed",
+  stale: "stale",
+  superseded: "superseded",
+  archived: "archived",
 };
 
-const MEMORY_TYPE_LABEL: Record<string, string> = {
-  preference: "Предпочтение",
-  decision: "Решение",
-  fact: "Факт",
-  feedback: "Отзыв",
-  lesson: "Урок",
-  negative: "Запрет",
-  rule: "Правило",
-  reference: "Ссылка",
-  state: "Состояние",
+function memoryStatusLabel(status: string): string {
+  const key = MEMORY_STATUS_KEY[status];
+  return key ? t(key) : status;
+}
+
+const MEMORY_TYPE_KEY: Record<string, MessageKey> = {
+  preference: "preference",
+  decision: "decision",
+  fact: "fact",
+  feedback: "feedback",
+  lesson: "lesson",
+  negative: "negative",
+  rule: "rule",
+  reference: "reference",
+  state: "state",
 };
+
+function memoryTypeLabel(type: string): string {
+  const key = MEMORY_TYPE_KEY[type];
+  return key ? t(key) : type;
+}
 
 const inputClass = "min-w-0 max-w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-sm text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50";
 
@@ -66,8 +82,8 @@ function formatNumber(value: number): string {
 function formatAge(createdAt: number | null): string {
   if (!createdAt) return "—";
   const days = Math.max(0, Math.floor((Date.now() - createdAt) / 86_400_000));
-  if (days === 0) return "сегодня";
-  return `${days} ${days === 1 ? "день" : days >= 2 && days <= 4 ? "дня" : "дней"} назад`;
+  if (days === 0) return t("today");
+  return t("common.daysAgo", { count: days });
 }
 
 function formatDateTime(ms: number | null): string {
@@ -197,8 +213,8 @@ function Modal({
             <b className="min-w-0 break-words text-base font-semibold">{title}</b>
             <button
               type="button"
-              aria-label="Закрыть"
-              title="Закрыть"
+              aria-label={t("common.close")}
+              title={t("common.close")}
               onClick={onClose}
               className="inline-flex size-8 cursor-pointer items-center justify-center rounded-lg border border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
@@ -226,12 +242,14 @@ function projectFromSearch(search?: string): string | null {
   return projectId ? projectId : null;
 }
 
-const MEMORY_TIDY_PROMPT = [
-  "Проведи ревизию памяти AKS: пройди по всем записям памяти (включая предложенные), проанализируй каждую и реши, несёт ли она полезный смысл для проекта и остаётся ли актуальной.",
-  "Нужные записи оставь; если формулировка неточная или устарела — исправь её через aks_remember с replace: true и актуальным expectedRevision.",
-  "Ненужные, дублирующиеся или устаревшие записи удали через `bb aks forget <id> --expected-revision <revision> --json`.",
-  "Ничего не меняй без анализа. В конце кратко отчитайся: сколько записей проверено, оставлено, исправлено и удалено.",
-].join(" ");
+function memoryTidyPrompt(): string {
+  return [
+    t("review-aks-memory-go-through-every-memory-record"),
+    t("keep-the-records-that-are-needed-if-the-wording"),
+    t("delete-unneeded-duplicate-or-outdated-records-vi"),
+    t("do-not-change-anything-without-analysis-at-the-e"),
+  ].join(" ");
+}
 
 function TidyMemoryButton() {
   const navigate = useBbNavigate();
@@ -240,12 +258,12 @@ function TidyMemoryButton() {
     <Btn
       onClick={() => navigate.toCompose({
         ...(context.projectId ? { projectId: context.projectId } : {}),
-        initialPrompt: MEMORY_TIDY_PROMPT,
+        initialPrompt: memoryTidyPrompt(),
         experimental_replacePrompt: true,
         focusPrompt: true,
       })}
     >
-      ✨ Навести порядок агентом
+      {t("tidy-up-with-the-agent")}
     </Btn>
   );
 }
@@ -283,31 +301,31 @@ function OverviewTab({
   const accepted = scored.filter((task) => (task.score ?? 0) >= 8).length;
   const pending = data.counts.memoriesProposed + data.counts.memoriesDisputed;
   const nodeStatus = data.activation.ready
-    ? "Готов"
-    : data.activation.state === "error" ? "Ошибка" : "Проверка";
+    ? t("ready")
+    : data.activation.state === "error" ? t("error") : t("check");
 
   return (
     <div>
       <div className="grid grid-cols-[repeat(auto-fit,minmax(min(190px,100%),1fr))] gap-3">
         <Card>
-          <small className="text-xs text-muted-foreground">Узел AKS</small>
+          <small className="text-xs text-muted-foreground">{t("aks-host")}</small>
           <div className="text-[25px] font-semibold tabular-nums">{nodeStatus}</div>
         </Card>
         <Card>
-          <small className="text-xs text-muted-foreground">Внедрение</small>
+          <small className="text-xs text-muted-foreground">{t("adoption")}</small>
           <div className="text-[25px] font-semibold tabular-nums">{adopted} / {data.projects.length}</div>
         </Card>
         <Card>
-          <small className="text-xs text-muted-foreground">Завершено за неделю</small>
+          <small className="text-xs text-muted-foreground">{t("completed-this-week")}</small>
           <div className="text-[25px] font-semibold tabular-nums">{doneWeek}</div>
         </Card>
         <Card>
-          <small className="text-xs text-muted-foreground">Ответы с памятью</small>
+          <small className="text-xs text-muted-foreground">{t("answers-with-memory")}</small>
           <div className="text-[25px] font-semibold tabular-nums">{memoryPercent}%</div>
         </Card>
       </div>
 
-      <h2 className="mb-2 mt-5 text-[15px] font-semibold">Полезные обращения к памяти · 7 дней</h2>
+      <h2 className="mb-2 mt-5 text-[15px] font-semibold">{t("useful-memory-lookups-7-days")}</h2>
       <Card>
         <div className="flex h-[126px] items-end gap-1.5">
           {days.map((count, index) => (
@@ -323,14 +341,14 @@ function OverviewTab({
         </div>
       </Card>
 
-      <h2 className="mb-2 mt-5 text-[15px] font-semibold">Качество работы</h2>
-      <Row left="Принято с первой проверки" right={`${accepted} из ${scored.length}`} />
+      <h2 className="mb-2 mt-5 text-[15px] font-semibold">{t("work-quality")}</h2>
+      <Row left={t("accepted-on-the-first-check")} right={t("p0-of-p1", { p0: accepted, p1: scored.length })} />
       <progress className="w-full accent-primary" value={accepted} max={Math.max(1, scored.length)} />
       <Row
-        left="Требуют решения"
+        left={t("need-a-decision")}
         right={(
           <div className="flex flex-wrap items-center justify-end gap-2">
-            <Btn onClick={onOpenMemory}>{pending} предложений памяти</Btn>
+            <Btn onClick={onOpenMemory}>{pending} {t("memory-suggestions")}</Btn>
             <TidyMemoryButton />
           </div>
         )}
@@ -383,10 +401,10 @@ function ProjectDetailsModal({
     try {
       const result = await rpc.call("project_adopt", { projectId: project.bbProjectId ?? project.id });
       if (result.ok) {
-        setMessage(result.message || "AKS внедрён в проект");
+        setMessage(result.message || t("aks-adopted-in-the-project"));
         onChanged();
       } else {
-        setError(result.message || "Не удалось внедрить AKS");
+        setError(result.message || t("could-not-adopt-aks"));
       }
     } catch (cause) {
       setError(errorText(cause));
@@ -407,10 +425,10 @@ function ProjectDetailsModal({
         aksProjectId: targetId,
       });
       if (result.ok) {
-        setMessage(result.message || "Привязка изменена");
+        setMessage(result.message || t("binding-changed"));
         onChanged();
       } else {
-        setError(result.message || "Не удалось изменить привязку");
+        setError(result.message || t("could-not-change-the-binding"));
       }
     } catch (cause) {
       setError(errorText(cause));
@@ -430,8 +448,8 @@ function ProjectDetailsModal({
         projectId: project.bbProjectId,
         dryRun: true,
       });
-      if (result.ok) setDedupePreview(result.message || "Дубль можно убрать");
-      else setError(result.message || "Не удалось проверить перенос");
+      if (result.ok) setDedupePreview(result.message || t("the-duplicate-can-be-removed"));
+      else setError(result.message || t("could-not-check-the-migration"));
     } catch (cause) {
       setError(errorText(cause));
     } finally {
@@ -450,11 +468,11 @@ function ProjectDetailsModal({
         projectId: project.bbProjectId,
       });
       if (result.ok) {
-        setMessage(result.message || "Дубль убран");
+        setMessage(result.message || t("duplicate-removed"));
         setDedupePreview(null);
         onChanged();
       } else {
-        setError(result.message || "Не удалось убрать дубль");
+        setError(result.message || t("could-not-remove-the-duplicate"));
       }
     } catch (cause) {
       setError(errorText(cause));
@@ -466,16 +484,16 @@ function ProjectDetailsModal({
   return (
     <Modal title={project.name} onClose={onClose}>
       <div>
-        <Row left="Код" right={<span className="font-mono text-xs">{project.code ?? "не задан"}</span>} />
-        <Row left="Путь" right={<span className="break-all font-mono text-xs">{project.path ?? project.id}</span>} />
-        <Row left="BB-проект" right={project.bbProjectName ?? "не привязан"} />
-        <Row left="Память" right={`${project.memoryActive} / ${project.memoryCount}`} />
-        <Row left="Задачи" right={project.taskCount} />
-        <Row left="Проверки" right={health?.hasQualityFile ? `quality.yml${gates ? ` · ${gates}` : ""}` : "нет quality.yml"} />
+        <Row left={t("common.code")} right={<span className="font-mono text-xs">{project.code ?? t("not-set")}</span>} />
+        <Row left={t("path")} right={<span className="break-all font-mono text-xs">{project.path ?? project.id}</span>} />
+        <Row left={t("bb-project")} right={project.bbProjectName ?? t("not-bound")} />
+        <Row left={t("memory")} right={`${project.memoryActive} / ${project.memoryCount}`} />
+        <Row left={t("tasks")} right={project.taskCount} />
+        <Row left={t("checks")} right={health?.hasQualityFile ? `quality.yml${gates ? ` · ${gates}` : ""}` : t("no-quality-yml")} />
         {project.repoUrl ? (
           <Row
-            left="Репозиторий"
-            right={<a className="text-primary hover:underline" href={project.repoUrl} target="_blank" rel="noreferrer">{project.repoLabel ?? "Открыть"}</a>}
+            left={t("repository")}
+            right={<a className="text-primary hover:underline" href={project.repoUrl} target="_blank" rel="noreferrer">{project.repoLabel ?? t("open")}</a>}
           />
         ) : null}
       </div>
@@ -492,13 +510,13 @@ function ProjectDetailsModal({
             <Card>
               <p className="text-sm">{dedupePreview}</p>
               <Bar>
-                <Btn disabled={busy !== null} onClick={() => void confirmDedupe()}>Перенести и убрать дубль</Btn>
-                <Btn disabled={busy !== null} onClick={() => setDedupePreview(null)}>Отмена</Btn>
+                <Btn disabled={busy !== null} onClick={() => void confirmDedupe()}>{t("migrate-and-remove-the-duplicate")}</Btn>
+                <Btn disabled={busy !== null} onClick={() => setDedupePreview(null)}>{t("common.cancel")}</Btn>
               </Bar>
             </Card>
           ) : (
             <Btn disabled={busy !== null} onClick={() => void previewDedupe()}>
-              {busy === "preview" ? "Проверяю…" : "Убрать дубль"}
+              {busy === "preview" ? t("checking") : t("remove-duplicate")}
             </Btn>
           )}
         </div>
@@ -506,30 +524,30 @@ function ProjectDetailsModal({
       {showBinding ? (
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <select
-            aria-label={`Привязать ${project.name} к AKS-проекту`}
+            aria-label={t("bind-p0-to-an-aks-project", { p0: project.name })}
             value={targetId}
             onChange={(event) => setTargetId(event.target.value)}
             className={cn(inputClass, "cursor-pointer")}
           >
-            <option value="">Выберите AKS-проект…</option>
+            <option value="">{t("choose-an-aks-project")}</option>
             {candidates.map((item) => (
               <option key={item.id} value={item.id}>{item.name} ({item.id})</option>
             ))}
           </select>
           <Btn disabled={!targetId || busy !== null} onClick={() => void bind()}>
-            {busy === "bind" ? "Привязка…" : project.bound ? "Перепривязать" : "Привязать"}
+            {busy === "bind" ? t("binding") : project.bound ? t("rebind") : t("bind")}
           </Btn>
         </div>
       ) : null}
       <Bar>
         {project.bbProjectId ? (
-          <Btn onClick={() => { navigate.toProject(project.bbProjectId!); onClose(); }}>Диалоги</Btn>
+          <Btn onClick={() => { navigate.toProject(project.bbProjectId!); onClose(); }}>{t("chats")}</Btn>
         ) : null}
         {health?.adopted === true ? (
-          <Tag>AKS внедрён</Tag>
+          <Tag>{t("aks-adopted")}</Tag>
         ) : (
           <Btn disabled={busy !== null} onClick={() => void adopt()}>
-            {busy === "adopt" ? "Внедряю AKS…" : "Внедрить AKS в проект"}
+            {busy === "adopt" ? t("adopting-aks") : t("adopt-aks-in-the-project")}
           </Btn>
         )}
       </Bar>
@@ -576,36 +594,36 @@ function ProjectsTab({
     <div>
       <Bar>
         <select
-          aria-label="Проект"
+          aria-label={t("common.project")}
           value={projectFilter}
           onChange={(event) => setProjectFilter(event.target.value)}
           className={cn(inputClass, "cursor-pointer")}
         >
-          <option value="all">Все проекты</option>
+          <option value="all">{t("all-projects")}</option>
           {data.projects.map((project) => (
             <option key={project.id} value={project.id}>{project.name}</option>
           ))}
         </select>
         <input
-          aria-label="Поиск"
+          aria-label={t("search")}
           type="search"
-          placeholder="Поиск…"
+          placeholder={t("search-2")}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           className={cn(inputClass, "min-w-[140px] flex-1")}
         />
         <select
-          aria-label="Фильтр"
+          aria-label={t("filter")}
           value={statusFilter}
           onChange={(event) => setStatusFilter(event.target.value)}
           className={cn(inputClass, "cursor-pointer")}
         >
-          <option value="all">Все</option>
-          <option value="adopted">Внедрён</option>
-          <option value="not-adopted">Не внедрён</option>
+          <option value="all">{t("all")}</option>
+          <option value="adopted">{t("adopted")}</option>
+          <option value="not-adopted">{t("not-adopted")}</option>
         </select>
       </Bar>
-      {visible.length === 0 ? <Empty>Нет совпадений</Empty> : visible.map((project) => {
+      {visible.length === 0 ? <Empty>{t("no-matches")}</Empty> : visible.map((project) => {
         const adopted = project.health?.adopted === true;
         const warnings = project.health?.warnings ?? [];
         return (
@@ -619,11 +637,11 @@ function ProjectsTab({
                 >
                   {project.name}
                 </button>
-                <Tag>{adopted ? "Внедрён" : "Не внедрён"}</Tag>
+                <Tag>{adopted ? t("adopted") : t("not-adopted")}</Tag>
               </div>
               <small className="block text-xs text-muted-foreground">
                 {[project.code, project.path].filter(Boolean).join(" · ")}
-                {" · "}память {project.memoryActive}/{project.memoryCount} · задачи {project.taskCount}
+                {" · "}{t("memory-2")} {project.memoryActive}/{project.memoryCount} {t("tasks-2")} {project.taskCount}
               </small>
               {warnings.length > 0 ? (
                 <small className="block text-xs text-amber-700 dark:text-amber-300">{warnings[0]}</small>
@@ -635,7 +653,7 @@ function ProjectsTab({
                 else setDetailId(project.id);
               }}
             >
-              Диалоги
+              {t("chats")}
             </Btn>
           </div>
         );
@@ -677,7 +695,7 @@ function TasksTab({ data }: { data: DashboardData }) {
   }, [data.tasks, projectFilter, query, statusFilter]);
 
   const statusColumns = useMemo(() => {
-    const ids = Object.keys(TASK_STATUS_LABEL);
+    const ids = Object.keys(TASK_STATUS_KEY);
     for (const task of data.tasks) if (!ids.includes(task.status)) ids.push(task.status);
     return ids;
   }, [data.tasks]);
@@ -686,47 +704,47 @@ function TasksTab({ data }: { data: DashboardData }) {
     <div>
       <Bar>
         <select
-          aria-label="Проект"
+          aria-label={t("common.project")}
           value={projectFilter}
           onChange={(event) => setProjectFilter(event.target.value)}
           className={cn(inputClass, "cursor-pointer")}
         >
-          <option value="all">Все проекты</option>
+          <option value="all">{t("all-projects")}</option>
           {projectsWithTasks.map(([id, name]) => (
             <option key={id} value={id}>{name}</option>
           ))}
         </select>
         <input
-          aria-label="Поиск"
+          aria-label={t("search")}
           type="search"
-          placeholder="Поиск…"
+          placeholder={t("search-2")}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           className={cn(inputClass, "min-w-[140px] flex-1")}
         />
         <select
-          aria-label="Фильтр"
+          aria-label={t("filter")}
           value={statusFilter}
           onChange={(event) => setStatusFilter(event.target.value)}
           className={cn(inputClass, "cursor-pointer")}
         >
-          <option value="all">Все</option>
-          {Object.entries(TASK_STATUS_LABEL).map(([value, label]) => (
-            <option key={value} value={value}>{label}</option>
+          <option value="all">{t("all")}</option>
+          {Object.entries(TASK_STATUS_KEY).map(([value, key]) => (
+            <option key={value} value={value}>{t(key)}</option>
           ))}
         </select>
-        <Btn active={!board} onClick={() => setBoard(false)}>Список</Btn>
-        <Btn active={board} onClick={() => setBoard(true)}>Канбан</Btn>
+        <Btn active={!board} onClick={() => setBoard(false)}>{t("list")}</Btn>
+        <Btn active={board} onClick={() => setBoard(true)}>{t("kanban")}</Btn>
       </Bar>
-      {visible.length === 0 ? <Empty>Нет совпадений</Empty> : board ? (
+      {visible.length === 0 ? <Empty>{t("no-matches")}</Empty> : board ? (
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(190px,100%),1fr))] gap-3">
           {statusColumns.map((status) => {
             const tasks = visible.filter((task) => task.status === status);
             return (
               <div key={status} className="flex flex-col gap-2">
-                <b className="text-sm">{TASK_STATUS_LABEL[status] ?? status} · {tasks.length}</b>
+                <b className="text-sm">{taskStatusLabel(status)} · {tasks.length}</b>
                 {tasks.length === 0 ? (
-                  <small className="text-xs text-muted-foreground">Нет задач</small>
+                  <small className="text-xs text-muted-foreground">{t("no-tasks")}</small>
                 ) : tasks.map((task) => (
                   <Card key={task.id}>
                     <button
@@ -750,7 +768,7 @@ function TasksTab({ data }: { data: DashboardData }) {
           <table className="w-full border-collapse text-left">
             <thead>
               <tr>
-                {["Задача", "Проект", "Статус", "Создана"].map((header) => (
+                {[t("task"), t("common.project"), t("common.status"), t("created")].map((header) => (
                   <th key={header} className="whitespace-nowrap border-b border-border px-2 py-2.5 text-sm font-medium text-muted-foreground">
                     {header}
                   </th>
@@ -772,7 +790,7 @@ function TasksTab({ data }: { data: DashboardData }) {
                   </td>
                   <td className="border-b border-border px-2 py-2.5 text-sm">{task.projectName}</td>
                   <td className="border-b border-border px-2 py-2.5 text-sm">
-                    <Tag>{TASK_STATUS_LABEL[task.status] ?? task.status}</Tag>
+                    <Tag>{taskStatusLabel(task.status)}</Tag>
                   </td>
                   <td className="whitespace-nowrap border-b border-border px-2 py-2.5 text-sm">
                     {formatAge(task.createdAt)}
@@ -787,11 +805,11 @@ function TasksTab({ data }: { data: DashboardData }) {
         <Modal title={selected.id} onClose={() => setSelected(null)}>
           <p className="my-2 break-words text-sm font-medium">{selected.description}</p>
           <div>
-            <Row left="Проект" right={selected.projectName} />
-            <Row left="Статус" right={<Tag>{TASK_STATUS_LABEL[selected.status] ?? selected.status}</Tag>} />
-            <Row left="Оценка" right={selected.score !== null ? `${selected.score}/10` : "—"} />
-            <Row left="Создана" right={formatDateTime(selected.createdAt)} />
-            <Row left="Обновлена" right={formatDateTime(selected.updatedAt)} />
+            <Row left={t("common.project")} right={selected.projectName} />
+            <Row left={t("common.status")} right={<Tag>{taskStatusLabel(selected.status)}</Tag>} />
+            <Row left={t("score")} right={selected.score !== null ? `${selected.score}/10` : "—"} />
+            <Row left={t("created")} right={formatDateTime(selected.createdAt)} />
+            <Row left={t("updated")} right={formatDateTime(selected.updatedAt)} />
           </div>
         </Modal>
       ) : null}
@@ -945,14 +963,14 @@ function StrategyTab({
   };
 
   if (projects.length === 0) {
-    return <Empty>Нет проектов, привязанных к BB. Привяжите проект, чтобы работать со стратегиями и циклами.</Empty>;
+    return <Empty>{t("no-bb-bound-projects-bind-a-project-to-work-with")}</Empty>;
   }
 
   return (
     <div>
       <Bar>
         <select
-          aria-label="Проект стратегии"
+          aria-label={t("strategy-project")}
           value={projectId}
           onChange={(event) => setProjectId(event.target.value)}
           className={cn(inputClass, "cursor-pointer")}
@@ -963,42 +981,41 @@ function StrategyTab({
             </option>
           ))}
         </select>
-        {loading ? <small className="text-xs text-muted-foreground">Загрузка…</small> : null}
+        {loading ? <small className="text-xs text-muted-foreground">{t("loading")}</small> : null}
         {message ? <small role="status" className="text-xs text-emerald-700 dark:text-emerald-300">{message}</small> : null}
         {error ? <small role="alert" className="text-xs text-destructive">{error}</small> : null}
       </Bar>
 
       <p className="my-2 text-sm">
-        Здесь решают, стоит ли продолжать работу. Задайте цель, способ измерения и условие остановки.
-        Шаги исполнения ведутся в задачах.
+        {t("here-you-decide-whether-to-keep-going-set-a-goal")}
       </p>
       {openBlocking.length > 0 ? (
         <p role="alert" className="my-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
-          Открытые blocking-решения блокируют старт задач: {openBlocking.map((decision) => `m_${decision.memory_id} — ${decision.title}`).join("; ")}
+          {t("open-blocking-decisions-block-task-starts")} {openBlocking.map((decision) => `m_${decision.memory_id} — ${decision.title}`).join("; ")}
         </p>
       ) : null}
 
       <Card>
-        <Field label="Цель">
-          <input readOnly value={strategy?.title ?? ""} placeholder="Не задана" className={inputClass} />
+        <Field label={t("goal")}>
+          <input readOnly value={strategy?.title ?? ""} placeholder={t("not-set-2")} className={inputClass} />
         </Field>
-        <Field label="Метрика">
-          <input readOnly value={(strategy?.metrics ?? []).join("; ")} placeholder="Не задана" className={inputClass} />
+        <Field label={t("metric")}>
+          <input readOnly value={(strategy?.metrics ?? []).join("; ")} placeholder={t("not-set-2")} className={inputClass} />
         </Field>
-        <Field label="Целевое значение">
-          <input readOnly value={(strategy?.goals ?? []).join("; ")} placeholder="Не задано" className={inputClass} />
+        <Field label={t("target-value")}>
+          <input readOnly value={(strategy?.goals ?? []).join("; ")} placeholder={t("not-set-3")} className={inputClass} />
         </Field>
-        <Field label="Стоп после циклов без улучшений">
+        <Field label={t("stop-after-cycles-without-improvement")}>
           <input readOnly value={state?.cycleStatus?.patience ?? 2} className={inputClass} />
         </Field>
       </Card>
       <Bar>
-        <Btn onClick={() => setStrategyOpen(true)}>Новая стратегия</Btn>
-        <Btn onClick={() => setBudgetOpen(true)}>Лимит циклов</Btn>
+        <Btn onClick={() => setStrategyOpen(true)}>{t("new-strategy")}</Btn>
+        <Btn onClick={() => setBudgetOpen(true)}>{t("cycle-limit")}</Btn>
       </Bar>
 
-      <h2 className="mb-1 mt-5 text-[15px] font-semibold">Стратегии и планы</h2>
-      {strategies.length === 0 && plans.length === 0 ? <Empty>Стратегий и планов пока нет.</Empty> : null}
+      <h2 className="mb-1 mt-5 text-[15px] font-semibold">{t("strategies-and-plans")}</h2>
+      {strategies.length === 0 && plans.length === 0 ? <Empty>{t("no-strategies-or-plans-yet")}</Empty> : null}
       {strategies.map((item) => (
         <Row
           key={`strategy-${item.id}`}
@@ -1024,15 +1041,15 @@ function StrategyTab({
         />
       ))}
 
-      <h2 className="mb-1 mt-5 text-[15px] font-semibold">Результаты экспериментов</h2>
-      {cycles.length === 0 ? <Empty>Циклов пока нет.</Empty> : cycles.map((cycle) => (
+      <h2 className="mb-1 mt-5 text-[15px] font-semibold">{t("experiment-results")}</h2>
+      {cycles.length === 0 ? <Empty>{t("no-cycles-yet")}</Empty> : cycles.map((cycle) => (
         <Row
           key={`cycle-${cycle.id}`}
           left={(
             <div>
-              <b>{cycle.hypothesis ?? `Цикл ${cycle.id}`}</b>
+              <b>{cycle.hypothesis ?? t("cycle-p0", { p0: cycle.id })}</b>
               <small className="block text-xs text-muted-foreground">
-                Цикл {cycle.iteration ?? cycle.id} · {cycle.verdict ?? cycle.status}
+                {t("cycle")} {cycle.iteration ?? cycle.id} · {cycle.verdict ?? cycle.status}
               </small>
             </div>
           )}
@@ -1040,8 +1057,8 @@ function StrategyTab({
         />
       ))}
 
-      <h2 className="mb-1 mt-5 text-[15px] font-semibold">Решения</h2>
-      {decisions.length === 0 ? <Empty>Решений пока нет.</Empty> : decisions.map((decision) => (
+      <h2 className="mb-1 mt-5 text-[15px] font-semibold">{t("decisions")}</h2>
+      {decisions.length === 0 ? <Empty>{t("no-decisions-yet")}</Empty> : decisions.map((decision) => (
         <Row
           key={`decision-${decision.memory_id}`}
           left={(
@@ -1057,50 +1074,50 @@ function StrategyTab({
               setResolving(decision);
               setResolveForm({ choice: String(decision.options[0]?.idx ?? 1), rationale: "" });
             }}>
-              Принять решение
+              {t("make-a-decision")}
             </Btn>
-          ) : <Tag>принято</Tag>}
+          ) : <Tag>{t("accepted")}</Tag>}
         />
       ))}
 
       <Card className="mt-4">
-        <Field label="Следующее решение">
-          <input readOnly value={nextDecision?.title ?? ""} placeholder="Нет открытых решений" className={inputClass} />
+        <Field label={t("next-decision")}>
+          <input readOnly value={nextDecision?.title ?? ""} placeholder={t("no-open-decisions")} className={inputClass} />
         </Field>
-        <Btn onClick={onOpenTasks}>Открыть задачи</Btn>
+        <Btn onClick={onOpenTasks}>{t("open-tasks")}</Btn>
       </Card>
 
       {strategyOpen ? (
-        <Modal title="Новая стратегия" onClose={() => setStrategyOpen(false)}>
-          <Field label="Название стратегии">
+        <Modal title={t("new-strategy")} onClose={() => setStrategyOpen(false)}>
+          <Field label={t("strategy-name")}>
             <input
-              aria-label="Название стратегии"
+              aria-label={t("strategy-name")}
               value={strategyForm.title}
               onChange={(event) => setStrategyForm({ ...strategyForm, title: event.target.value })}
               className={inputClass}
             />
           </Field>
-          <Field label="Цели стратегии (через |)">
+          <Field label={t("strategy-goals-separated-by")}>
             <input
-              aria-label="Цели стратегии"
+              aria-label={t("strategy-goals")}
               value={strategyForm.goals}
               onChange={(event) => setStrategyForm({ ...strategyForm, goals: event.target.value })}
               placeholder="Adoption|Trust"
               className={inputClass}
             />
           </Field>
-          <Field label="Метрики стратегии (через |)">
+          <Field label={t("strategy-metrics-separated-by")}>
             <input
-              aria-label="Метрики стратегии"
+              aria-label={t("strategy-metrics")}
               value={strategyForm.metrics}
               onChange={(event) => setStrategyForm({ ...strategyForm, metrics: event.target.value })}
               placeholder="quality=8"
               className={inputClass}
             />
           </Field>
-          <Field label="Guardrails (через |)">
+          <Field label={t("guardrails-separated-by")}>
             <input
-              aria-label="Guardrails стратегии"
+              aria-label={t("strategy-guardrails")}
               value={strategyForm.guardrails}
               onChange={(event) => setStrategyForm({ ...strategyForm, guardrails: event.target.value })}
               placeholder="coverage>=80"
@@ -1109,26 +1126,26 @@ function StrategyTab({
           </Field>
           <Bar>
             <Btn disabled={busy !== null || !strategyForm.title.trim()} onClick={submitStrategy}>
-              {busy === "strategy" ? "Создание…" : "Создать стратегию"}
+              {busy === "strategy" ? t("creating") : t("create-strategy")}
             </Btn>
           </Bar>
         </Modal>
       ) : null}
 
       {budgetOpen ? (
-        <Modal title="Лимит циклов" onClose={() => setBudgetOpen(false)}>
-          <Field label="Задача">
+        <Modal title={t("cycle-limit")} onClose={() => setBudgetOpen(false)}>
+          <Field label={t("task")}>
             <input
-              aria-label="Задача для лимита циклов"
+              aria-label={t("task-for-the-cycle-limit")}
               value={budgetForm.taskId}
               onChange={(event) => setBudgetForm({ ...budgetForm, taskId: event.target.value })}
               placeholder="DEM-1"
               className={inputClass}
             />
           </Field>
-          <Field label="Максимум циклов">
+          <Field label={t("maximum-cycles")}>
             <input
-              aria-label="Максимум циклов задачи"
+              aria-label={t("maximum-cycles-for-the-task")}
               type="number"
               min={1}
               value={budgetForm.maxCycles}
@@ -1138,19 +1155,19 @@ function StrategyTab({
           </Field>
           <Bar>
             <Btn disabled={busy !== null || !budgetForm.taskId.trim() || !budgetForm.maxCycles} onClick={submitBudget}>
-              {busy === "budget" ? "Сохранение…" : "Сохранить лимит"}
+              {busy === "budget" ? t("saving") : t("save-limit")}
             </Btn>
           </Bar>
         </Modal>
       ) : null}
 
       {resolving ? (
-        <Modal title={`Решение · m_${resolving.memory_id}`} onClose={() => setResolving(null)}>
+        <Modal title={t("decision-m-p0", { p0: resolving.memory_id })} onClose={() => setResolving(null)}>
           <p className="my-2 text-sm">{resolving.title}</p>
           {resolving.context ? <p className="my-2 text-xs text-muted-foreground">{resolving.context}</p> : null}
-          <Field label="Вариант">
+          <Field label={t("option")}>
             <select
-              aria-label="Вариант решения"
+              aria-label={t("decision-option")}
               value={resolveForm.choice}
               onChange={(event) => setResolveForm({ ...resolveForm, choice: event.target.value })}
               className={cn(inputClass, "cursor-pointer")}
@@ -1160,9 +1177,9 @@ function StrategyTab({
               ))}
             </select>
           </Field>
-          <Field label="Обоснование">
+          <Field label={t("rationale")}>
             <textarea
-              aria-label={`Обоснование решения m_${resolving.memory_id}`}
+              aria-label={t("rationale-for-decision-m-p0", { p0: resolving.memory_id })}
               value={resolveForm.rationale}
               onChange={(event) => setResolveForm({ ...resolveForm, rationale: event.target.value })}
               className={cn(inputClass, "min-h-[110px] w-full")}
@@ -1170,7 +1187,7 @@ function StrategyTab({
           </Field>
           <Bar>
             <Btn disabled={busy !== null || !resolveForm.rationale.trim()} onClick={submitDecision}>
-              {busy?.startsWith("resolve") ? "Сохранение…" : "Принять"}
+              {busy?.startsWith("resolve") ? t("saving") : t("accept")}
             </Btn>
           </Bar>
         </Modal>
@@ -1239,7 +1256,7 @@ function ModeDefaultPicker({
     return (
       <div className="flex flex-wrap items-center gap-2">
         <ProviderModelPicker value={value} onChange={onChange} className="h-7 max-w-full" />
-        <Btn onClick={onClear}>Сбросить</Btn>
+        <Btn onClick={onClear}>{t("reset")}</Btn>
       </div>
     );
   }
@@ -1254,18 +1271,18 @@ function ModeDefaultPicker({
           }}
           className="h-7 max-w-full"
         />
-        <Btn onClick={() => setEditing(false)}>Отмена</Btn>
+        <Btn onClick={() => setEditing(false)}>{t("common.cancel")}</Btn>
       </div>
     );
   }
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <small className="text-xs text-muted-foreground">По умолчанию</small>
+      <small className="text-xs text-muted-foreground">{t("default")}</small>
       <Btn
-        aria-label={mode.startsWith("worker:") ? `Выбрать модель для роли ${mode.slice(7)}` : `Выбрать модель для режима ${mode}`}
+        aria-label={mode.startsWith("worker:") ? t("choose-a-model-for-the-p0-role", { p0: mode.slice(7) }) : t("choose-a-model-for-the-p0-mode", { p0: mode })}
         onClick={() => setEditing(true)}
       >
-        Выбрать модель
+        {t("choose-a-model")}
       </Btn>
     </div>
   );
@@ -1330,7 +1347,7 @@ function ModesTab({
           setEffectiveDefaults(updated);
         }
       }
-      setMessage(projectScope ? "Модели по умолчанию сохранены для проекта" : "Модели по умолчанию сохранены");
+      setMessage(projectScope ? t("default-models-saved-for-the-project") : t("default-models-saved"));
       onChanged();
     }, (cause: unknown) => {
       setError(errorText(cause));
@@ -1351,11 +1368,11 @@ function ModesTab({
       <div className="flex flex-wrap items-center gap-2">
         {lockProjectScope && initialProjectScope ? (
           <span className="text-sm text-muted-foreground">
-            Область настроек моделей: {data.projects.find((project) => project.bbProjectId === initialProjectScope)?.name ?? initialProjectScope}
+            {t("model-settings-scope")} {data.projects.find((project) => project.bbProjectId === initialProjectScope)?.name ?? initialProjectScope}
           </span>
         ) : (
           <select
-            aria-label="Область настроек моделей"
+            aria-label={t("model-settings-scope-2")}
             value={projectScope}
             disabled={saving}
             onChange={(event) => {
@@ -1370,33 +1387,33 @@ function ModesTab({
             }}
             className={cn(inputClass, "cursor-pointer")}
           >
-            <option value="">Глобально</option>
+            <option value="">{t("common.global")}</option>
             {data.projects.filter((project) => project.bbProjectId).map((project) => (
               <option key={project.id} value={project.bbProjectId ?? ""}>{project.name}</option>
             ))}
           </select>
         )}
         {projectScope ? (
-          <Btn disabled={saving || scopeLoading} onClick={() => persist({})}>Наследовать всё</Btn>
+          <Btn disabled={saving || scopeLoading} onClick={() => persist({})}>{t("inherit-everything")}</Btn>
         ) : null}
-        {scopeLoading ? <small className="text-xs text-muted-foreground">Загрузка…</small> : null}
-        {saving ? <small className="text-xs text-muted-foreground">Сохранение…</small> : null}
+        {scopeLoading ? <small className="text-xs text-muted-foreground">{t("loading")}</small> : null}
+        {saving ? <small className="text-xs text-muted-foreground">{t("saving")}</small> : null}
         {message ? <small role="status" className="text-xs text-emerald-700 dark:text-emerald-300">{message}</small> : null}
         {error ? <small role="alert" className="text-xs text-destructive">{error}</small> : null}
       </div>
       <div className="border-b border-border pb-3">
         <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
           <div className="min-w-0">
-            <b className="block text-sm font-medium">Модель по умолчанию</b>
+            <b className="block text-sm font-medium">{t("default-model")}</b>
             <small className="block text-xs text-muted-foreground">
-              Для ролей без своей модели и новых worker-диалогов
+              {t("for-roles-without-their-own-model-and-new-worker")}
             </small>
           </div>
           {(!projectScope || loadedScope === projectScope) ? (
             <div data-aks-mode-default="worker" className="flex flex-wrap items-center gap-2">
               {!modeDefaults.worker && (projectScope ? effectiveDefaults.worker?.model : undefined) ? (
                 <small className="text-xs text-muted-foreground">
-                  Наследуется: {projectScope ? effectiveDefaults.worker?.model : undefined}
+                  {t("inherited")} {projectScope ? effectiveDefaults.worker?.model : undefined}
                 </small>
               ) : null}
               <ModeDefaultPicker
@@ -1410,7 +1427,7 @@ function ModesTab({
                 }}
               />
             </div>
-          ) : <small className="text-xs text-muted-foreground">Загрузка…</small>}
+          ) : <small className="text-xs text-muted-foreground">{t("loading")}</small>}
         </div>
       </div>
       <div>
@@ -1421,7 +1438,7 @@ function ModesTab({
               ? (effectiveDefaults[row.key] ?? effectiveDefaults.worker)
               : effectiveDefaults[row.key])
             : (row.key.startsWith("worker:") ? modeDefaults.worker : undefined);
-          const modelLabel = current?.model ?? (inherited?.model ? `Наследуется: ${inherited.model}` : "По умолчанию");
+          const modelLabel = current?.model ?? (inherited?.model ? t("inherited-p0", { p0: inherited.model }) : t("default"));
           return (
             <details key={row.key} className="border-b border-border py-2.5">
               <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2 text-sm">
@@ -1432,7 +1449,7 @@ function ModesTab({
                 {(!projectScope || loadedScope === projectScope) ? (
                   <div data-aks-mode-default={row.key} className="flex flex-wrap items-center gap-2">
                     {!current && inherited?.model ? (
-                      <small className="text-xs text-muted-foreground">Наследуется: {inherited.model}</small>
+                      <small className="text-xs text-muted-foreground">{t("inherited")} {inherited.model}</small>
                     ) : null}
                     <ModeDefaultPicker
                       mode={row.key}
@@ -1445,7 +1462,7 @@ function ModesTab({
                       }}
                     />
                   </div>
-                ) : <small className="text-xs text-muted-foreground">Загрузка…</small>}
+                ) : <small className="text-xs text-muted-foreground">{t("loading")}</small>}
               </div>
             </details>
           );
@@ -1457,10 +1474,10 @@ function ModesTab({
 
 const MEMORY_VIEWS_KEY = "aks-memory-views-v1";
 const MEMORY_COLUMNS = [
-  { id: "project", label: "Проект" },
-  { id: "type", label: "Тип" },
-  { id: "status", label: "Статус" },
-  { id: "version", label: "Версия" },
+  { id: "project", labelKey: "common.project" },
+  { id: "type", labelKey: "type" },
+  { id: "status", labelKey: "common.status" },
+  { id: "version", labelKey: "version" },
 ] as const;
 type MemoryColumnId = (typeof MEMORY_COLUMNS)[number]["id"];
 type MemorySavedView = {
@@ -1492,7 +1509,7 @@ function loadMemoryViews(): MemorySavedView[] {
         name: record.name.trim(),
         project: typeof record.project === "string" ? record.project : "all",
         q: typeof record.q === "string" ? record.q : "",
-        filter: typeof record.filter === "string" ? record.filter : "Все",
+        filter: typeof record.filter === "string" && MEMORY_FILTERS.some((option) => option.id === record.filter) ? record.filter : "all",
         sortDesc: typeof record.sortDesc === "boolean" ? record.sortDesc : true,
         hidden: [...new Set(hidden)],
       }];
@@ -1511,7 +1528,20 @@ function saveMemoryViews(views: MemorySavedView[]) {
   }
 }
 
-const MEMORY_FILTERS = ["Все", "Активна", "Предложена", "Решение", "Факт", "Правило"];
+const MEMORY_FILTERS = [
+  { id: "all", labelKey: "all" },
+  { id: "active", labelKey: "active-2" },
+  { id: "proposed", labelKey: "proposed" },
+  { id: "decision", labelKey: "decision" },
+  { id: "fact", labelKey: "fact" },
+  { id: "rule", labelKey: "rule" },
+] as const satisfies ReadonlyArray<{ id: string; labelKey: MessageKey }>;
+
+function matchesMemoryFilter(memory: DashboardData["memories"][number], filter: string): boolean {
+  if (filter === "all") return true;
+  if (filter === "active" || filter === "proposed") return memory.status === filter;
+  return memory.type === filter;
+}
 
 function MemoryTab({
   data,
@@ -1525,7 +1555,7 @@ function MemoryTab({
   const rpc = useRpc<typeof rpcContract>();
   const [query, setQuery] = useState("");
   const [projectFilter, setProjectFilter] = useState("all");
-  const [filter, setFilter] = useState(initialFilter || "Все");
+  const [filter, setFilter] = useState(initialFilter || "all");
   const [sortDesc, setSortDesc] = useState(true);
   const [hidden, setHidden] = useState<Set<MemoryColumnId>>(() => new Set());
   const [savedViews, setSavedViews] = useState<MemorySavedView[]>(() => loadMemoryViews());
@@ -1552,9 +1582,9 @@ function MemoryTab({
     const needle = query.trim().toLowerCase();
     const filtered = data.memories.filter((memory) => {
       if (projectFilter !== "all" && (memory.projectId ?? "") !== projectFilter) return false;
-      const statusLabel = MEMORY_STATUS_LABEL[memory.status] ?? memory.status;
-      const typeLabel = MEMORY_TYPE_LABEL[memory.type] ?? memory.type;
-      if (filter !== "Все" && filter !== statusLabel && filter !== typeLabel) return false;
+      const statusLabel = memoryStatusLabel(memory.status);
+      const typeLabel = memoryTypeLabel(memory.type);
+      if (!matchesMemoryFilter(memory, filter)) return false;
       if (!needle) return true;
       return [memory.title, memory.key, memory.projectName, memory.type, memory.scope, memory.status, statusLabel, typeLabel]
         .filter(Boolean)
@@ -1589,12 +1619,12 @@ function MemoryTab({
     if (!selected || busy) return;
     const text = draft.trim();
     if (!text) {
-      setSaveError("Содержание не может быть пустым");
+      setSaveError(t("content-cannot-be-empty"));
       return;
     }
     const projectId = memoryProjectId(selected);
     if (!projectId) {
-      setSaveError("Нет проекта BB для контекста памяти");
+      setSaveError(t("no-bb-project-for-the-memory-context"));
       return;
     }
     setBusy("save");
@@ -1637,7 +1667,7 @@ function MemoryTab({
     if (!selected || busy) return;
     const projectId = memoryProjectId(selected);
     if (!projectId) {
-      setSaveError("Нет проекта BB для контекста памяти");
+      setSaveError(t("no-bb-project-for-the-memory-context"));
       return;
     }
     setBusy("delete");
@@ -1663,7 +1693,7 @@ function MemoryTab({
     let rawName: string | null = null;
     try {
       rawName = typeof window !== "undefined" && typeof window.prompt === "function"
-        ? window.prompt("Имя представления")
+        ? window.prompt(t("view-name"))
         : null;
     } catch {
       rawName = null;
@@ -1681,7 +1711,7 @@ function MemoryTab({
   return (
     <div>
       <Bar>
-        <Btn onClick={saveView}>Сохранить вид</Btn>
+        <Btn onClick={saveView}>{t("save-view")}</Btn>
         {savedViews.map((view) => (
           <span key={view.name} className="inline-flex items-center gap-0.5">
             <Btn onClick={() => {
@@ -1692,7 +1722,7 @@ function MemoryTab({
               setHidden(new Set(view.hidden));
             }}>{view.name}</Btn>
             <Btn
-              aria-label={`Удалить вид ${view.name}`}
+              aria-label={t("delete-view-p0", { p0: view.name })}
               onClick={() => {
                 const next = savedViews.filter((item) => item.name !== view.name);
                 setSavedViews(next);
@@ -1704,13 +1734,13 @@ function MemoryTab({
             </Btn>
           </span>
         ))}
-        <Btn onClick={() => setSortDesc((current) => !current)}>По дате ↕</Btn>
+        <Btn onClick={() => setSortDesc((current) => !current)}>{t("by-date")}</Btn>
         <div className="ml-auto">
           <TidyMemoryButton />
         </div>
       </Bar>
       <details className="mb-2">
-        <summary className="cursor-pointer text-xs text-muted-foreground">Поля таблицы</summary>
+        <summary className="cursor-pointer text-xs text-muted-foreground">{t("table-fields")}</summary>
         <Bar>
           {MEMORY_COLUMNS.map((column) => (
             <label key={column.id} className="inline-flex cursor-pointer items-center gap-1.5 text-sm">
@@ -1727,49 +1757,49 @@ function MemoryTab({
                 }}
                 className="accent-primary"
               />
-              {column.label}
+              {t(column.labelKey)}
             </label>
           ))}
         </Bar>
       </details>
       <Bar>
         <select
-          aria-label="Проект"
+          aria-label={t("common.project")}
           value={projectFilter}
           onChange={(event) => setProjectFilter(event.target.value)}
           className={cn(inputClass, "cursor-pointer")}
         >
-          <option value="all">Все проекты</option>
+          <option value="all">{t("all-projects")}</option>
           {projectOptions.map(([id, name]) => (
             <option key={id} value={id}>{name}</option>
           ))}
         </select>
         <input
-          aria-label="Поиск"
+          aria-label={t("search")}
           type="search"
-          placeholder="Поиск…"
+          placeholder={t("search-2")}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           className={cn(inputClass, "min-w-[140px] flex-1")}
         />
         <select
-          aria-label="Фильтр"
+          aria-label={t("filter")}
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
           className={cn(inputClass, "cursor-pointer")}
         >
-          {MEMORY_FILTERS.map((option) => <option key={option} value={option}>{option}</option>)}
+          {MEMORY_FILTERS.map((option) => <option key={option.id} value={option.id}>{t(option.labelKey)}</option>)}
         </select>
       </Bar>
-      {visible.length === 0 ? <Empty>Нет совпадений</Empty> : (
+      {visible.length === 0 ? <Empty>{t("no-matches")}</Empty> : (
         <div className="overflow-auto">
           <table className="w-full border-collapse text-left">
             <thead>
               <tr>
-                <th className="whitespace-nowrap border-b border-border px-2 py-2.5 text-sm font-medium text-muted-foreground">Запись</th>
+                <th className="whitespace-nowrap border-b border-border px-2 py-2.5 text-sm font-medium text-muted-foreground">{t("record")}</th>
                 {visibleColumns.map((column) => (
                   <th key={column.id} className="whitespace-nowrap border-b border-border px-2 py-2.5 text-sm font-medium text-muted-foreground">
-                    {column.label}
+                    {t(column.labelKey)}
                   </th>
                 ))}
               </tr>
@@ -1789,8 +1819,8 @@ function MemoryTab({
                   {visibleColumns.map((column) => (
                     <td key={column.id} className="border-b border-border px-2 py-2.5 text-sm">
                       {column.id === "project" ? (memory.projectName ?? "—") : null}
-                      {column.id === "type" ? <Tag>{MEMORY_TYPE_LABEL[memory.type] ?? memory.type}</Tag> : null}
-                      {column.id === "status" ? <Tag>{MEMORY_STATUS_LABEL[memory.status] ?? memory.status}</Tag> : null}
+                      {column.id === "type" ? <Tag>{memoryTypeLabel(memory.type)}</Tag> : null}
+                      {column.id === "status" ? <Tag>{memoryStatusLabel(memory.status)}</Tag> : null}
                       {column.id === "version" ? `v${memory.revision}` : null}
                     </td>
                   ))}
@@ -1802,9 +1832,9 @@ function MemoryTab({
       )}
       {selected ? (
         <Modal title={`m_${selected.id}`} onClose={closeMemory}>
-          <Field label="Содержание">
+          <Field label={t("content")}>
             <textarea
-              aria-label="Содержание записи"
+              aria-label={t("record-content")}
               value={draft}
               disabled={busy !== null}
               onChange={(event) => {
@@ -1815,30 +1845,30 @@ function MemoryTab({
               className={cn(inputClass, "min-h-[80px] w-full")}
             />
           </Field>
-          <Row left="Ключ" right={<span className="break-all font-mono text-xs">{selected.key}</span>} />
-          <Row left="Проект" right={selected.projectName ?? "—"} />
-          <Row left="Тип" right={<Tag>{MEMORY_TYPE_LABEL[selected.type] ?? selected.type}</Tag>} />
-          <Row left="Статус" right={<Tag>{MEMORY_STATUS_LABEL[selected.status] ?? selected.status}</Tag>} />
-          <Row left="Версия" right={`v${selected.revision}`} />
+          <Row left={t("key")} right={<span className="break-all font-mono text-xs">{selected.key}</span>} />
+          <Row left={t("common.project")} right={selected.projectName ?? "—"} />
+          <Row left={t("type")} right={<Tag>{memoryTypeLabel(selected.type)}</Tag>} />
+          <Row left={t("common.status")} right={<Tag>{memoryStatusLabel(selected.status)}</Tag>} />
+          <Row left={t("version")} right={`v${selected.revision}`} />
           <Bar>
             <Btn
               disabled={busy !== null || !draft.trim() || draft.trim() === (selected.body ?? selected.title).trim()}
               onClick={saveMemory}
             >
-              {busy === "save" ? "Сохранение…" : "Сохранить"}
+              {busy === "save" ? t("saving") : t("common.save")}
             </Btn>
             <Btn
               disabled={busy !== null}
               onClick={deleteMemory}
               className="hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
             >
-              {busy === "delete" ? "Удаление…" : "Удалить"}
+              {busy === "delete" ? t("deleting") : t("delete")}
             </Btn>
           </Bar>
           {saveMessage ? <small role="status" className="block text-xs text-emerald-700 dark:text-emerald-300">{saveMessage}</small> : null}
           {saveError ? <small role="alert" className="block text-xs text-destructive">{saveError}</small> : null}
           <small className="mt-2 block text-xs text-muted-foreground">
-            Изменение сохраняется в AKS и создаёт новую версию записи.
+            {t("the-change-is-saved-in-aks-and-creates-a-new-ver")}
           </small>
         </Modal>
       ) : null}
@@ -1853,7 +1883,7 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
   const bbContext = useBbContext();
   const [query, setQuery] = useState("");
   const [projectFilter, setProjectFilter] = useState("all");
-  const [filter, setFilter] = useState("Все");
+  const [filter, setFilter] = useState(t("all"));
   const [sortUses, setSortUses] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -1875,10 +1905,10 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
     const project = data.projects.find((item) => item.id === projectFilter);
     const rows = data.skills.filter((skill) => {
       if (project && skill.scope !== "global" && skill.projectId !== project.id && skill.projectName !== project.name) return false;
-      if (filter === "Глобальные" && skill.scope !== "global") return false;
-      if (filter === "Проектные" && skill.scope !== "project") return false;
-      if (filter === "Черновик" && skill.status !== "draft") return false;
-      if (filter === "Активен" && skill.status !== "active") return false;
+      if (filter === t("global") && skill.scope !== "global") return false;
+      if (filter === t("project") && skill.scope !== "project") return false;
+      if (filter === t("common.draft") && skill.status !== "draft") return false;
+      if (filter === t("active") && skill.status !== "active") return false;
       if (!needle) return true;
       return skill.name.toLowerCase().includes(needle)
         || skill.description.toLowerCase().includes(needle)
@@ -1918,7 +1948,7 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
     if (skill.scope === "project") {
       const projectId = projectIdForSkill(skill);
       if (!projectId) {
-        setError("Проектный навык не привязан к проекту BB: сначала привяжите проект.");
+        setError(t("the-project-skill-is-not-bound-to-a-bb-project-b"));
         return;
       }
       runAction(`${action}:${skill.name}`, rpc.call("project_skills_transition", {
@@ -1945,7 +1975,7 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
 
   const saveEditor = (value: SkillEditorValue): Promise<{ ok: boolean; message: string }> => {
     if (!editor) {
-      return Promise.resolve({ ok: false, message: "Редактор навыка уже закрыт" });
+      return Promise.resolve({ ok: false, message: t("the-skill-editor-is-already-closed") });
     }
     if (value.projectId) {
       return rpc.call("project_skills_draft", {
@@ -1983,7 +2013,7 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
   };
 
   const editHint = (skill: DashboardData["skills"][number]): string | null => (
-    skill.origin === "agent" || skill.origin === "user" ? null : "Управляется источником"
+    skill.origin === "agent" || skill.origin === "user" ? null : t("managed-by-the-source")
   );
 
   const openEdit = (skill: DashboardData["skills"][number]) => {
@@ -1993,7 +2023,7 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
     if (skill.scope === "project") {
       const projectId = projectIdForSkill(skill);
       if (!projectId) {
-        setError("Проектный навык не привязан к проекту BB: сначала привяжите проект.");
+        setError(t("the-project-skill-is-not-bound-to-a-bb-project-b"));
         return;
       }
       request = rpc.call("project_skills_get", { projectId, name: skill.name });
@@ -2007,7 +2037,7 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
     setError(null);
     request.then((result) => {
       if (!result.ok) {
-        setError(result.message ?? "Не удалось загрузить навык");
+        setError(result.message ?? t("could-not-load-the-skill"));
         return;
       }
       const loaded = result.skill && typeof result.skill === "object"
@@ -2040,26 +2070,26 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
     ? `${routerStats.totalSkills} (AKS: ${routerStats.managedSkills})`
     : `${routerStats.totalSkills}`;
   const routerSavingsText = routerStats.savingsTokens > 0
-    ? `оценка экономии в каталоге AKS ≈${routerStats.savingsPercent}% (≈${formatNumber(routerStats.savingsTokens)} токенов)`
-    : "для этого каталога экономия не ожидается";
+    ? t("estimated-savings-in-the-aks-catalog-p0-p1-token", { p0: routerStats.savingsPercent, p1: formatNumber(routerStats.savingsTokens) })
+    : t("no-savings-expected-for-this-catalog");
 
   return (
     <div>
       <details className="mb-2">
-        <summary className="cursor-pointer text-sm font-medium">Роутер и синхронизация</summary>
+        <summary className="cursor-pointer text-sm font-medium">{t("router-and-sync")}</summary>
         <div className="mt-2">
           <Row
             left={(
               <div>
-                <b className="font-medium">Показывать агенту только нужную категорию</b>
+                <b className="font-medium">{t("show-only-the-needed-category-to-the-agent")}</b>
                 <small className="block text-xs text-muted-foreground">
-                  В системе {totalPart} навыков — {routerSavingsText}.
+                  {t("in-the-system")} {totalPart} {t("skills")} {routerSavingsText}.
                 </small>
               </div>
             )}
             right={(
               <Toggle
-                label="Умный роутер навыков"
+                label={t("smart-skill-router")}
                 checked={data.settings.skillsRouterEnabled}
                 disabled={busy !== null}
                 onChange={(enabled) => runAction(
@@ -2070,24 +2100,24 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
             )}
           />
           <Row
-            left="Обновить общий каталог из локальных источников"
+            left={t("refresh-the-shared-catalog-from-local-sources")}
             right={(
               <Btn disabled={busy !== null} onClick={() => runAction("sync", rpc.call("skills_sync", {}))}>
-                {busy === "sync" ? "Синхронизация…" : "Перечитать источники"}
+                {busy === "sync" ? t("syncing") : t("re-read-sources")}
               </Btn>
             )}
           />
           <Row
             left={(
               <div className="flex flex-wrap items-center gap-2">
-                <span>Применить активные Skills к выбранному проекту</span>
+                <span>{t("apply-active-skills-to-the-selected-project")}</span>
                 <select
-                  aria-label="Проект для синхронизации проектных навыков"
+                  aria-label={t("project-for-syncing-project-skills")}
                   value={projectTarget}
                   onChange={(event) => setProjectTarget(event.target.value)}
                   className={cn(inputClass, "cursor-pointer")}
                 >
-                  <option value="">Проект…</option>
+                  <option value="">{t("project-2")}</option>
                   {projectTargets.map((project) => (
                     <option key={project.id} value={project.bbProjectId ?? ""}>{project.name}</option>
                   ))}
@@ -2099,7 +2129,7 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
                 disabled={busy !== null || !projectTarget}
                 onClick={() => runAction("project-sync", rpc.call("project_skills_sync", { projectId: projectTarget }))}
               >
-                {busy === "project-sync" ? "Применение…" : "Применить к проекту"}
+                {busy === "project-sync" ? t("applying") : t("apply-to-project")}
               </Btn>
             )}
           />
@@ -2107,7 +2137,7 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
       </details>
 
       <Bar>
-        <Btn onClick={openNewDraft}>+ Новый Skill</Btn>
+        <Btn onClick={openNewDraft}>{t("new-skill-3")}</Btn>
         <Btn
           onClick={() => {
             setMessage(null);
@@ -2115,58 +2145,58 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
             setSkillsShOpen(true);
           }}
         >
-          Искать на skills.sh
+          {t("search-on-skills-sh")}
         </Btn>
       </Bar>
       {message ? <p role="status" className="my-2 text-sm text-emerald-700 dark:text-emerald-300">{message}</p> : null}
       {error ? <p role="alert" className="my-2 text-sm text-destructive">{error}</p> : null}
       <Bar>
         <select
-          aria-label="Проект"
+          aria-label={t("common.project")}
           value={projectFilter}
           onChange={(event) => setProjectFilter(event.target.value)}
           className={cn(inputClass, "cursor-pointer")}
         >
-          <option value="all">Все проекты</option>
+          <option value="all">{t("all-projects")}</option>
           {data.projects.map((project) => (
             <option key={project.id} value={project.id}>{project.name}</option>
           ))}
         </select>
         <input
-          aria-label="Поиск"
+          aria-label={t("search")}
           type="search"
-          placeholder="Поиск…"
+          placeholder={t("search-2")}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           className={cn(inputClass, "min-w-[140px] flex-1")}
         />
         <select
-          aria-label="Фильтр"
+          aria-label={t("filter")}
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
           className={cn(inputClass, "cursor-pointer")}
         >
-          {["Все", "Глобальные", "Проектные", "Черновик", "Активен"].map((option) => (
+          {[t("all"), t("global"), t("project"), t("common.draft"), t("active")].map((option) => (
             <option key={option} value={option}>{option}</option>
           ))}
         </select>
-        <Btn active={sortUses} onClick={() => setSortUses((current) => !current)}>По использованию</Btn>
+        <Btn active={sortUses} onClick={() => setSortUses((current) => !current)}>{t("by-usage")}</Btn>
       </Bar>
-      {visible.length === 0 ? <Empty>Нет совпадений</Empty> : visible.map((skill) => {
+      {visible.length === 0 ? <Empty>{t("no-matches")}</Empty> : visible.map((skill) => {
         const hint = editHint(skill);
         const scopeLabel = skill.scope === "project"
-          ? (skill.projectName ?? "Проект")
-          : "Глобально";
+          ? (skill.projectName ?? t("common.project"))
+          : t("common.global");
         return (
           <div key={`${skill.scope}:${skill.projectId ?? ""}:${skill.name}`} className="flex flex-wrap items-center justify-between gap-2 border-b border-border py-3">
             <div className="min-w-0 flex-1 basis-[155px]">
               <div className="flex flex-wrap items-center gap-1.5">
                 <b className="break-all font-mono text-sm font-medium">{skill.name}</b>
                 <Tag>{scopeLabel}</Tag>
-                <Tag>{skill.status === "draft" ? "Черновик" : skill.status === "active" ? "Активен" : skill.status}</Tag>
+                <Tag>{skill.status === "draft" ? t("common.draft") : skill.status === "active" ? t("active") : skill.status}</Tag>
               </div>
               <small className="mt-1 block text-xs text-muted-foreground">
-                {skill.description} · {skill.usageCount} использований за 30 дней
+                {skill.description} · {skill.usageCount} {t("uses-in-30-days")}
               </small>
               {hint ? <small className="block text-xs text-muted-foreground">{hint}</small> : null}
             </div>
@@ -2176,11 +2206,11 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
                 title={hint ?? undefined}
                 onClick={() => openEdit(skill)}
               >
-                {busy === `edit:${skill.name}` ? "Загрузка…" : "Изменить"}
+                {busy === `edit:${skill.name}` ? t("loading") : t("edit")}
               </Btn>
               {skill.status === "draft" ? (
                 <Btn disabled={busy !== null} onClick={() => transition(skill, "promote")}>
-                  {busy === `promote:${skill.name}` ? "Активация…" : "Опубликовать"}
+                  {busy === `promote:${skill.name}` ? t("activating") : t("publish")}
                 </Btn>
               ) : null}
             </div>
@@ -2362,18 +2392,18 @@ function GraphTab({ data }: { data: DashboardData }) {
     <div>
       <Bar>
         <select
-          aria-label="Проект"
+          aria-label={t("common.project")}
           value={projectId}
           onChange={(event) => setProjectId(event.target.value)}
           className={cn(inputClass, "cursor-pointer")}
         >
-          <option value="all">Все проекты</option>
+          <option value="all">{t("all-projects")}</option>
           {data.projects.map((project) => (
             <option key={project.id} value={project.id}>{project.name}</option>
           ))}
         </select>
         <input
-          aria-label="Масштаб"
+          aria-label={t("zoom")}
           type="range"
           min={0.5}
           max={2}
@@ -2384,7 +2414,7 @@ function GraphTab({ data }: { data: DashboardData }) {
         />
       </Bar>
       <div className="mb-2 flex flex-wrap gap-x-2 gap-y-1 text-xs">
-        {["Проекты", "Память", "Skills", "Задачи"].map((label, index) => (
+        {[t("projects"), t("memory"), "Skills", t("tasks")].map((label, index) => (
           <span key={label}>
             <span style={{ color: GRAPH_COLORS[index] }}>● </span>
             {label}
@@ -2392,11 +2422,11 @@ function GraphTab({ data }: { data: DashboardData }) {
           </span>
         ))}
       </div>
-      {loading ? <p className="text-sm text-muted-foreground">Загрузка графа…</p> : null}
+      {loading ? <p className="text-sm text-muted-foreground">{t("loading-the-graph")}</p> : null}
       {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
       <canvas
         ref={canvasRef}
-        aria-label="Граф связей"
+        aria-label={t("relationship-graph")}
         className="h-[350px] w-full cursor-grab touch-none rounded-[10px] bg-muted/40 @[840px]/aks:h-[440px]"
         onPointerDown={(event) => {
           const point = pointFromEvent(event);
@@ -2439,7 +2469,7 @@ function GraphTab({ data }: { data: DashboardData }) {
       <p className="my-2 text-sm text-muted-foreground">
         {selectedNode
           ? `${selectedNode.label} → ${neighborLabels.join(", ") || "—"}`
-          : "Выберите узел, чтобы увидеть его связи. Узлы можно перемещать."}
+          : t("select-a-node-to-see-its-relationships-nodes-can")}
       </p>
     </div>
   );
@@ -2473,46 +2503,46 @@ function PromptsTab({ data }: { data: DashboardData }) {
   };
 
   if (!data.prompts.available) {
-    return <Empty>История промптов недоступна: {data.prompts.error ?? "неизвестная ошибка"}</Empty>;
+    return <Empty>{t("prompt-history-is-unavailable")} {data.prompts.error ?? t("unknown-error")}</Empty>;
   }
 
   return (
     <div>
       <p className="my-2 text-sm">
-        Повторяющиеся запросы за 30 дней сгруппированы по тексту. Копируется исходный запрос.
+        {t("repeated-requests-over-30-days-are-grouped-by-te")}
       </p>
       <Bar>
         <select
-          aria-label="Проект"
+          aria-label={t("common.project")}
           value={projectFilter}
           onChange={(event) => setProjectFilter(event.target.value)}
           className={cn(inputClass, "cursor-pointer")}
         >
-          <option value="all">Все проекты</option>
+          <option value="all">{t("all-projects")}</option>
           {data.projects.map((project) => (
             <option key={project.id} value={project.id}>{project.name}</option>
           ))}
         </select>
         <input
-          aria-label="Поиск"
+          aria-label={t("search")}
           type="search"
-          placeholder="Поиск…"
+          placeholder={t("search-2")}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           className={cn(inputClass, "min-w-[140px] flex-1")}
         />
-        <Btn active={sortLength} onClick={() => setSortLength((current) => !current)}>По длине</Btn>
+        <Btn active={sortLength} onClick={() => setSortLength((current) => !current)}>{t("by-length")}</Btn>
       </Bar>
-      {visible.length === 0 ? <Empty>Нет совпадений</Empty> : visible.map((prompt, index) => (
+      {visible.length === 0 ? <Empty>{t("no-matches")}</Empty> : visible.map((prompt, index) => (
         <div key={`${prompt.lastUsedAt}-${index}`} className="flex flex-wrap items-center justify-between gap-2 border-b border-border py-3">
           <div className="min-w-0 flex-1 basis-[155px]">
             <b className="block break-words text-sm font-medium">{prompt.text}</b>
             <small className="block text-xs text-muted-foreground">
-              {prompt.projectNames.join(", ") || "Все проекты"} · {prompt.count} повторов · {formatNumber(prompt.chars)} символов
+              {prompt.projectNames.join(", ") || t("all-projects")} · {prompt.count} {t("repeats")} {formatNumber(prompt.chars)} {t("characters")}
             </small>
           </div>
           <Btn onClick={() => copyPrompt(prompt.text)}>
-            {copied === prompt.text ? "Скопировано" : "Копировать"}
+            {copied === prompt.text ? t("copied") : t("copy")}
           </Btn>
         </div>
       ))}
@@ -2530,9 +2560,9 @@ function ContextTab({ data }: { data: DashboardData }) {
   }>({ loading: true, available: false, tokens: null });
   const { context } = data;
   const items = [
-    { label: "Инструкции инструментов", value: context.toolInstructionsTokens },
-    { label: "Каталог навыков", value: context.skillSummaryTokens },
-    { label: "Память (лимит выдачи)", value: data.config.recallMaxTokens },
+    { label: t("tool-instructions"), value: context.toolInstructionsTokens },
+    { label: t("skill-catalog"), value: context.skillSummaryTokens },
+    { label: t("memory-output-limit"), value: data.config.recallMaxTokens },
   ];
   const total = items.reduce((sum, item) => sum + item.value, 0);
   const max = Math.max(1, total);
@@ -2562,36 +2592,36 @@ function ContextTab({ data }: { data: DashboardData }) {
     <div>
       <Card className="mb-3">
         <small className="block text-xs text-muted-foreground">
-          BB добавляет в начале диалога · <code className="font-mono">&lt;system_instructions&gt;</code>
+          {t("bb-adds-at-the-start-of-the-chat")} <code className="font-mono">&lt;system_instructions&gt;</code>
         </small>
         <div className="text-[25px] font-semibold tabular-nums">
           {bbSystem.loading
-            ? "Загрузка…"
+            ? t("loading")
             : bbSystem.available && bbSystem.tokens !== null
-              ? `≈ ${formatNumber(bbSystem.tokens)} токенов`
-              : "Нет данных"}
+              ? t("p0-tokens", { p0: formatNumber(bbSystem.tokens) })
+              : t("no-data")}
         </div>
         <small className="block text-xs text-muted-foreground">
-          Системные инструкции BB, плагинов и проекта. Отправляются один раз при старте сессии и дальше остаются в контексте истории; при новой сессии без истории могут отправиться снова.
+          {t("system-instructions-from-bb-plugins-and-the-proj")}
         </small>
       </Card>
       <Card className="mb-4">
-        <small className="block text-xs text-muted-foreground">AKS добавляет в контекст BB</small>
-        <div className="text-[25px] font-semibold tabular-nums">≈ {formatNumber(total)} токенов</div>
+        <small className="block text-xs text-muted-foreground">{t("aks-adds-to-the-bb-context")}</small>
+        <div className="text-[25px] font-semibold tabular-nums">≈ {formatNumber(total)} {t("tokens")}</div>
         <small className="block text-xs text-muted-foreground">
-          На один запрос: инструкции {formatNumber(context.toolInstructionsTokens)} + каталог {formatNumber(context.skillSummaryTokens)} + лимит памяти {formatNumber(data.config.recallMaxTokens)}.
-          {" "}Навык {context.skillName} ≈ {formatNumber(context.skillTokens)} токенов загружается отдельно по запросу.
+          {t("per-request-instructions")} {formatNumber(context.toolInstructionsTokens)} {t("catalog")} {formatNumber(context.skillSummaryTokens)} {t("memory-limit")} {formatNumber(data.config.recallMaxTokens)}.
+          {" "}{t("skill")} {context.skillName} ≈ {formatNumber(context.skillTokens)} {t("tokens-are-loaded-separately-per-request")}
         </small>
       </Card>
-      <h2 className="mb-2 mt-2 text-[15px] font-semibold">Состав контекста · оценка на один запрос</h2>
+      <h2 className="mb-2 mt-2 text-[15px] font-semibold">{t("context-composition-estimate-per-request")}</h2>
       {items.map((item) => (
         <div key={item.label}>
-          <Row left={item.label} right={`${formatNumber(item.value)} токенов`} />
+          <Row left={item.label} right={t("p0-tokens-2", { p0: formatNumber(item.value) })} />
           <progress className="w-full accent-primary" value={item.value} max={max} />
         </div>
       ))}
       <small className="mt-2 block text-xs text-muted-foreground">
-        Навык {context.skillName} ≈ {formatNumber(context.skillTokens)} токенов загружается по запросу.
+        {t("skill")} {context.skillName} ≈ {formatNumber(context.skillTokens)} {t("tokens-are-loaded-per-request")}
       </small>
     </div>
   );
@@ -2627,7 +2657,7 @@ function SemanticSettings() {
     setMessage(null);
     rpc.call("semantic_update", { ...form, provider: "command" }).then((next) => {
       setStatus(next);
-      setMessage("Настройки семантики сохранены");
+      setMessage(t("semantic-settings-saved"));
     }, (cause: unknown) => setError(errorText(cause)))
       .finally(() => setSaving(false));
   };
@@ -2637,7 +2667,7 @@ function SemanticSettings() {
     setError(null);
     setMessage(null);
     rpc.call("semantic_reindex", {}).then((result) => {
-      setMessage(`Индекс обновлён: ${result.indexed} новых, ${result.skipped} без изменений, ошибок ${result.errors.length}`);
+      setMessage(t("index-updated-p0-new-p1-unchanged-p2-errors", { p0: result.indexed, p1: result.skipped, p2: result.errors.length }));
     }, (cause: unknown) => setError(errorText(cause)))
       .finally(() => setReindexing(false));
   };
@@ -2647,21 +2677,21 @@ function SemanticSettings() {
       <Row
         left={(
           <div>
-            <b className="font-medium">Семантический поиск (опционально)</b>
+            <b className="font-medium">{t("semantic-search-optional")}</b>
             <small className="block text-xs text-muted-foreground">
-              По умолчанию выключен: AKS работает на FTS5.
+              {t("off-by-default-aks-runs-on-fts5")}
             </small>
           </div>
         )}
         right={(
           <Toggle
-            label="Включить семантический поиск"
+            label={t("enable-semantic-search")}
             checked={form.enabled}
             onChange={(checked) => setForm({ ...form, enabled: checked })}
           />
         )}
       />
-      <Field label="Команда локального эмбеддера">
+      <Field label={t("local-embedder-command")}>
         <input
           value={form.cmd}
           onChange={(event) => setForm({ ...form, cmd: event.target.value })}
@@ -2669,7 +2699,7 @@ function SemanticSettings() {
           className={cn(inputClass, "w-full font-mono text-xs")}
         />
       </Field>
-      <Field label="Модель">
+      <Field label={t("model")}>
         <input
           value={form.model}
           onChange={(event) => setForm({ ...form, model: event.target.value })}
@@ -2677,12 +2707,12 @@ function SemanticSettings() {
           className={cn(inputClass, "w-full font-mono text-xs")}
         />
       </Field>
-      <Field label="Размерность и порог">
+      <Field label={t("dimensions-and-threshold")}>
         <div className="flex flex-wrap gap-2">
           <input
             type="number"
             min={0}
-            aria-label="Размерность embedding"
+            aria-label={t("embedding-dimensions")}
             value={form.dimensions}
             onChange={(event) => setForm({ ...form, dimensions: Number(event.target.value) || 0 })}
             className={cn(inputClass, "w-28 font-mono text-xs")}
@@ -2692,7 +2722,7 @@ function SemanticSettings() {
             min={0}
             max={1}
             step={0.05}
-            aria-label="Минимальный cosine"
+            aria-label={t("minimum-cosine")}
             value={form.minScore}
             onChange={(event) => setForm({ ...form, minScore: Number(event.target.value) || 0 })}
             className={cn(inputClass, "w-28 font-mono text-xs")}
@@ -2700,9 +2730,9 @@ function SemanticSettings() {
         </div>
       </Field>
       <Bar>
-        <Btn disabled={saving || !status} onClick={save}>{saving ? "Сохранение…" : "Сохранить семантику"}</Btn>
+        <Btn disabled={saving || !status} onClick={save}>{saving ? t("saving") : t("save-semantics")}</Btn>
         <Btn disabled={reindexing || !form.enabled || !form.cmd.trim()} onClick={reindex}>
-          {reindexing ? "Индексация…" : "Переиндексировать память"}
+          {reindexing ? t("indexing") : t("reindex-memory")}
         </Btn>
         {status ? <small className="text-xs text-muted-foreground">embeddings: {status.embeddings ?? 0}</small> : null}
         {message ? <small className="text-xs text-emerald-700 dark:text-emerald-300">{message}</small> : null}
@@ -2740,6 +2770,7 @@ function SettingsTab({
     setError(null);
     setMessage(null);
     rpc.call("settings_update", {
+      uiLanguage: form.uiLanguage,
       autoDisableConflicts: form.autoDisableConflicts,
       extraConflictingPlugins: form.extraConflictingPlugins,
       memoryHostId: form.memoryHostId,
@@ -2747,7 +2778,7 @@ function SettingsTab({
       autoHealProjects: form.autoHealProjects,
     }).then(() => {
       setDirty(false);
-      setMessage("Настройки сохранены, активация перепроверена");
+      setMessage(t("settings-saved-activation-rechecked"));
       onSaved();
     }, (cause: unknown) => {
       setError(errorText(cause));
@@ -2757,10 +2788,27 @@ function SettingsTab({
   return (
     <div>
       <p className="my-2 text-sm">
-        Общие параметры задают, где AKS ищет знания и как обслуживает историю. Они применяются
-        ко всему узлу; проектные интеграции и модули настраиваются отдельно.
+        {t("global-parameters-define-where-aks-looks-for-kno")}
       </p>
-      <Field label="Узел памяти">
+      <Field label={t("settings.language")}>
+        <div>
+          <select
+            aria-label={t("settings.language")}
+            value={form.uiLanguage}
+            onChange={(event) => {
+              setDirty(true);
+              setForm({ ...form, uiLanguage: event.target.value });
+            }}
+            className={cn(inputClass, "cursor-pointer")}
+          >
+            {LOCALES.map((locale) => (
+              <option key={locale} value={locale}>{LOCALE_LABELS[locale]}</option>
+            ))}
+          </select>
+          <small className="block text-xs text-muted-foreground">{t("settings.languageHint")}</small>
+        </div>
+      </Field>
+      <Field label={t("memory-host")}>
         <input
           value={form.memoryHostId}
           placeholder={data.activation.hostId || "host_..."}
@@ -2771,10 +2819,10 @@ function SettingsTab({
           className={cn(inputClass, "w-full font-mono text-xs")}
         />
       </Field>
-      <Field label="Каталог AKS">
+      <Field label={t("aks-directory")}>
         <input
           value={form.aksHome}
-          placeholder="По умолчанию"
+          placeholder={t("default")}
           onChange={(event) => {
             setDirty(true);
             setForm({ ...form, aksHome: event.target.value });
@@ -2782,15 +2830,15 @@ function SettingsTab({
           className={cn(inputClass, "w-full font-mono text-xs")}
         />
       </Field>
-      <Field label="Срок хранения истории, дней">
+      <Field label={t("history-retention-days")}>
         <input readOnly value={data.config.retentionDays} className={inputClass} />
       </Field>
-      <Field label="Лимит записей при поиске">
+      <Field label={t("search-result-limit")}>
         <input readOnly value={data.config.recallLimit} className={inputClass} />
       </Field>
       <Bar>
         <Btn disabled={saving || !dirty} onClick={save}>
-          {saving ? "Сохранение…" : "Сохранить и проверить"}
+          {saving ? t("saving") : t("save-and-check")}
         </Btn>
         <Btn
           disabled={saving || !dirty}
@@ -2801,35 +2849,35 @@ function SettingsTab({
             setMessage(null);
           }}
         >
-          Сбросить
+          {t("reset")}
         </Btn>
         {message ? <small role="status" className="text-xs text-emerald-700 dark:text-emerald-300">{message}</small> : null}
         {error ? <small role="alert" className="text-xs text-destructive">{error}</small> : null}
       </Bar>
       <Bar>
-        <Btn onClick={onOpenModes}>Настроить модели по умолчанию для режимов диалога</Btn>
+        <Btn onClick={onOpenModes}>{t("configure-default-models-for-chat-modes")}</Btn>
       </Bar>
 
       <details className="my-2">
-        <summary className="cursor-pointer text-sm font-medium">Диагностика подключения</summary>
+        <summary className="cursor-pointer text-sm font-medium">{t("connection-diagnostics")}</summary>
         <div className="mt-2">
           <Row left="Core API" right={data.activation.coreApiVersion ?? "—"} />
-          <Row left="Состояние" right={data.activation.ready ? "AKS готов" : data.activation.state} />
-          <Row left="Узел памяти" right={<span className="break-all font-mono text-xs">{data.activation.hostId || "не выбран"}</span>} />
+          <Row left={t("state")} right={data.activation.ready ? t("aks-is-ready") : data.activation.state} />
+          <Row left={t("memory-host")} right={<span className="break-all font-mono text-xs">{data.activation.hostId || t("not-selected")}</span>} />
           <Bar>
-            <Btn onClick={onRecheck}>Проверить</Btn>
+            <Btn onClick={onRecheck}>{t("check-2")}</Btn>
           </Bar>
         </div>
       </details>
 
       <details className="my-2">
-        <summary className="cursor-pointer text-sm font-medium">Дополнительно</summary>
+        <summary className="cursor-pointer text-sm font-medium">{t("advanced")}</summary>
         <div className="mt-2">
           <Row
-            left="Автоматически отключать конфликтующие плагины памяти"
+            left={t("automatically-disable-conflicting-memory-plugins")}
             right={(
               <Toggle
-                label="Автоматически отключать конфликтующие плагины памяти"
+                label={t("automatically-disable-conflicting-memory-plugins")}
                 checked={form.autoDisableConflicts}
                 onChange={(checked) => {
                   setDirty(true);
@@ -2839,10 +2887,10 @@ function SettingsTab({
             )}
           />
           <Row
-            left="Автоматически исправлять конфликты проектов AKS"
+            left={t("automatically-repair-aks-project-conflicts")}
             right={(
               <Toggle
-                label="Автоматически исправлять конфликты проектов AKS"
+                label={t("automatically-repair-aks-project-conflicts")}
                 checked={form.autoHealProjects}
                 onChange={(checked) => {
                   setDirty(true);
@@ -2851,7 +2899,7 @@ function SettingsTab({
               />
             )}
           />
-          <Field label="Дополнительные ID конфликтующих плагинов">
+          <Field label={t("additional-conflicting-plugin-ids")}>
             <input
               value={form.extraConflictingPlugins}
               placeholder="custom-memory, another-memory"
@@ -2918,7 +2966,7 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
   }, [account?.id, account?.base_url, account?.email, binding?.external_project_key, binding?.external_key, project?.code, project?.id, service]);
 
   if (!project) {
-    return <Empty>Выберите проект для настройки Jira и Confluence.</Empty>;
+    return <Empty>{t("choose-a-project-to-configure-jira-and-confluenc")}</Empty>;
   }
 
   const accountId = account?.id ?? `${provider}-${(project.code || project.id).toLowerCase().replace(/[^a-z0-9_-]+/gu, "-")}`.slice(0, 64);
@@ -2943,16 +2991,16 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
       return;
     }
     if (!form.url.trim().startsWith(HTTPS_PREFIX) || !form.email.trim() || !form.token) {
-      setError("Проверьте HTTPS, email и токен");
+      setError(t("check-https-email-and-token"));
       return;
     }
-    setMessage("Поля заполнены. Сохраните настройки, чтобы создать подключение.");
+    setMessage(t("fields-are-filled-in-save-the-settings-to-create"));
   };
 
   const save = async () => {
     const url = form.url.trim();
     if (!url) {
-      setError("Укажите адрес сайта");
+      setError(t("enter-the-site-url"));
       return;
     }
     setBusy("save");
@@ -2977,7 +3025,7 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
       const externalKey = form.code.trim();
       if (externalKey) {
         if (!project.code) {
-          parts.push("Аккаунт сохранён, но у проекта нет кода AKS для привязки");
+          parts.push(t("account-saved-but-the-project-has-no-aks-code-to"));
         } else {
           const bindResult = await rpc.call("tracker_bind", {
             trackerId: accountId,
@@ -3005,7 +3053,7 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
     <div>
       <Bar>
         <select
-          aria-label="Проект"
+          aria-label={t("common.project")}
           value={project.id}
           onChange={(event) => setProjectId(event.target.value)}
           className={cn(inputClass, "cursor-pointer")}
@@ -3018,10 +3066,10 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
         <Btn active={service === 1} onClick={() => setService(1)}>Confluence</Btn>
       </Bar>
       <p className="my-2 text-sm text-muted-foreground">
-        Настройки · {project.name} · {service ? "Confluence" : "Jira"}
-        {account ? ` · подключение ${account.status}` : ""}
+        {t("settings")} {project.name} · {service ? "Confluence" : "Jira"}
+        {account ? t("connection-p0", { p0: account.status }) : ""}
       </p>
-      <Field label="Адрес сайта">
+      <Field label={t("site-url")}>
         <input
           type="url"
           placeholder={`${HTTPS_PREFIX}team.atlassian.net`}
@@ -3030,7 +3078,7 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
           className={inputClass}
         />
       </Field>
-      <Field label="Email пользователя">
+      <Field label={t("user-email")}>
         <input
           type="email"
           value={form.email}
@@ -3038,17 +3086,17 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
           className={inputClass}
         />
       </Field>
-      <Field label="API-токен · введите только тестовое значение">
+      <Field label={t("api-token-enter-a-test-value-only")}>
         <input
           type="password"
           autoComplete="off"
-          placeholder={account?.secret_ref ? "Указан" : "Не задан"}
+          placeholder={account?.secret_ref ? t("set") : t("not-set-4")}
           value={form.token}
           onChange={(event) => setForm({ ...form, token: event.target.value })}
           className={inputClass}
         />
       </Field>
-      <Field label={service ? "Ключ пространства" : "Ключ проекта Jira"}>
+      <Field label={service ? t("space-key") : t("jira-project-key")}>
         <input
           value={form.code}
           onChange={(event) => setForm({ ...form, code: event.target.value })}
@@ -3057,16 +3105,16 @@ function IntegrationsTab({ data }: { data: DashboardData }) {
       </Field>
       <Bar>
         <Btn disabled={busy !== null} onClick={() => void testConnection()}>
-          {busy === "test" ? "Проверка…" : "Проверить соединение"}
+          {busy === "test" ? t("checking-2") : t("test-connection")}
         </Btn>
         <Btn disabled={busy !== null} onClick={() => void save()}>
-          {busy === "save" ? "Сохранение…" : "Сохранить"}
+          {busy === "save" ? t("saving") : t("common.save")}
         </Btn>
       </Bar>
       {message ? <p role="status" className="my-2 text-sm text-emerald-700 dark:text-emerald-300">{message}</p> : null}
       {error ? <p role="alert" className="my-2 text-sm text-destructive">{error}</p> : null}
       <small className="block text-xs text-muted-foreground">
-        Токен хранится только на хосте AKS и не возвращается в интерфейс.
+        {t("the-token-is-stored-only-on-the-aks-host-and-is")}
       </small>
     </div>
   );
@@ -3180,13 +3228,13 @@ export function AKSApp({ experimental_search }: { subPath?: string; experimental
             <b className="text-[17px] font-semibold">AKS Memory</b>
             {data ? (
               <small className={cn("text-xs", ready ? "text-emerald-600 dark:text-emerald-400" : "text-muted-foreground")}>
-                {ready ? "готово" : active?.state === "error" ? "ошибка" : "проверка"}
+                {ready ? t("done") : active?.state === "error" ? t("error-2") : t("checking-3")}
               </small>
             ) : null}
           </div>
           <Bar>
-            <Btn onClick={recheck} disabled={refreshing}>{refreshing ? "Проверка…" : "Проверить"}</Btn>
-            <Btn onClick={() => void load()} disabled={refreshing}>Обновить</Btn>
+            <Btn onClick={recheck} disabled={refreshing}>{refreshing ? t("checking-2") : t("check-2")}</Btn>
+            <Btn onClick={() => void load()} disabled={refreshing}>{t("refresh")}</Btn>
           </Bar>
         </header>
 
@@ -3197,7 +3245,7 @@ export function AKSApp({ experimental_search }: { subPath?: string; experimental
         ) : null}
         {data?.loadError ? (
           <div role="alert" className="mx-3 mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-700 dark:text-amber-300 md:mx-5">
-            Не удалось загрузить статистику: {data.loadError}
+            {t("could-not-load-statistics")} {data.loadError}
           </div>
         ) : null}
         {active?.error ? (
@@ -3207,7 +3255,7 @@ export function AKSApp({ experimental_search }: { subPath?: string; experimental
         ) : null}
 
         {data === null && error === null ? (
-          <p className="p-5 text-sm text-muted-foreground">Загрузка статистики AKS…</p>
+          <p className="p-5 text-sm text-muted-foreground">{t("loading-aks-statistics")}</p>
         ) : !data ? null : (
           <article className="grid grid-cols-[minmax(0,1fr)] gap-4 p-3 md:p-5 @[840px]/aks:grid-cols-[197px_minmax(0,1fr)] @[840px]/aks:gap-6">
             <Navigation
@@ -3217,13 +3265,13 @@ export function AKSApp({ experimental_search }: { subPath?: string; experimental
               hiddenTabs={hiddenTabs}
             />
             <section className="min-w-0">
-              <main id={`aks-panel-${currentTab}`} role="tabpanel" aria-label={tabMeta(currentTab).label} className="min-w-0 [overflow-wrap:anywhere]">
-                <h1 className="mb-4 text-[19px] font-semibold">{tabMeta(currentTab).label}</h1>
+              <main id={`aks-panel-${currentTab}`} role="tabpanel" aria-label={tabLabel(currentTab)} className="min-w-0 [overflow-wrap:anywhere]">
+                <h1 className="mb-4 text-[19px] font-semibold">{tabLabel(currentTab)}</h1>
                 {currentTab === "overview" ? (
                   <OverviewTab
                     data={data}
                     onOpenMemory={() => {
-                      setMemorySeed("Предложена");
+                      setMemorySeed("proposed");
                       setTab("memory");
                     }}
                   />

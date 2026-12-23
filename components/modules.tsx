@@ -2,35 +2,41 @@ import { useCallback, useEffect, useState } from "react";
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import type { DashboardData, ModuleStatus, rpcContract } from "../server";
 import { cn } from "@/lib/utils";
+import { t, type MessageKey } from "@/lib/i18n";
 
 const MODULE_ORDER = [
   "memory", "skills", "context", "tasks", "quality", "models",
   "orchestrator", "strategy", "cycles", "analytics", "history", "integrations",
 ];
 
-const MODULE_NAMES: Record<string, string> = {
-  memory: "Память",
-  skills: "Skills",
-  context: "Контекст",
-  tasks: "Задачи",
-  quality: "Качество",
-  models: "Модели",
-  orchestrator: "Оркестратор",
-  strategy: "Стратегия",
-  cycles: "Циклы",
-  analytics: "Аналитика",
-  history: "История",
-  integrations: "Интеграции",
+const MODULE_NAME_KEYS: Record<string, MessageKey> = {
+  memory: "common.memory",
+  skills: "nav.skills",
+  context: "nav.context",
+  tasks: "common.tasks",
+  quality: "module.quality",
+  models: "module.models",
+  orchestrator: "module.orchestrator",
+  strategy: "nav.strategy",
+  cycles: "module.cycles",
+  analytics: "module.analytics",
+  history: "module.history",
+  integrations: "nav.integrations",
 };
+
+function moduleName(id: string): string {
+  const key = MODULE_NAME_KEYS[id];
+  return key ? t(key) : id;
+}
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
 function scopeSource(source: string, scoped: boolean): string {
-  if (source === "project") return "Проект";
-  if (source === "global") return scoped ? "Наследуется" : "Глобально";
-  return "По умолчанию";
+  if (source === "project") return t("common.project");
+  if (source === "global") return scoped ? t("common.inherited") : t("common.global");
+  return t("common.default");
 }
 
 export function ModulesTab({
@@ -91,35 +97,35 @@ export function ModulesTab({
     <div className="space-y-3 text-sm" aria-busy={busy !== null || loading || undefined}>
       {projectId ? null : (
         <select
-          aria-label="Область настроек"
+          aria-label={t("modules.scope")}
           value={project}
           disabled={busy !== null}
           onChange={(event) => setProject(event.target.value)}
           className="max-w-full cursor-pointer rounded-lg border border-border bg-background px-2.5 py-1.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <option value="">Глобально</option>
+          <option value="">{t("common.global")}</option>
           {projects.map((item) => (
             <option key={item.id} value={item.id}>{item.name}</option>
           ))}
         </select>
       )}
       {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
-      {loading && !current ? <p className="text-sm text-muted-foreground">Загрузка модулей…</p> : null}
+      {loading && !current ? <p className="text-sm text-muted-foreground">{t("modules.loading")}</p> : null}
       <div>
         {ordered.map(([id, state]) => {
           const status = state.active
-            ? "Включён"
+            ? t("common.enabled")
             : state.enabled
-              ? "Приостановлен"
-              : "Отключён";
+              ? t("common.paused")
+              : t("common.disabled");
           const blocked = state.blockedBy.length > 0
-            ? ` · требуется ${state.blockedBy.map((dep) => labels[dep] ?? dep).join(", ")}`
+            ? t("modules.requires", { names: state.blockedBy.map((dep) => labels[dep] ?? dep).join(", ") })
             : "";
           return (
             <div key={id} className="flex flex-wrap items-start justify-between gap-2 border-b border-border py-3">
               <div className="min-w-0 flex-1 basis-[155px]">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <b className="font-medium">{state.name || MODULE_NAMES[id] || id}</b>
+                  <b className="font-medium">{state.name || moduleName(id)}</b>
                   {state.dependencies.map((dep) => (
                     <span
                       key={dep}
@@ -140,7 +146,7 @@ export function ModulesTab({
                     onClick={() => void change(id, ["reset", id])}
                     className="mt-1 border-0 bg-transparent p-0 text-xs text-primary hover:underline disabled:opacity-50"
                   >
-                    Сбросить настройку
+                    {t("modules.reset")}
                   </button>
                 ) : null}
               </div>
@@ -148,7 +154,7 @@ export function ModulesTab({
                 type="button"
                 role="switch"
                 aria-checked={state.enabled}
-                aria-label={state.name || MODULE_NAMES[id] || id}
+                aria-label={state.name || moduleName(id)}
                 disabled={busy !== null}
                 onClick={() => void change(id, [state.enabled ? "disable" : "enable", id])}
                 className={cn(

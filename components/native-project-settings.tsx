@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { I18nProvider, getLocale, normalizeLocale, t } from "@/lib/i18n";
 
 type NativeProject = {
   id: string;
@@ -26,12 +27,13 @@ type NativeProject = {
 
 type NativeDashboard = {
   projects: NativeProject[];
+  settings?: { uiLanguage?: string } | null;
 };
 
 type LoadState =
   | { status: "loading" }
   | { status: "error"; message: string }
-  | { status: "ready"; projects: NativeProject[] };
+  | { status: "ready"; projects: NativeProject[]; uiLanguage?: string };
 
 const PROJECT_PANEL_HREF = "/plugins/aks/status?tab=projects";
 
@@ -81,7 +83,7 @@ function formatDateTime(ms: number | null | undefined): string {
   if (!ms) return "—";
   const date = new Date(ms);
   if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleString("ru-RU", {
+  return date.toLocaleString(getLocale(), {
     day: "numeric",
     month: "short",
     hour: "2-digit",
@@ -156,7 +158,7 @@ export function NativeProjectSettingsSection({ bbProjectId }: { bbProjectId: str
     callPluginRpc<NativeDashboard>("dashboard", undefined, controller.signal)
       .then((result) => {
         if (controller.signal.aborted) return;
-        setState({ status: "ready", projects: result.projects });
+        setState({ status: "ready", projects: result.projects, uiLanguage: result.settings?.uiLanguage });
       }, (cause: unknown) => {
         if (controller.signal.aborted) return;
         setState({
@@ -174,70 +176,71 @@ export function NativeProjectSettingsSection({ bbProjectId }: { bbProjectId: str
     : null;
 
   return (
+    <I18nProvider locale={normalizeLocale(state.status === "ready" ? state.uiLanguage : undefined)}>
     <section className="min-w-0 space-y-3" aria-label="AKS Memory">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <h2 className="text-sm font-semibold text-foreground">AKS Memory</h2>
           <p className="mt-0.5 text-xs leading-snug text-muted-foreground">
-            Настройки и состояние проекта в плагине AKS
+            {t("native.subtitle")}
           </p>
         </div>
-        <PanelLink href={PROJECT_PANEL_HREF}>Открыть AKS Memory</PanelLink>
+        <PanelLink href={PROJECT_PANEL_HREF}>{t("settings.openInAks")}</PanelLink>
       </div>
 
       <div className="rounded-lg border border-border bg-card px-4 py-3.5">
         {state.status === "loading" ? (
-          <p className="text-sm text-muted-foreground" role="status">Загрузка настроек AKS…</p>
+          <p className="text-sm text-muted-foreground" role="status">{t("native.loading")}</p>
         ) : state.status === "error" ? (
           <div className="space-y-3">
             <p className="text-sm text-destructive" role="alert">
-              Не удалось загрузить настройки AKS: {state.message}
+              {t("native.loadError", { message: state.message })}
             </p>
             <button
               type="button"
               onClick={() => setReloadKey((key) => key + 1)}
               className="inline-flex h-8 items-center justify-center rounded-md border border-input bg-transparent px-3 text-xs font-medium transition-colors hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
-              Повторить
+              {t("common.retry")}
             </button>
           </div>
         ) : project === null ? (
           <div className="space-y-3">
             <p className="text-sm text-muted-foreground">
-              Проект пока не привязан к AKS. Привяжите его на странице AKS Memory — после этого здесь появятся настройки проекта.
+              {t("native.unboundHint")}
             </p>
-            <PanelLink href={PROJECT_PANEL_HREF} primary>Открыть проекты AKS</PanelLink>
+            <PanelLink href={PROJECT_PANEL_HREF} primary>{t("native.openProjects")}</PanelLink>
           </div>
         ) : (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-sm font-medium text-foreground">{project.name}</span>
               {project.code ? <Pill tone="violet">{project.code}</Pill> : null}
-              {project.health?.adopted === true ? <Pill tone="success">AKS внедрён</Pill> : null}
-              {project.health?.adopted === false ? <Pill>Не внедрён</Pill> : null}
-              {project.health?.duplicate ? <Pill tone="warn">дубль</Pill> : null}
+              {project.health?.adopted === true ? <Pill tone="success">{t("native.adopted")}</Pill> : null}
+              {project.health?.adopted === false ? <Pill>{t("native.notAdopted")}</Pill> : null}
+              {project.health?.duplicate ? <Pill tone="warn">{t("native.duplicate")}</Pill> : null}
             </div>
 
             <div className="divide-y divide-border">
-              <DetailRow label="AKS-проект">
+              <DetailRow label={t("native.aksProject")}>
                 <span className="font-mono text-xs">{project.id}</span>
               </DetailRow>
-              <DetailRow label="Путь">
-                <span className="break-all font-mono text-xs">{project.path ?? "не задан"}</span>
+              <DetailRow label={t("common.path")}>
+                <span className="break-all font-mono text-xs">{project.path ?? t("common.notSet")}</span>
               </DetailRow>
-              <DetailRow label="Привязка к BB">
-                <span>{project.bound ? "привязан к AKS" : "не привязан к AKS"}</span>
+              <DetailRow label={t("native.bbBinding")}>
+                <span>{project.bound ? t("native.bound") : t("native.notBound")}</span>
               </DetailRow>
-              <DetailRow label="Память">
-                <span>{project.memoryActive} активных из {project.memoryCount}</span>
+              <DetailRow label={t("common.memory")}>
+                <span>{t("native.memoryCount", { active: project.memoryActive, total: project.memoryCount })}</span>
               </DetailRow>
-              <DetailRow label="Задачи">
+              <DetailRow label={t("common.tasks")}>
                 <span>{project.taskCount}</span>
               </DetailRow>
-              <DetailRow label="Проверки">
+              <DetailRow label={t("native.checks")}>
                 <div className="flex flex-wrap items-center justify-end gap-1.5">
                   <Pill tone={project.health?.hasQualityFile ? "info" : "warn"}>
-                    {project.health?.hasQualityFile ? "quality.yml" : "нет quality.yml"}
+                    {project.health?.hasQualityFile ? "quality.yml" : t("native.noQualityFile")}
                   </Pill>
                   {(() => {
                     const gates = [
@@ -245,11 +248,11 @@ export function NativeProjectSettingsSection({ bbProjectId }: { bbProjectId: str
                       project.health?.gates?.dor ? "DoR" : null,
                       project.health?.gates?.dod ? "DoD" : null,
                     ].filter(Boolean).join("/");
-                    return <Pill tone={gates ? "neutral" : "warn"}>Гейты: {gates || "не настроены"}</Pill>;
+                    return <Pill tone={gates ? "neutral" : "warn"}>{t("native.gates", { gates: gates || t("native.gatesNotConfigured") })}</Pill>;
                   })()}
                 </div>
               </DetailRow>
-              <DetailRow label="Обновлён">
+              <DetailRow label={t("native.updated")}>
                 <span className="text-xs text-muted-foreground">{formatDateTime(project.updatedAt)}</span>
               </DetailRow>
             </div>
@@ -261,13 +264,14 @@ export function NativeProjectSettingsSection({ bbProjectId }: { bbProjectId: str
             ) : null}
 
             <div className="flex flex-wrap items-center gap-2">
-              <PanelLink href={projectHref(project)} primary>Открыть настройки проекта</PanelLink>
-              <PanelLink href={PROJECT_PANEL_HREF}>Все проекты</PanelLink>
+              <PanelLink href={projectHref(project)} primary>{t("native.openProjectSettings")}</PanelLink>
+              <PanelLink href={PROJECT_PANEL_HREF}>{t("common.allProjects")}</PanelLink>
             </div>
           </div>
         )}
       </div>
     </section>
+    </I18nProvider>
   );
 }
 

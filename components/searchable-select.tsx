@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Icon } from "./ui/icon";
 import { cn } from "../lib/utils";
+import { t } from "@/lib/i18n";
 
 export type SearchableSelectOption = {
   value: string;
@@ -14,10 +15,10 @@ export function SearchableSelect({
   onChange,
   ariaLabel,
   label,
-  placeholder = "Поиск…",
+  placeholder = t("common.searchPlaceholder"),
   disabled = false,
   className,
-  emptyText = "Ничего не найдено",
+  emptyText = t("searchable.empty"),
 }: {
   value: string;
   options: SearchableSelectOption[];

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
 import type { SkillsShSearchItem } from "../lib/skills-sh";
+import { t } from "@/lib/i18n";
 
 export type SkillsShSearchResponse = {
   ok: boolean;
@@ -101,7 +102,7 @@ export function SkillsShSearchModal({
   const runSearch = useCallback((raw: string) => {
     const term = raw.trim();
     if (!term) {
-      setError("Введите запрос для поиска на skills.sh.");
+      setError(t("skillsSh.queryRequired"));
       setMessage("");
       setItems(null);
       setCopied(null);
@@ -121,13 +122,13 @@ export function SkillsShSearchModal({
       if (seq !== requestSeq.current) return;
       if (result.searchUrl) setSearchUrl(result.searchUrl);
       if (!result.ok) {
-        setError(result.message || "Не удалось выполнить поиск на skills.sh.");
+        setError(result.message || t("skillsSh.searchFailed"));
         setItems([]);
         return;
       }
       const found = result.items ?? [];
       setItems(found);
-      setMessage(result.message || (found.length > 0 ? `Найдено на skills.sh: ${found.length}` : "На skills.sh ничего не найдено"));
+      setMessage(result.message || (found.length > 0 ? t("skillsSh.found", { count: found.length }) : t("skillsSh.nothingFound")));
     }, (cause: unknown) => {
       if (seq !== requestSeq.current) return;
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -182,14 +183,14 @@ export function SkillsShSearchModal({
   const copyCommand = (command: string, pkg: string) => {
     const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : null;
     if (!clipboard || typeof clipboard.writeText !== "function") {
-      setError("Буфер обмена недоступен. Скопируйте команду вручную.");
+      setError(t("skillsSh.clipboardUnavailable"));
       return;
     }
     void clipboard.writeText(command).then(() => {
       setCopied(pkg);
       setError(null);
     }, () => {
-      setError("Не удалось скопировать команду установки.");
+      setError(t("skillsSh.copyFailed"));
     });
   };
 
@@ -214,7 +215,7 @@ export function SkillsShSearchModal({
           ref={dialogRef}
           role="dialog"
           aria-modal="true"
-          aria-label="Поиск на skills.sh"
+          aria-label={t("skillsSh.searchTitle")}
           className="flex max-h-full w-full max-w-[760px] flex-col overflow-hidden overscroll-contain rounded-2xl border border-border bg-background shadow-2xl"
         >
           <header className="flex shrink-0 flex-wrap items-start justify-between gap-3 border-b border-border px-5 py-4 sm:px-6">
@@ -228,7 +229,7 @@ export function SkillsShSearchModal({
                 <span className="flex size-7 items-center justify-center rounded-lg border border-primary/25 bg-primary/10 text-primary">
                   <SearchGlyph className="size-4" />
                 </span>
-                Поиск навыков на skills.sh
+                {t("skillsSh.searchTitle")}
               </h2>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
@@ -238,13 +239,13 @@ export function SkillsShSearchModal({
                 rel="noopener noreferrer"
                 className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
-                Открыть на skills.sh
+                {t("skillsSh.openSite")}
                 <ExternalGlyph />
               </a>
               <button
                 type="button"
-                aria-label="Закрыть"
-                title="Закрыть (Esc)"
+                aria-label={t("common.close")}
+                title={t("skillsSh.closeEsc")}
                 onClick={onClose}
                 className="inline-flex size-9 cursor-pointer items-center justify-center rounded-lg border border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
@@ -255,7 +256,7 @@ export function SkillsShSearchModal({
 
           <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-4 sm:px-6">
             <form onSubmit={submitting} className="flex flex-wrap items-center gap-2">
-              <label htmlFor="aks-skills-sh-query" className="sr-only">Запрос для поиска на skills.sh</label>
+              <label htmlFor="aks-skills-sh-query" className="sr-only">{t("skillsSh.queryLabel")}</label>
               <div className="relative min-w-[200px] flex-1">
                 <SearchGlyph className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
                 <input
@@ -265,7 +266,7 @@ export function SkillsShSearchModal({
                   type="search"
                   autoComplete="off"
                   autoFocus
-                  aria-label="Запрос для поиска на skills.sh"
+                  aria-label={t("skillsSh.queryLabel")}
                   aria-invalid={Boolean(error && !query.trim()) || undefined}
                   value={query}
                   disabled={busy}
@@ -273,7 +274,7 @@ export function SkillsShSearchModal({
                     setQuery(event.target.value);
                     setError(null);
                   }}
-                  placeholder="Например, code review…"
+                  placeholder={t("skillsSh.placeholder")}
                   className="w-full rounded-lg border border-border bg-background py-2 pl-9 pr-3 text-base text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 focus-visible:border-primary/60 focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-60 sm:text-sm"
                 />
               </div>
@@ -284,15 +285,15 @@ export function SkillsShSearchModal({
                 className="inline-flex min-h-9 cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-70"
               >
                 {busy ? <Spinner /> : <SearchGlyph />}
-                Найти
+                {t("skillsSh.submit")}
               </button>
             </form>
             <p className="mt-2 text-xs text-muted-foreground">
-              Результаты — предложения с skills.sh. Установка не выполняется автоматически: скопируйте команду или откройте страницу навыка.
+              {t("skillsSh.note")}
             </p>
 
             <div role="status" aria-live="polite" className="mt-3 min-h-5 text-xs text-muted-foreground">
-              {busy ? "Ищу на skills.sh…" : message}
+              {busy ? t("skillsSh.searching") : message}
             </div>
 
             {error ? (
@@ -311,7 +312,7 @@ export function SkillsShSearchModal({
                     onClick={() => runSearch(lastQuery.current)}
                     className="cursor-pointer rounded-lg border border-destructive/30 bg-background px-2.5 py-1.5 text-xs font-medium text-destructive transition-colors hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
                   >
-                    Повторить
+                    {t("common.retry")}
                   </button>
                 ) : null}
               </div>
@@ -334,9 +335,9 @@ export function SkillsShSearchModal({
                 <div className="mx-auto flex size-10 items-center justify-center rounded-full border border-border bg-background text-muted-foreground">
                   <SearchGlyph className="size-4" />
                 </div>
-                <p className="mt-2.5 text-sm font-medium text-foreground">Ничего не найдено</p>
+                <p className="mt-2.5 text-sm font-medium text-foreground">{t("searchable.empty")}</p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Попробуйте другой запрос или откройте поиск на сайте skills.sh.
+                  {t("skillsSh.tryAnother")}
                 </p>
               </div>
             ) : null}
@@ -356,7 +357,7 @@ export function SkillsShSearchModal({
                           {item.package}
                         </a>
                         <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                          {item.installs ? <span>{`${item.installs} установок`}</span> : null}
+                          {item.installs ? <span>{t("skillsSh.installs", { count: item.installs })}</span> : null}
                           {item.installs ? <span aria-hidden="true">·</span> : null}
                           <span className="break-all">{item.repository}</span>
                         </div>
@@ -365,10 +366,10 @@ export function SkillsShSearchModal({
                         href={item.url}
                         target="_blank"
                         rel="noopener noreferrer"
-                        aria-label={`Открыть ${item.package} на skills.sh`}
+                        aria-label={t("skillsSh.openPackage", { name: item.package })}
                         className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-background px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
-                        Открыть
+                        {t("common.open")}
                         <ExternalGlyph />
                       </a>
                     </div>
@@ -378,12 +379,12 @@ export function SkillsShSearchModal({
                       </code>
                       <button
                         type="button"
-                        aria-label={`Копировать команду установки ${item.package}`}
+                        aria-label={t("skillsSh.copyInstall", { name: item.package })}
                         onClick={() => copyCommand(item.installCommand, item.package)}
                         className="inline-flex min-h-7 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
                         {copied === item.package ? <CheckGlyph className="text-emerald-600 dark:text-emerald-400" /> : <CopyGlyph />}
-                        {copied === item.package ? "Скопировано" : "Копировать"}
+                        {copied === item.package ? t("common.copied") : t("common.copy")}
                       </button>
                     </div>
                   </article>
