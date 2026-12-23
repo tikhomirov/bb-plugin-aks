@@ -4586,6 +4586,189 @@ describe("AKS task scope metadata regression", () => {
       aksReadOnlyMode: "opencode-session",
     });
   });
+
+  it("falls back from a non-plan role default to the orchestrator's plan-capable provider for a read-only worker", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-readonly-fallback-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "readonly-fallback");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_ro_fb", name: "Readonly Fallback", sources: [{ path: workspace }] }],
+      providers: [
+        {
+          id: "acp-omp",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "full"] },
+          composerActions: [],
+        },
+        {
+          id: "acp-opencode",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "full"] },
+          composerActions: [],
+        },
+      ],
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => ({
+          id: threadId,
+          projectId: "proj_ro_fb",
+          environmentId: null,
+          providerId: "acp-opencode",
+          title: `Thread ${threadId}`,
+          status: "idle",
+          parentThreadId: null,
+        }),
+      },
+    });
+    ctx.setThreadMode("thr_ro_fb", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    // Role-specific default points at acp-omp (no plan); orchestrator thread runs acp-opencode (plan via session option).
+    await ctx.harness.behavior.callRpc("aks_mode_defaults_update", { projectId: "proj_ro_fb", defaults: {
+      "worker:verifier": { providerId: "acp-omp" },
+    } });
+    insertProject(ctx.root, { id: "p_ro_fb", name: "Readonly Fallback", path: workspace, code: "ROF" });
+    const context = { projectId: "proj_ro_fb", threadId: "thr_ro_fb" };
+    const started = await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Read-only fallback", kind: "docs", role: "orchestrator", operationId: "ro-fb-start" },
+      context,
+    );
+    expect(String(started)).toContain("ROF-1");
+    const spawned = await ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ROF-1", role: "verifier", attemptId: "ro-fb-attempt-1" },
+      context,
+    );
+    expect(String(spawned)).toContain("thr_worker_1");
+    expect(JSON.parse(String(spawned))).toMatchObject({
+      providerId: "acp-opencode",
+      role: "verifier",
+      taskId: "ROF-1",
+      readOnlyCode: true,
+    });
+    const spawnCalls = ctx.harness.inspection.sdk.callsTo("threads.spawn");
+    expect(spawnCalls).toHaveLength(1);
+    const spawnArgs = spawnCalls[0]![0] as Record<string, any>;
+    expect(spawnArgs.providerId).toBe("acp-opencode");
+    expect(spawnArgs.sessionOptions).toEqual({ mode: "plan" });
+    expect(spawnArgs.pluginMetadata).toMatchObject({
+      aksMode: "worker",
+      aksRole: "verifier",
+      aksTaskId: "ROF-1",
+      aksReadOnlyMode: "opencode-session",
+    });
+  });
+
+  it("rejects a read-only worker spawn when no plan-capable provider exists anywhere", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-readonly-none-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "readonly-none");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_ro_none", name: "Readonly None", sources: [{ path: workspace }] }],
+      providers: [
+        {
+          id: "acp-omp",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "full"] },
+          composerActions: [],
+        },
+        {
+          id: "plain-provider",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+          composerActions: [],
+        },
+      ],
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => ({
+          id: threadId,
+          projectId: "proj_ro_none",
+          environmentId: null,
+          providerId: "acp-omp",
+          title: `Thread ${threadId}`,
+          status: "idle",
+          parentThreadId: null,
+        }),
+      },
+    });
+    ctx.setThreadMode("thr_ro_none", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    await ctx.harness.behavior.callRpc("aks_mode_defaults_update", { projectId: "proj_ro_none", defaults: {
+      "worker:verifier": { providerId: "acp-omp" },
+    } });
+    insertProject(ctx.root, { id: "p_ro_none", name: "Readonly None", path: workspace, code: "RON" });
+    const context = { projectId: "proj_ro_none", threadId: "thr_ro_none" };
+    const started = await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Read-only no provider", kind: "docs", role: "orchestrator", operationId: "ro-none-start" },
+      context,
+    );
+    expect(String(started)).toContain("RON-1");
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "RON-1", role: "verifier" },
+      context,
+    )).rejects.toThrow(/no read-only plan mode|plan-capable/i);
+    expect(ctx.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
+  });
+
+  it("does not enforce plan mode for implementer/test-writer on a non-plan provider", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-readonly-implementer-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "readonly-implementer");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_ro_impl", name: "Readonly Implementer", sources: [{ path: workspace }] }],
+      providers: [
+        {
+          id: "acp-omp",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "full"] },
+          composerActions: [],
+        },
+      ],
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => ({
+          id: threadId,
+          projectId: "proj_ro_impl",
+          environmentId: null,
+          providerId: "acp-omp",
+          title: `Thread ${threadId}`,
+          status: "idle",
+          parentThreadId: null,
+        }),
+      },
+    });
+    ctx.setThreadMode("thr_ro_impl", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    await ctx.harness.behavior.callRpc("aks_mode_defaults_update", { projectId: "proj_ro_impl", defaults: {
+      "worker:implementer": { providerId: "acp-omp" },
+    } });
+    insertProject(ctx.root, { id: "p_ro_impl", name: "Readonly Implementer", path: workspace, code: "ROI" });
+    const context = { projectId: "proj_ro_impl", threadId: "thr_ro_impl" };
+    const started = await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Implementer not read-only", kind: "docs", role: "orchestrator", operationId: "ro-impl-start" },
+      context,
+    );
+    expect(String(started)).toContain("ROI-1");
+    const spawned = await ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ROI-1", role: "implementer", attemptId: "ro-impl-attempt-1" },
+      context,
+    );
+    expect(String(spawned)).toContain("thr_worker_1");
+    expect(JSON.parse(String(spawned))).toMatchObject({
+      providerId: "acp-omp",
+      role: "implementer",
+      taskId: "ROI-1",
+      readOnlyCode: false,
+    });
+    const spawnCalls = ctx.harness.inspection.sdk.callsTo("threads.spawn");
+    expect(spawnCalls).toHaveLength(1);
+    const spawnArgs = spawnCalls[0]![0] as Record<string, any>;
+    expect(spawnArgs.providerId).toBe("acp-omp");
+    expect(spawnArgs.sessionOptions).toBeUndefined();
+    expect(spawnArgs.input).toBeUndefined();
+  });
 });
 
 describe("AKS tracker integrations", () => {

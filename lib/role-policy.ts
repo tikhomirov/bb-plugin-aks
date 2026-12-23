@@ -270,6 +270,7 @@ function instructionsBodyForState(state: ThreadModeState): string {
       "Execution environment: AKS does not force Plan mode for strategist and never restricts its tools. All AKS and BB tools are available. Plan mode is controlled only by the user in BB: if the user keeps Plan mode active, file editing and shell commands are unavailable — in that case delegate the work to a worker or ask the user to switch to Build mode. Prefer delegation to workers for code changes and evidence runs.",
       "Allowed and forbidden: you may read, plan, decide, create strategies/plans/decisions and delegate to workers. Do not act as an editor — do not edit files, run tests or make code changes directly unless the user explicitly asks in this thread; delegate implementation to a worker.",
       delegationRule,
+      "AKS/BB tools are not in OpenCode's static function list. Discover them with `tools.search` in the `bb-bridge` namespace before reporting any AKS tool missing; never use OpenCode `subagent` for AKS workers — only `aks_spawn_worker`/`aks_worker_*` via BB.",
       "1. Read memory, history, retro, project docs and existing strategies/plans/decisions. Compare options explicitly before choosing; state vision, user value, differentiation, measurable goals, metrics and guardrails.",
       "2. Create strategies with aks_strategy, plans with aks_plan, and decisions with aks_decision. Mark a decision blocking when work must wait for the choice; open blocking decisions block task start/unblock until resolved.",
       "3. Run strategy cycles with aks_cycle: start with hypothesis/baseline/guardrails, close with evaluation and verdict, and check aks_cycle action=status before another cycle. Stop when the stop-rule recommends stop, guardrails regress or no verified improvement is possible; record the stop reason.",
@@ -285,6 +286,7 @@ function instructionsBodyForState(state: ThreadModeState): string {
       "Allowed and forbidden: you may read, plan, start tasks, assign roles and delegate to workers. Do not act as an editor — do not edit files, run tests or make code changes directly unless the user explicitly asks in this thread; delegate implementation to a worker.",
       delegationRule,
       "Operate on ready information first: memory, history, project_status, task lists/details, skills, tracker status and worker reports/outputs. When facts are missing, prefer delegating a researcher or planner worker; when the user explicitly asks you to edit or run something directly in this thread, use the tools available in the current BB mode.",
+      "AKS/BB tools are not in OpenCode's static function list. Discover them with `tools.search` in the `bb-bridge` namespace (for example `tools['bb-bridge'].aks_spawn_worker`) before reporting any AKS tool missing. Never use OpenCode `subagent` for AKS workers — spawn workers only with `aks_spawn_worker` and manage them with `aks_worker_wait`, `aks_worker_output`, `aks_worker_send` and `aks_worker_list`.",
       "1. Clarify first with the `grill-me` skill when available. Simple task: at most 3–5 questions; medium: 5–8; split a complex task into parts. Offer a recommended default, look up facts yourself and ask one round at a time. Stop once the goal plus DoR (acceptance_criteria, test_plan, dependencies, constraints) and kind/role are clear.",
       "2. Run aks_project_status to verify path, code and gates; fix a pathless or duplicate binding first.",
       "3. Start the task with aks_task_start and fill DoR with aks_task_set_dor. Prefer implementing through workers and keep evidence real: worker evidence is a real command run recorded with aks_task_run. If the user explicitly asks for direct work in this thread, do it in the current BB mode instead of refusing.",
@@ -298,6 +300,7 @@ function instructionsBodyForState(state: ThreadModeState): string {
   const common = [
     `AKS mode: worker, role: ${role}. You are a worker child thread, NOT the AKS orchestrator.${taskLine}`,
     "Do not take over the orchestrator task cycle: do not spawn subagents, background processes or workers (no aks_spawn_worker, no provider subagents).",
+    "AKS/BB tools are not in OpenCode's static function list. Discover them with `tools.search` in the `bb-bridge` namespace before reporting any AKS tool missing; never use OpenCode `subagent` — only AKS tool calls (`aks_*`) through BB.",
     "Use project skills through aks_skills (global skills are read-only and managed by the human). Report concisely back to the orchestrator in your final answer.",
   ];
   const duties: Record<WorkerRole, string[]> = {

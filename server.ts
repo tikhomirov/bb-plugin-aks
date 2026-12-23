@@ -2741,6 +2741,61 @@ export default async function plugin(bb: BbPluginApi) {
     );
   }
 
+  /**
+   * Resolve a plan-capable provider for a read-only worker role.
+   *
+   * Precedence: the provider resolved from mode defaults / explicit
+   * execution wins if it is plan-capable; otherwise fall back to the
+   * orchestrator thread's provider (OpenCode via session option `mode=plan`),
+   * then the project/worker default provider, then any plan-capable provider
+   * reported by the host. Explicit host settings (`aks_worker_execution`) are
+   * never silently replaced — if the resolved provider is not plan-capable the
+   * caller gets `null` and throws the early, actionable error.
+   */
+  async function resolveReadOnlyProvider(
+    configuredProviderId: string | undefined,
+    currentThreadProviderId: string | undefined,
+    projectId: string | undefined,
+  ): Promise<string | undefined> {
+    const candidates: Array<{ providerId: string | undefined; source: string }> = [
+      { providerId: configuredProviderId, source: "mode-defaults" },
+      { providerId: currentThreadProviderId, source: "orchestrator thread" },
+    ];
+    if (projectId) {
+      try {
+        const scoped = await readModeExecutionDefaults(projectId);
+        const workerDefault = scoped.worker?.providerId;
+        if (workerDefault) candidates.push({ providerId: workerDefault, source: "project worker default" });
+      } catch { /* best effort */ }
+    }
+    // Any plan-capable provider reported by the host is a last resort.
+    try {
+      const providers = await bb.sdk.providers.list() as unknown as Array<Record<string, unknown>>;
+      if (Array.isArray(providers)) {
+        for (const entry of providers.map(asRecord)) {
+          const id = typeof entry.id === "string" && entry.id ? entry.id : undefined;
+          if (!id || candidates.some((c) => c.providerId === id)) continue;
+          candidates.push({ providerId: id, source: "host provider catalog" });
+        }
+      }
+    } catch { /* best effort */ }
+
+    let tried = "";
+    for (const candidate of candidates) {
+      if (!candidate.providerId) continue;
+      tried += ` ${candidate.providerId}(${candidate.source})`;
+      const info = await providerInfoFor(candidate.providerId).catch(() => null);
+      if (hasPlanMode(candidate.providerId, info)) {
+        bb.log.warn(
+          `AKS read-only worker: selected provider is not plan-capable, falling back to ${candidate.providerId} (${candidate.source}); tried:${tried}`,
+        );
+        return candidate.providerId;
+      }
+    }
+    bb.log.warn(`AKS read-only worker: no plan-capable provider found; tried:${tried}`);
+    return undefined;
+  }
+
   function providerOptionsNotReported(error: unknown): boolean {
     return /has not reported any session options/i.test(messageOf(error));
   }
@@ -6265,10 +6320,13 @@ export default async function plugin(bb: BbPluginApi) {
         `Finish with a concise report: what was done, which checks were run and the result${taskId ? " plus the report path when applicable" : ""}.${taskId ? ` Task ID: ${taskId}.` : ""}`,
       ].filter(Boolean).join("\n\n");
 
-      const providerId = execution.providerId
+      // Effective provider: explicit thread execution (aks_worker_execution),
+      // otherwise mode defaults, then the orchestrator thread's provider, then
+      // the current execution's persisted provider.
+      let resolvedProviderId: string | undefined = execution.providerId
         ?? (typeof currentThread.providerId === "string" && currentThread.providerId ? currentThread.providerId : undefined)
         ?? (await currentExecutionFor(ctx.threadId))?.providerId;
-      const providerInfo = await providerInfoFor(providerId);
+      let providerInfo = await providerInfoFor(resolvedProviderId);
       const modes = providerInfo && Array.isArray(asRecord(providerInfo.capabilities).permissionModes)
         ? (asRecord(providerInfo.capabilities).permissionModes as unknown[]).map(String)
         : null;
@@ -6278,16 +6336,33 @@ export default async function plugin(bb: BbPluginApi) {
         : undefined;
       let readOnlyMode: ReadOnlyMode | null = null;
       if (policy.readOnlyCode) {
-        readOnlyMode = readOnlyModeForProvider(providerId, providerInfo);
+        readOnlyMode = readOnlyModeForProvider(resolvedProviderId, providerInfo);
         if (!readOnlyMode) {
-          throw readOnlyProviderUnsupportedError(`role ${input.role}`, providerId);
+          // The resolved provider cannot serve a read-only worker: fall back to
+          // a plan-capable provider (orchestrator thread, worker default, or any
+          // host provider) instead of failing outright. An explicit
+          // aks_worker_execution choice that *is* plan-capable is never touched.
+          const fallback = await resolveReadOnlyProvider(
+            resolvedProviderId,
+            typeof currentThread.providerId === "string" && currentThread.providerId ? currentThread.providerId : undefined,
+            ctx.projectId,
+          );
+          if (!fallback) {
+            throw readOnlyProviderUnsupportedError(`role ${input.role}`, resolvedProviderId);
+          }
+          bb.log.warn(
+            `AKS worker role ${input.role}: provider ${resolvedProviderId} is not plan-capable, using ${fallback} instead`,
+          );
+          resolvedProviderId = fallback;
+          providerInfo = await providerInfoFor(resolvedProviderId);
+          readOnlyMode = readOnlyModeForProvider(resolvedProviderId, providerInfo);
         }
       }
 
       const buildResult = (threadId: string, resultTitle: string): Record<string, unknown> => ({
         threadId,
         title: resultTitle,
-        providerId: execution.providerId ?? providerId ?? null,
+        providerId: resolvedProviderId ?? null,
         model: execution.model ?? null,
         reasoningLevel: execution.reasoningLevel ?? null,
         serviceTier: execution.serviceTier ?? null,
@@ -6445,7 +6520,8 @@ export default async function plugin(bb: BbPluginApi) {
             },
             parentNotifications: "auto",
           };
-          for (const key of ["providerId", "model", "reasoningLevel", "serviceTier"] as const) {
+          if (resolvedProviderId) spawnArgs.providerId = resolvedProviderId;
+          for (const key of ["model", "reasoningLevel", "serviceTier"] as const) {
             if (execution[key]) spawnArgs[key] = execution[key];
           }
           if (spawnPermissionMode) spawnArgs.permissionMode = spawnPermissionMode;
