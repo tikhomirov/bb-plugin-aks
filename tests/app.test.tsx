@@ -16,6 +16,29 @@ function chooseSearchable(input: HTMLElement, optionLabel: string, query?: strin
   fireEvent.click(within(listbox).getByRole("option", { name: optionLabel }));
 }
 
+async function chooseAksMode(
+  slot: ReturnType<typeof renderSlot>,
+  mode: "off" | "orchestrator" | "strategist" | "worker",
+  role?: string,
+) {
+  if (mode === "off") {
+    fireEvent.click(await slot.findByRole("menuitemradio", { name: /^off/ }));
+    return;
+  }
+  const menu = await slot.findByRole("menu", { name: "Режим AKS" });
+  if (mode === "worker") {
+    fireEvent.click(within(menu).getByRole("menuitem", { name: /^worker/ }));
+    const submenu = await slot.findByRole("menu", { name: "Роль worker" });
+    fireEvent.click(within(submenu).getByRole("menuitemradio", {
+      name: new RegExp(`^${role ?? "implementer"}`),
+    }));
+    return;
+  }
+  fireEvent.click(within(menu).getByRole("menuitem", { name: /^orchestrator/ }));
+  const submenu = await slot.findByRole("menu", { name: "Роль оркестратора" });
+  fireEvent.click(within(submenu).getByRole("menuitemradio", { name: new RegExp(`^${mode}`) }));
+}
+
 function installSubmissionDataApi() {
   const calls: unknown[] = [];
   const key = "experimental_setSubmissionData";
@@ -298,18 +321,15 @@ describe("AKS Memory page", () => {
       const menu = await slot.findByRole("menu", { name: "Режим AKS" });
       expect(menu.getAttribute("data-aks-mode-menu")).toBe("");
       expect(slot.getByRole("menuitemradio", { name: /^off/ }).getAttribute("aria-checked")).toBe("true");
-      expect(slot.getByRole("menuitemradio", { name: /orchestrator/ })).toBeTruthy();
-      expect(slot.getByRole("menuitemradio", { name: /strategist/ })).toBeTruthy();
+      expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+        expect.stringMatching(/^orchestrator/),
+        expect.stringMatching(/^worker/),
+        expect.stringMatching(/^Открыть в AKS Memory/),
+      ]);
+      expect(within(menu).queryByRole("menuitemradio", { name: /strategist/ })).toBeNull();
       expect(slot.getByText("AKS внедрён в проект и готов к работе")).toBeTruthy();
-      fireEvent.click(slot.getByRole("menuitem", { name: /Открыть в AKS Memory/ }));
-      expect(slot.navigateCalls).toContainEqual({
-        method: "toPluginPanel",
-        path: "status",
-        options: { experimental_search: "tab=modes" },
-      });
 
-      fireEvent.pointerDown(button, { button: 0, ctrlKey: false });
-      fireEvent.click(await slot.findByRole("menuitemradio", { name: /orchestrator/ }));
+      await chooseAksMode(slot, "orchestrator");
       await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
         threadId: "thr_ui",
         mode: "orchestrator",
@@ -321,16 +341,20 @@ describe("AKS Memory page", () => {
       expect(button.querySelector("[data-aks-indicator]")!.className).toContain("text-emerald-500");
 
       fireEvent.pointerDown(button, { button: 0, ctrlKey: false });
-      fireEvent.click(await slot.findByRole("menuitemradio", { name: /strategist/ }));
+      const strategistRoot = await slot.findByRole("menu", { name: "Режим AKS" });
+      fireEvent.click(within(strategistRoot).getByRole("menuitem", { name: /^orchestrator/ }));
+      const orchestratorMenu = await slot.findByRole("menu", { name: "Роль оркестратора" });
+      expect(within(orchestratorMenu).getByRole("menuitemradio", { name: /^orchestrator/ })).toBeTruthy();
+      fireEvent.click(within(orchestratorMenu).getByRole("menuitemradio", { name: /^strategist/ }));
       await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
         threadId: "thr_ui",
         mode: "strategist",
       }));
-      await vi.waitFor(() => expect(button.textContent).toContain("AKS: strategist"));
+      await vi.waitFor(() => expect(button.textContent).toContain("AKS: orchestrator · strategist"));
       expect(button.querySelector("[data-aks-indicator]")!.getAttribute("data-aks-indicator")).toBe("orchestrator");
 
       fireEvent.pointerDown(button, { button: 0, ctrlKey: false });
-      const workerTrigger = await slot.findByRole("menuitem", { name: /worker/ });
+      const workerTrigger = await slot.findByRole("menuitem", { name: /^worker/ });
       fireEvent.click(workerTrigger);
       const roleMenu = await slot.findByRole("menu", { name: "Роль worker" });
       expect(roleMenu).toBeTruthy();
@@ -351,11 +375,11 @@ describe("AKS Memory page", () => {
       expect(button.querySelector("[data-aks-indicator]")!.className).toContain("text-amber-500");
 
       fireEvent.pointerDown(button, { button: 0, ctrlKey: false });
-      fireEvent.click(await slot.findByRole("menuitem", { name: /worker/ }));
+      fireEvent.click(await slot.findByRole("menuitem", { name: /^worker/ }));
       await vi.waitFor(() => expect(
         slot.getByRole("menuitemradio", { name: /verifier/ }).getAttribute("aria-checked"),
       ).toBe("true"));
-      fireEvent.click(slot.getByRole("menuitemradio", { name: /planner/ }));
+      fireEvent.click(slot.getByRole("menuitemradio", { name: /^planner/ }));
       await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
         threadId: "thr_ui",
         mode: "worker",
@@ -371,6 +395,15 @@ describe("AKS Memory page", () => {
       }));
       await vi.waitFor(() => expect(button.textContent).toContain("AKS: off"));
       expect(slot.queryByRole("menu")).toBeNull();
+
+      fireEvent.pointerDown(button, { button: 0, ctrlKey: false });
+      await slot.findByRole("menu", { name: "Режим AKS" });
+      fireEvent.click(slot.getByRole("menuitem", { name: /Открыть в AKS Memory/ }));
+      expect(slot.navigateCalls).toContainEqual({
+        method: "toPluginPanel",
+        path: "status",
+        options: { experimental_search: "tab=modes" },
+      });
     } finally {
       slot.lifecycle.unmount();
     }
@@ -437,8 +470,7 @@ describe("AKS Memory page", () => {
       await vi.waitFor(() => expect(slot.composer.draft.text).toBe("/plan Привет"));
 
       await openMenu();
-      fireEvent.click(slot.getByRole("menuitem", { name: /worker/ }));
-      fireEvent.click(await slot.findByRole("menuitemradio", { name: /implementer/ }));
+      await chooseAksMode(slot, "worker", "implementer");
       await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
         threadId: "thr_plan_ui",
         mode: "worker",
@@ -450,8 +482,7 @@ describe("AKS Memory page", () => {
       ))).toBe(false);
 
       await openMenu();
-      fireEvent.click(slot.getByRole("menuitem", { name: /worker/ }));
-      fireEvent.click(await slot.findByRole("menuitemradio", { name: /planner/ }));
+      await chooseAksMode(slot, "worker", "planner");
       await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
         threadId: "thr_plan_ui",
         mode: "worker",
@@ -470,7 +501,7 @@ describe("AKS Memory page", () => {
       ]);
 
       await openMenu();
-      fireEvent.click(slot.getByRole("menuitemradio", { name: /orchestrator/ }));
+      await chooseAksMode(slot, "orchestrator");
       await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
         threadId: "thr_plan_ui",
         mode: "orchestrator",
@@ -481,12 +512,12 @@ describe("AKS Memory page", () => {
       ))).toBe(false);
 
       await openMenu();
-      fireEvent.click(slot.getByRole("menuitemradio", { name: /strategist/ }));
+      await chooseAksMode(slot, "strategist");
       await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith({
         threadId: "thr_plan_ui",
         mode: "strategist",
       }));
-      await vi.waitFor(() => expect(slot.getByRole("button", { name: /AKS: strategist/ })).toBeTruthy());
+      await vi.waitFor(() => expect(slot.getByRole("button", { name: /AKS: orchestrator · strategist/ })).toBeTruthy());
       expect(slot.composer.draft.text).toBe("Привет");
       expect(slot.composer.draft.mentions.some((mention: any) => (
         mention.kind === "command" && mention.name === "plan"
@@ -624,9 +655,7 @@ describe("AKS Memory page", () => {
       try {
         const chip = await slot.findByRole("button", { name: /AKS: off/ });
         fireEvent.pointerDown(chip, { button: 0, ctrlKey: false });
-        await slot.findByRole("menu", { name: "Режим AKS" });
-        fireEvent.click(slot.getByRole("menuitem", { name: /worker/ }));
-        fireEvent.click(await slot.findByRole("menuitemradio", { name: /implementer/ }));
+        await chooseAksMode(slot, "worker", "implementer");
         await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith(expect.objectContaining({
           projectId: "proj_demo",
           mode: "worker",
@@ -635,9 +664,7 @@ describe("AKS Memory page", () => {
         await vi.waitFor(() => expect(slot.queryByRole("menu")).toBeNull());
         await vi.waitFor(() => expect(chip.textContent).toContain("AKS: worker · implementer"));
         fireEvent.pointerDown(chip, { button: 0, ctrlKey: false });
-        await slot.findByRole("menu", { name: "Режим AKS" });
-        fireEvent.click(slot.getByRole("menuitem", { name: /worker/ }));
-        fireEvent.click(await slot.findByRole("menuitemradio", { name: /verifier/ }));
+        await chooseAksMode(slot, "worker", "verifier");
         await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith(expect.objectContaining({
           projectId: "proj_demo",
           mode: "worker",
@@ -703,8 +730,8 @@ describe("AKS Memory page", () => {
         project: null,
         indicator: "orchestrator",
         iconClass: "text-emerald-500",
-        label: /AKS: strategist/,
-        visible: "AKS: strategist",
+        label: /AKS: orchestrator · strategist/,
+        visible: "AKS: orchestrator · strategist",
       },
       {
         mode: "orchestrator",
@@ -910,7 +937,7 @@ describe("AKS Memory page", () => {
         fireEvent.pointerDown(chip, { button: 0, ctrlKey: false });
         await slot.findByRole("menu", { name: "Режим AKS" });
         expect(slot.getByText("AKS внедрён в проект и готов к работе")).toBeTruthy();
-        fireEvent.click(slot.getByRole("menuitemradio", { name: /orchestrator/ }));
+        await chooseAksMode(slot, "orchestrator");
         await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith({
           projectId: "proj_demo",
           mode: "orchestrator",
@@ -930,8 +957,7 @@ describe("AKS Memory page", () => {
         });
 
         fireEvent.pointerDown(chip, { button: 0, ctrlKey: false });
-        fireEvent.click(await slot.findByRole("menuitem", { name: /worker/ }));
-        fireEvent.click(await slot.findByRole("menuitemradio", { name: /implementer/ }));
+        await chooseAksMode(slot, "worker", "implementer");
         await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith({
           projectId: "proj_demo",
           mode: "worker",
@@ -941,8 +967,7 @@ describe("AKS Memory page", () => {
         await vi.waitFor(() => expect(chip.textContent).toContain("AKS: worker · implementer"));
 
         fireEvent.pointerDown(chip, { button: 0, ctrlKey: false });
-        fireEvent.click(await slot.findByRole("menuitem", { name: /worker/ }));
-        fireEvent.click(await slot.findByRole("menuitemradio", { name: /verifier/ }));
+        await chooseAksMode(slot, "worker", "verifier");
         await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith({
           projectId: "proj_demo",
           mode: "worker",
@@ -956,7 +981,7 @@ describe("AKS Memory page", () => {
         ]);
 
         fireEvent.pointerDown(chip, { button: 0, ctrlKey: false });
-        fireEvent.click(await slot.findByRole("menuitemradio", { name: /^off/ }));
+        await chooseAksMode(slot, "off");
         await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith({
           projectId: "proj_demo",
           mode: "off",
@@ -1016,8 +1041,7 @@ describe("AKS Memory page", () => {
       try {
         const chip = await slot.findByRole("button", { name: /AKS: off/ });
         fireEvent.pointerDown(chip, { button: 0, ctrlKey: false });
-        await slot.findByRole("menu", { name: "Режим AKS" });
-        fireEvent.click(slot.getByRole("menuitemradio", { name: /orchestrator/ }));
+        await chooseAksMode(slot, "orchestrator");
         await vi.waitFor(() => expect(pendingMode).toHaveBeenCalledWith(expect.objectContaining({
           projectId: "proj_demo",
           mode: "orchestrator",
@@ -1098,8 +1122,7 @@ describe("AKS Memory page", () => {
       try {
         const chip = await slot.findByRole("button", { name: /AKS: off/ });
         fireEvent.pointerDown(chip, { button: 0, ctrlKey: false });
-        await slot.findByRole("menu", { name: "Режим AKS" });
-        fireEvent.click(slot.getByRole("menuitemradio", { name: /orchestrator/ }));
+        await chooseAksMode(slot, "orchestrator");
         await vi.waitFor(() => expect(threadMode).toHaveBeenCalledWith(expect.objectContaining({
           threadId: "thr_existing",
           mode: "orchestrator",
@@ -1173,9 +1196,9 @@ describe("AKS Memory page", () => {
       await slot.findByRole("menu", { name: "Режим AKS" });
       const warning = await slot.findByRole("status");
       expect(warning.textContent).toMatch(/Выбор режима AKS до создания диалога недоступен/i);
-      expect(slot.getByRole("menuitemradio", { name: /orchestrator/ }).hasAttribute("data-disabled")).toBe(true);
+      expect(slot.getByRole("menuitem", { name: /^orchestrator/ }).hasAttribute("data-disabled")).toBe(true);
       expect(slot.getByRole("menuitemradio", { name: /^off/ }).hasAttribute("data-disabled")).toBe(true);
-      expect(slot.getByRole("menuitem", { name: /worker/ }).hasAttribute("data-disabled")).toBe(true);
+      expect(slot.getByRole("menuitem", { name: /^worker/ }).hasAttribute("data-disabled")).toBe(true);
       expect(pendingState).not.toHaveBeenCalled();
       expect(pendingMode).not.toHaveBeenCalled();
     } finally {

@@ -461,7 +461,7 @@ function errorMessage(cause: unknown): string {
 }
 
 function aksModeLabel(mode: string, role: string | null): string {
-  if (mode === "strategist") return "AKS: strategist";
+  if (mode === "strategist") return "AKS: orchestrator · strategist";
   if (mode === "orchestrator") return "AKS: orchestrator";
   if (mode === "worker") return `AKS: worker · ${role ?? DEFAULT_WORKER_ROLE}`;
   return "AKS: off";
@@ -469,10 +469,10 @@ function aksModeLabel(mode: string, role: string | null): string {
 
 function aksModeDescription(mode: string, role: string | null): string {
   if (mode === "strategist") {
-    return "Режим стратега: направление, ценность, стратегии, планы, циклы, решения и оркестрация worker-диалогов";
+    return "Роль стратега в режиме оркестратора: направление, ценность, стратегии, планы, циклы, решения и оркестрация worker-диалогов";
   }
   if (mode === "orchestrator") {
-    return "Режим оркестратора: задачи, гейты, проектные навыки и worker-диалоги BB";
+    return "Режим оркестратора: задачи, гейты, проектные навыки, worker-диалоги BB и роль стратега";
   }
   if (mode === "worker") {
     return `Worker-диалог (${role ?? DEFAULT_WORKER_ROLE}): только инструменты и обязанности этой роли, без оркестрации`;
@@ -508,7 +508,6 @@ function useAksComposerMode(): {
   role: string | null;
   readOnlyMode: string | null;
   project: ComposerProjectState;
-  busy: boolean;
   applyMode: (mode: AksThreadMode, role?: WorkerRoleOption) => void;
 } {
   const composer = useComposer();
@@ -523,7 +522,6 @@ function useAksComposerMode(): {
   const [role, setRole] = useState<string | null>(null);
   const [readOnlyMode, setReadOnlyMode] = useState<string | null>(null);
   const [project, setProject] = useState<ComposerProjectState>(null);
-  const [busy, setBusy] = useState(false);
 
   const load = useCallback(() => {
     if (threadId) {
@@ -626,7 +624,6 @@ function useAksComposerMode(): {
   };
 
   const applyMode = (nextMode: AksThreadMode, nextRole?: WorkerRoleOption) => {
-    if (busy) return;
     const workerRole = nextMode === "worker"
       ? (nextRole ?? (role as WorkerRoleOption | null) ?? DEFAULT_WORKER_ROLE)
       : undefined;
@@ -641,7 +638,6 @@ function useAksComposerMode(): {
       reportModeError(new Error("Не выбран проект для нового диалога"), "Не выбран проект для нового диалога");
       return;
     }
-    setBusy(true);
     const run = async () => {
       try {
         let nextReadOnlyMode: string | null = readOnlyMode;
@@ -686,14 +682,12 @@ function useAksComposerMode(): {
         else removePlanMention(composer);
       } catch (cause) {
         reportModeError(cause, errorMessage(cause));
-      } finally {
-        setBusy(false);
       }
     };
     void run();
   };
 
-  return { mode, role, readOnlyMode, project, busy, applyMode };
+  return { mode, role, readOnlyMode, project, applyMode };
 }
 
 type ModeTone = "off" | "ready" | "orchestrator" | "worker";
@@ -736,13 +730,22 @@ function modeTone(mode: string, readiness: ProjectReadiness): ModeTone {
   return readiness.ready ? "ready" : "off";
 }
 
+type OrchestratorRoleOption = "orchestrator" | "strategist";
+
 const MODE_MENU_OPTIONS: ReadonlyArray<{
-  value: Exclude<AksThreadMode, "worker">;
+  value: "off";
   label: string;
   hint: string;
 }> = [
   { value: "off", label: "off", hint: "Обычный BB-агент: только память AKS" },
-  { value: "orchestrator", label: "orchestrator", hint: "Цикл задач и worker-диалоги" },
+];
+
+const ORCHESTRATOR_ROLE_OPTIONS: ReadonlyArray<{
+  value: OrchestratorRoleOption;
+  label: string;
+  hint: string;
+}> = [
+  { value: "orchestrator", label: "orchestrator", hint: "Цикл задач, worker-диалоги и гейты" },
   { value: "strategist", label: "strategist", hint: "Стратегия, планы и решения" },
 ];
 
@@ -764,7 +767,7 @@ function projectStatusText(project: ComposerProjectState, readiness: ProjectRead
 function AksModeMenu() {
   const composer = useComposer();
   const navigate = useBbNavigate();
-  const { mode, role, project, busy, applyMode } = useAksComposerMode();
+  const { mode, role, project, applyMode } = useAksComposerMode();
   const scope = composer.scope;
   const threadId = composerThreadId(scope);
   const isNewThread = scope.kind === "new-thread";
@@ -777,7 +780,10 @@ function AksModeMenu() {
   const label = aksModeLabel(mode, role);
   const description = mode === "worker"
     ? `AKS: worker, роль ${role ?? DEFAULT_WORKER_ROLE}`
-    : `AKS: ${mode}`;
+    : aksModeLabel(mode, role);
+  const activeOrchestratorRole: OrchestratorRoleOption | null = mode === "orchestrator" || mode === "strategist"
+    ? mode
+    : null;
   const activeWorkerRole = mode === "worker" ? (role ?? DEFAULT_WORKER_ROLE) : null;
 
   return (
@@ -824,7 +830,7 @@ function AksModeMenu() {
               <DropdownMenuRadioItem
                 key={option.value}
                 value={option.value}
-                disabled={busy || !modesEnabled}
+                disabled={!modesEnabled}
                 className={cn(selected && MODE_TONES[optionTone].menuFocus)}
               >
                 <span
@@ -840,7 +846,54 @@ function AksModeMenu() {
           })}
           <DropdownMenuSub>
             <DropdownMenuSubTrigger
-              disabled={busy || !modesEnabled}
+              disabled={!modesEnabled}
+              className={cn(activeOrchestratorRole && MODE_TONES.orchestrator.menuFocus)}
+            >
+              <span
+                aria-hidden
+                className={cn("size-1.5 shrink-0 rounded-full", MODE_TONES.orchestrator.dot)}
+              />
+              <span className="flex min-w-0 flex-col gap-0.5">
+                <span className="font-medium">orchestrator</span>
+                <span className="text-[11px] font-normal text-muted-foreground">
+                  {activeOrchestratorRole
+                    ? `Роль: ${activeOrchestratorRole}`
+                    : "Задачи, worker-диалоги и стратегия"}
+                </span>
+              </span>
+            </DropdownMenuSubTrigger>
+            <DropdownMenuSubContent aria-label="Роль оркестратора" className="w-64">
+              <DropdownMenuLabel>Роль оркестратора</DropdownMenuLabel>
+              <DropdownMenuRadioGroup
+                value={activeOrchestratorRole ?? ""}
+                onValueChange={(value) => applyMode(value as OrchestratorRoleOption)}
+              >
+                {ORCHESTRATOR_ROLE_OPTIONS.map((option) => (
+                  <DropdownMenuRadioItem
+                    key={option.value}
+                    value={option.value}
+                    className={cn(
+                      activeOrchestratorRole === option.value && MODE_TONES.orchestrator.menuFocus,
+                    )}
+                  >
+                    <span
+                      aria-hidden
+                      className={cn("size-1.5 shrink-0 rounded-full", MODE_TONES.orchestrator.dot)}
+                    />
+                    <span className="flex min-w-0 flex-col gap-0.5">
+                      <span className="font-medium">{option.label}</span>
+                      <span className="text-[11px] font-normal text-muted-foreground">
+                        {option.hint}
+                      </span>
+                    </span>
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuSubContent>
+          </DropdownMenuSub>
+          <DropdownMenuSub>
+            <DropdownMenuSubTrigger
+              disabled={!modesEnabled}
               className={cn(activeWorkerRole && MODE_TONES.worker.menuFocus)}
             >
               <span
@@ -864,7 +917,6 @@ function AksModeMenu() {
                   <DropdownMenuRadioItem
                     key={workerRole}
                     value={workerRole}
-                    disabled={busy}
                     className={cn(
                       activeWorkerRole === workerRole && MODE_TONES.worker.menuFocus,
                     )}
@@ -947,12 +999,12 @@ function AksThreadHeaderTitle({ threadId }: { threadId: string }) {
   const roleLabel = mode === "worker" ? role : mode;
   const description = mode === "worker"
     ? `Роль AKS: ${role}`
-    : `Режим AKS: ${mode}`;
+    : mode === "strategist"
+      ? "Роль AKS: strategist (режим orchestrator)"
+      : `Режим AKS: ${mode}`;
   const badgeClasses = mode === "worker"
     ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
-    : mode === "strategist"
-      ? "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-      : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+    : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
   return (
     <span className="flex min-w-0 items-center gap-1.5">
       <ThreadTitleText title={title} />
