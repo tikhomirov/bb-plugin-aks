@@ -1,6 +1,5 @@
 import { useEffect, useMemo } from "react";
 import { Icon } from "@/components/ui/icon";
-import { SearchableSelect } from "./searchable-select";
 import { cn } from "@/lib/utils";
 
 export type TabId =
@@ -8,30 +7,30 @@ export type TabId =
   | "projects"
   | "tasks"
   | "strategy"
-  | "integrations"
-  | "prompts"
-  | "memory"
-  | "cloud"
-  | "skills"
-  | "context"
   | "modes"
-  | "modules"
-  | "settings";
+  | "memory"
+  | "skills"
+  | "cloud"
+  | "prompts"
+  | "context"
+  | "settings"
+  | "integrations"
+  | "modules";
 
 const TABS: Array<{ id: TabId; label: string; icon: string }> = [
   { id: "overview", label: "Обзор", icon: "ChartColumn" },
   { id: "projects", label: "Проекты", icon: "Folder" },
   { id: "tasks", label: "Задачи", icon: "ListTodo" },
   { id: "strategy", label: "Стратегия", icon: "Layers" },
-  { id: "integrations", label: "Интеграции", icon: "Network" },
-  { id: "prompts", label: "Промпты", icon: "MessageSquare" },
-  { id: "memory", label: "Память", icon: "Brain" },
-  { id: "cloud", label: "Граф", icon: "Workflow" },
-  { id: "skills", label: "Skills", icon: "Sparkles" },
-  { id: "context", label: "Контекст", icon: "Layers" },
   { id: "modes", label: "Режимы диалога", icon: "SlidersHorizontal" },
-  { id: "modules", label: "Модули", icon: "Layers" },
+  { id: "memory", label: "Память", icon: "Brain" },
+  { id: "skills", label: "Skills", icon: "Sparkles" },
+  { id: "cloud", label: "Граф", icon: "Workflow" },
+  { id: "prompts", label: "Промпты", icon: "MessageSquare" },
+  { id: "context", label: "Контекст", icon: "Layers" },
   { id: "settings", label: "Настройки", icon: "Settings" },
+  { id: "integrations", label: "Интеграции", icon: "Network" },
+  { id: "modules", label: "Модули", icon: "Layers" },
 ];
 
 export function tabFromSearch(search?: string): TabId | null {
@@ -42,7 +41,7 @@ export function tabFromSearch(search?: string): TabId | null {
 }
 
 const groups: Array<{ label: string; ids: TabId[] }> = [
-  { label: "Обзор", ids: ["overview", "projects"] },
+  { label: "", ids: ["overview", "projects"] },
   { label: "Разработка", ids: ["tasks", "strategy", "modes"] },
   { label: "Знания", ids: ["memory", "skills", "cloud"] },
   { label: "Статистика", ids: ["prompts", "context"] },
@@ -61,7 +60,7 @@ export function visibleTabGroups(hiddenTabs: readonly TabId[] = []) {
 export function Navigation({ tab, setTab, badgeFor, hiddenTabs = [] }: {
   tab: TabId;
   setTab: (tab: TabId) => void;
-  badgeFor: (tab: TabId) => string | number | null;
+  badgeFor?: (tab: TabId) => string | number | null;
   hiddenTabs?: readonly TabId[];
 }) {
   const hiddenKey = hiddenTabs.join(",");
@@ -81,30 +80,30 @@ export function Navigation({ tab, setTab, badgeFor, hiddenTabs = [] }: {
   }, [setTab, tab, visibleIds]);
 
   return (
-    <nav className="min-w-0 @[840px]/aks:border-r @[840px]/aks:border-border @[840px]/aks:pr-3" aria-label="Разделы AKS">
-      <div className="@[840px]/aks:hidden">
-        <SearchableSelect
-          ariaLabel="Перейти в раздел"
-          value={currentTab}
-          onChange={(value) => {
-            const next = TABS.find(({ id }) => id === value);
-            if (next && visibleIds.includes(next.id)) setTab(next.id);
-          }}
-          placeholder="Поиск раздела"
-          className="w-full"
-          options={visibleIds.map((id) => ({ value: id, label: tabMeta(id).label }))}
-        />
-      </div>
-      <aside className="hidden @[840px]/aks:block h-fit @[840px]/aks:sticky @[840px]/aks:top-4">
-        {visibleGroups.map((group) => (
-          <div key={group.label} className="mb-4 last:mb-0">
-            <div className={group.label === "Обзор" ? "sr-only" : "px-2.5 pb-1 pt-1.5 text-[11px] font-medium tracking-wide text-muted-foreground"}>
-              {group.label}
-            </div>
-            <div role="tablist" aria-label={group.label} className="space-y-0.5">
+    <nav className="min-w-0 @[840px]/aks:border-r @[840px]/aks:border-border @[840px]/aks:pr-2.5" aria-label="Разделы AKS">
+      <select
+        className="mb-3 w-full cursor-pointer rounded-lg border border-border bg-background px-2.5 py-1.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring @[840px]/aks:hidden"
+        aria-label="Раздел"
+        value={currentTab}
+        onChange={(event) => {
+          const next = TABS.find(({ id }) => id === event.target.value);
+          if (next && visibleIds.includes(next.id)) setTab(next.id);
+        }}
+      >
+        {visibleIds.map((id) => (
+          <option key={id} value={id}>{tabMeta(id).label}</option>
+        ))}
+      </select>
+      <aside className="hidden h-fit @[840px]/aks:block">
+        <div className="space-y-0.5" role="tablist" aria-label="Разделы AKS">
+          {visibleGroups.map((group) => (
+            <div key={group.label || "main"}>
+              {group.label ? (
+                <small className="block px-2.5 pb-1 pt-5 text-xs text-muted-foreground">{group.label}</small>
+              ) : null}
               {group.ids.map((id) => {
                 const meta = tabMeta(id);
-                const badge = badgeFor(id);
+                const badge = badgeFor?.(id);
                 const selected = currentTab === id;
                 return (
                   <button
@@ -114,7 +113,7 @@ export function Navigation({ tab, setTab, badgeFor, hiddenTabs = [] }: {
                     aria-selected={selected}
                     aria-controls={`aks-panel-${id}`}
                     onClick={() => setTab(id)}
-                    onKeyDown={event => {
+                    onKeyDown={(event) => {
                       const keys = ["ArrowDown", "ArrowRight", "ArrowUp", "ArrowLeft", "Home", "End"];
                       if (!keys.includes(event.key)) return;
                       event.preventDefault();
@@ -126,25 +125,21 @@ export function Navigation({ tab, setTab, badgeFor, hiddenTabs = [] }: {
                       tabs[index]?.click();
                     }}
                     className={cn(
-                      "flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px] transition-colors focus-visible:ring-2 focus-visible:ring-ring",
-                      selected
-                        ? "bg-primary/10 font-medium text-primary"
-                        : "text-foreground hover:bg-state-hover",
+                      "flex w-full items-center gap-2.5 rounded-lg border-0 bg-transparent px-2.5 py-1.5 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      selected ? "bg-primary/10 font-medium text-primary" : "hover:bg-primary/10 hover:text-primary",
                     )}
                   >
-                    <Icon name={meta.icon} className="size-4 shrink-0" aria-hidden />
+                    <Icon name={meta.icon} className="size-[17px] shrink-0" aria-hidden />
                     <span className="min-w-0 flex-1 truncate">{meta.label}</span>
-                    {badge !== null ? (
-                      <span className="text-muted-foreground text-[11px] tabular-nums text-muted-foreground">
-                        {badge}
-                      </span>
+                    {badge !== null && badge !== undefined ? (
+                      <span className="text-[11px] tabular-nums text-muted-foreground">{badge}</span>
                     ) : null}
                   </button>
                 );
               })}
             </div>
-          </div>
-        ))}
+          ))}
+        </div>
       </aside>
     </nav>
   );

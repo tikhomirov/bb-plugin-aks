@@ -289,7 +289,7 @@ function readDashboard(home) {
       FROM memories GROUP BY project_id, status
     `).all();
     const recentMemories = db.prepare(`
-      SELECT id, project_id, scope, type, key, title, status, confidence, revision, source, updated_at
+      SELECT id, project_id, scope, type, key, title, body, status, confidence, revision, source, updated_at
       FROM memories ORDER BY updated_at DESC LIMIT 150
     `).all();
     const taskStatusRows = db.prepare(`SELECT status, COUNT(*) AS count FROM tasks GROUP BY status`).all();
@@ -470,6 +470,7 @@ function readDashboard(home) {
         type: row.type,
         key: row.key,
         title: row.title,
+        body: row.body ?? '',
         status: row.status,
         confidence: Number(row.confidence),
         revision: Number(row.revision),
@@ -2813,6 +2814,54 @@ try {
       case 'forget':
         result = store.forget(context, input);
         break;
+      case 'memory_update': {
+        const id = Number(input.id);
+        if (!Number.isInteger(id) || id < 1) throw new Error('Memory ID is required');
+        const current = db.prepare('SELECT * FROM memories WHERE id = ?').get(id);
+        if (!current) throw new Error(`Memory m_${id} not found`);
+        if (Number(current.revision) !== Number(input.expectedRevision)) {
+          throw new Error(`Revision conflict: memory m_${id} is at revision ${current.revision} (expected ${input.expectedRevision})`);
+        }
+        const text = String(input.text ?? '').trim();
+        if (!text) throw new Error('Memory text is empty');
+        const editContext = {
+          ...context,
+          source: 'bb-ui',
+          role: 'human',
+          agentId: undefined,
+          taskId: undefined,
+        };
+        if (current.project_id) editContext.projectId = current.project_id;
+        if (current.scope === 'domain' && current.domain) {
+          const owner = db.prepare('SELECT id, domains FROM projects WHERE archived_at IS NULL').all()
+            .find((row) => {
+              try {
+                return JSON.parse(row.domains || '[]').includes(current.domain);
+              } catch {
+                return false;
+              }
+            });
+          if (!owner) throw new Error(`No project with domain ${current.domain}`);
+          editContext.projectId = owner.id;
+        }
+        if (current.scope === 'task' && current.task_id) editContext.taskId = current.task_id;
+        if ((current.scope === 'agent' || current.channel === 'private') && current.agent_id) {
+          editContext.agentId = current.agent_id;
+        }
+        result = store.remember(editContext, {
+          text,
+          key: current.key,
+          scope: current.scope,
+          type: current.type,
+          ...(current.domain ? { domain: current.domain } : {}),
+          replace: true,
+          expectedRevision: input.expectedRevision,
+          confidence: Number(current.confidence),
+          channel: current.channel || 'shared',
+          pinned: Number(current.pinned) === 1,
+        });
+        break;
+      }
       case 'history':
         result = store.history(context, input);
         break;

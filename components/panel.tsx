@@ -1,0 +1,3189 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import {
+  experimental_ProviderModelPicker as ProviderModelPicker,
+  useBbContext,
+  useBbNavigate,
+  useRealtime,
+  useRpc,
+  type ExperimentalProviderModelPickerValue,
+} from "@get-bb/plugin-sdk/app";
+import type {
+  DashboardData,
+  GraphData,
+  ModuleStatus,
+  PlanningState,
+  PluginSettingsValues,
+  SemanticStatus,
+  TrackerStatusData,
+  rpcContract,
+} from "../server";
+import { cn } from "@/lib/utils";
+import { Navigation, tabFromSearch, tabMeta, type TabId } from "./navigation";
+import { ModulesTab } from "./modules";
+import { SkillEditorModal, type SkillEditorValue } from "./skill-editor";
+
+const TASK_STATUS_LABEL: Record<string, string> = {
+  in_progress: "в работе",
+  blocked: "заблокирована",
+  done: "готово",
+  not_done: "не выполнено",
+  cancelled: "отменена",
+};
+
+const MEMORY_STATUS_LABEL: Record<string, string> = {
+  active: "Активна",
+  proposed: "Предложена",
+  disputed: "Спорная",
+  stale: "Устарела",
+  superseded: "Заменена",
+  archived: "В архиве",
+};
+
+const MEMORY_TYPE_LABEL: Record<string, string> = {
+  preference: "Предпочтение",
+  decision: "Решение",
+  fact: "Факт",
+  feedback: "Отзыв",
+  lesson: "Урок",
+  negative: "Запрет",
+  rule: "Правило",
+  reference: "Ссылка",
+  state: "Состояние",
+};
+
+const inputClass = "min-w-0 max-w-full rounded-lg border border-border bg-background px-2.5 py-1.5 text-sm text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50";
+
+function errorText(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+function formatNumber(value: number): string {
+  return new Intl.NumberFormat("ru-RU").format(value);
+}
+
+function formatAge(createdAt: number | null): string {
+  if (!createdAt) return "—";
+  const days = Math.max(0, Math.floor((Date.now() - createdAt) / 86_400_000));
+  if (days === 0) return "сегодня";
+  return `${days} ${days === 1 ? "день" : days >= 2 && days <= 4 ? "дня" : "дней"} назад`;
+}
+
+function formatDateTime(ms: number | null): string {
+  if (!ms) return "—";
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+function Tag({ children }: { children: ReactNode }) {
+  return (
+    <span className="inline-block rounded-md bg-primary/10 px-1.5 py-0.5 text-xs text-primary">
+      {children}
+    </span>
+  );
+}
+
+function Card({ children, className }: { children: ReactNode; className?: string }) {
+  return <div className={cn("rounded-[10px] bg-muted/40 p-3.5", className)}>{children}</div>;
+}
+
+function Btn({
+  children,
+  active,
+  className,
+  ...props
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & { active?: boolean }) {
+  return (
+    <button
+      type="button"
+      {...props}
+      aria-pressed={props["aria-pressed"] ?? active}
+      className={cn(
+        "inline-flex min-w-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 text-sm leading-tight text-foreground transition-colors hover:bg-primary/10 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50 aria-pressed:bg-primary/10 aria-pressed:text-primary",
+        className,
+      )}
+    >
+      {children}
+    </button>
+  );
+}
+
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <label className="my-2 grid gap-1.5 text-sm">
+      <span>{label}</span>
+      {children}
+    </label>
+  );
+}
+
+function Row({ left, right }: { left: ReactNode; right: ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border py-3">
+      <div className="min-w-0 flex-1 basis-[155px]">{left}</div>
+      <div className="min-w-0 max-w-full">{right}</div>
+    </div>
+  );
+}
+
+function Bar({ children }: { children: ReactNode }) {
+  return <div className="my-2.5 flex flex-wrap items-center gap-2">{children}</div>;
+}
+
+function Toggle({
+  label,
+  checked,
+  onChange,
+  disabled,
+}: {
+  label: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={cn(
+        "relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full p-0.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50",
+        checked ? "justify-end bg-primary" : "justify-start bg-muted-foreground/40",
+      )}
+    >
+      <span className="size-4 rounded-full bg-background shadow-sm" />
+    </button>
+  );
+}
+
+function Modal({
+  title,
+  onClose,
+  children,
+}: {
+  title: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  return createPortal(
+    <div data-bb-plugin="aks">
+      <div
+        role="presentation"
+        className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/25 p-3 sm:p-6"
+        onMouseDown={(event) => {
+          if (event.target === event.currentTarget) onClose();
+        }}
+      >
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={title}
+          className="max-h-[95vh] w-full max-w-[490px] overflow-y-auto rounded-xl border border-border bg-background p-4 shadow-lg"
+        >
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+            <b className="min-w-0 break-words text-base font-semibold">{title}</b>
+            <button
+              type="button"
+              aria-label="Закрыть"
+              title="Закрыть"
+              onClick={onClose}
+              className="inline-flex size-8 cursor-pointer items-center justify-center rounded-lg border border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true" className="size-4">
+                <path d="M6 6l12 12M18 6 6 18" />
+              </svg>
+            </button>
+          </div>
+          {children}
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function Empty({ children }: { children: ReactNode }) {
+  return <p className="py-4 text-sm text-muted-foreground">{children}</p>;
+}
+
+function projectFromSearch(search?: string): string | null {
+  if (!search) return null;
+  const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  const projectId = params.get("project")?.trim();
+  return projectId ? projectId : null;
+}
+
+function OverviewTab({
+  data,
+  onOpenMemory,
+}: {
+  data: DashboardData;
+  onOpenMemory: () => void;
+}) {
+  const adopted = data.projects.filter((project) => project.health?.adopted === true).length;
+  const weekAgo = Date.now() - 7 * 86_400_000;
+  const doneWeek = data.tasks.filter((task) => (
+    task.status === "done" && (task.closedAt ?? task.updatedAt ?? 0) >= weekAgo
+  )).length;
+  const memoryPercent = data.counts.memories > 0
+    ? Math.round((data.counts.memoriesActive / data.counts.memories) * 100)
+    : 0;
+  const days = Array.from({ length: 7 }, (_, index) => {
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+    start.setDate(start.getDate() - (6 - index));
+    const from = start.getTime();
+    const to = from + 86_400_000;
+    const count = data.memories.filter((memory) => memory.updatedAt >= from && memory.updatedAt < to).length
+      + data.tasks.filter((task) => {
+        const at = task.updatedAt ?? task.createdAt ?? 0;
+        return at >= from && at < to;
+      }).length;
+    return count;
+  });
+  const maxDay = Math.max(1, ...days);
+  const scored = data.tasks.filter((task) => task.status === "done" && task.score !== null);
+  const accepted = scored.filter((task) => (task.score ?? 0) >= 8).length;
+  const pending = data.counts.memoriesProposed + data.counts.memoriesDisputed;
+  const nodeStatus = data.activation.ready
+    ? "Готов"
+    : data.activation.state === "error" ? "Ошибка" : "Проверка";
+
+  return (
+    <div>
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(min(190px,100%),1fr))] gap-3">
+        <Card>
+          <small className="text-xs text-muted-foreground">Узел AKS</small>
+          <div className="text-[25px] font-semibold tabular-nums">{nodeStatus}</div>
+        </Card>
+        <Card>
+          <small className="text-xs text-muted-foreground">Внедрение</small>
+          <div className="text-[25px] font-semibold tabular-nums">{adopted} / {data.projects.length}</div>
+        </Card>
+        <Card>
+          <small className="text-xs text-muted-foreground">Завершено за неделю</small>
+          <div className="text-[25px] font-semibold tabular-nums">{doneWeek}</div>
+        </Card>
+        <Card>
+          <small className="text-xs text-muted-foreground">Ответы с памятью</small>
+          <div className="text-[25px] font-semibold tabular-nums">{memoryPercent}%</div>
+        </Card>
+      </div>
+
+      <h2 className="mb-2 mt-5 text-[15px] font-semibold">Полезные обращения к памяти · 7 дней</h2>
+      <Card>
+        <div className="flex h-[126px] items-end gap-1.5">
+          {days.map((count, index) => (
+            <div
+              key={index}
+              className="flex flex-1 items-start justify-center rounded-t bg-primary pt-0.5 text-center text-xs text-background"
+              style={{ height: `${Math.max(8, (count / maxDay) * 100)}%` }}
+              title={`${count}`}
+            >
+              {count}
+            </div>
+          ))}
+        </div>
+      </Card>
+
+      <h2 className="mb-2 mt-5 text-[15px] font-semibold">Качество работы</h2>
+      <Row left="Принято с первой проверки" right={`${accepted} из ${scored.length}`} />
+      <progress className="w-full accent-primary" value={accepted} max={Math.max(1, scored.length)} />
+      <Row
+        left="Требуют решения"
+        right={<Btn onClick={onOpenMemory}>{pending} предложений памяти</Btn>}
+      />
+    </div>
+  );
+}
+
+function ProjectDetailsModal({
+  project,
+  projects,
+  onClose,
+  onChanged,
+}: {
+  project: DashboardData["projects"][number];
+  projects: DashboardData["projects"];
+  onClose: () => void;
+  onChanged: () => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
+  const health = project.health ?? null;
+  const warnings = health?.warnings ?? [];
+  const gates = [
+    health?.gates?.tdd ? "TDD" : null,
+    health?.gates?.dor ? "DoR" : null,
+    health?.gates?.dod ? "DoD" : null,
+  ].filter(Boolean).join("/");
+  const candidates = projects.filter((item) => item.id !== project.id && (item.code || item.path));
+  const preferred = candidates.find((item) => (
+    (project.path && item.path && item.path === project.path)
+    || item.name.trim().toLowerCase() === project.name.trim().toLowerCase()
+  ));
+  const [targetId, setTargetId] = useState(preferred?.id ?? candidates[0]?.id ?? "");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [dedupePreview, setDedupePreview] = useState<string | null>(null);
+  const showBinding = Boolean(project.bbProjectId && candidates.length && (
+    warnings.length > 0
+    || !project.bound
+    || health?.duplicate
+    || (health && !health.hasQualityFile)
+  ));
+
+  const adopt = async () => {
+    setBusy("adopt");
+    setMessage(null);
+    setError(null);
+    try {
+      const result = await rpc.call("project_adopt", { projectId: project.bbProjectId ?? project.id });
+      if (result.ok) {
+        setMessage(result.message || "AKS внедрён в проект");
+        onChanged();
+      } else {
+        setError(result.message || "Не удалось внедрить AKS");
+      }
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const bind = async () => {
+    if (!project.bbProjectId || !targetId) return;
+    setBusy("bind");
+    setMessage(null);
+    setError(null);
+    try {
+      const result = await rpc.call("projects_binding", {
+        action: project.bound ? "rebind" : "bind",
+        projectId: project.bbProjectId,
+        aksProjectId: targetId,
+      });
+      if (result.ok) {
+        setMessage(result.message || "Привязка изменена");
+        onChanged();
+      } else {
+        setError(result.message || "Не удалось изменить привязку");
+      }
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const previewDedupe = async () => {
+    if (!project.bbProjectId) return;
+    setBusy("preview");
+    setMessage(null);
+    setError(null);
+    try {
+      const result = await rpc.call("projects_binding", {
+        action: "dedupe",
+        projectId: project.bbProjectId,
+        dryRun: true,
+      });
+      if (result.ok) setDedupePreview(result.message || "Дубль можно убрать");
+      else setError(result.message || "Не удалось проверить перенос");
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const confirmDedupe = async () => {
+    if (!project.bbProjectId) return;
+    setBusy("dedupe");
+    setMessage(null);
+    setError(null);
+    try {
+      const result = await rpc.call("projects_binding", {
+        action: "dedupe",
+        projectId: project.bbProjectId,
+      });
+      if (result.ok) {
+        setMessage(result.message || "Дубль убран");
+        setDedupePreview(null);
+        onChanged();
+      } else {
+        setError(result.message || "Не удалось убрать дубль");
+      }
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <Modal title={project.name} onClose={onClose}>
+      <div>
+        <Row left="Код" right={<span className="font-mono text-xs">{project.code ?? "не задан"}</span>} />
+        <Row left="Путь" right={<span className="break-all font-mono text-xs">{project.path ?? project.id}</span>} />
+        <Row left="BB-проект" right={project.bbProjectName ?? "не привязан"} />
+        <Row left="Память" right={`${project.memoryActive} / ${project.memoryCount}`} />
+        <Row left="Задачи" right={project.taskCount} />
+        <Row left="Проверки" right={health?.hasQualityFile ? `quality.yml${gates ? ` · ${gates}` : ""}` : "нет quality.yml"} />
+        {project.repoUrl ? (
+          <Row
+            left="Репозиторий"
+            right={<a className="text-primary hover:underline" href={project.repoUrl} target="_blank" rel="noreferrer">{project.repoLabel ?? "Открыть"}</a>}
+          />
+        ) : null}
+      </div>
+      {warnings.length > 0 ? (
+        <ul className="my-2 space-y-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+          {warnings.map((warning) => <li key={warning}>⚠ {warning}</li>)}
+        </ul>
+      ) : null}
+      {message ? <p role="status" className="mt-2 text-sm text-emerald-700 dark:text-emerald-300">{message}</p> : null}
+      {error ? <p role="alert" className="mt-2 text-sm text-destructive">{error}</p> : null}
+      {health?.duplicate && project.bbProjectId ? (
+        <div className="mt-3">
+          {dedupePreview ? (
+            <Card>
+              <p className="text-sm">{dedupePreview}</p>
+              <Bar>
+                <Btn disabled={busy !== null} onClick={() => void confirmDedupe()}>Перенести и убрать дубль</Btn>
+                <Btn disabled={busy !== null} onClick={() => setDedupePreview(null)}>Отмена</Btn>
+              </Bar>
+            </Card>
+          ) : (
+            <Btn disabled={busy !== null} onClick={() => void previewDedupe()}>
+              {busy === "preview" ? "Проверяю…" : "Убрать дубль"}
+            </Btn>
+          )}
+        </div>
+      ) : null}
+      {showBinding ? (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <select
+            aria-label={`Привязать ${project.name} к AKS-проекту`}
+            value={targetId}
+            onChange={(event) => setTargetId(event.target.value)}
+            className={cn(inputClass, "cursor-pointer")}
+          >
+            <option value="">Выберите AKS-проект…</option>
+            {candidates.map((item) => (
+              <option key={item.id} value={item.id}>{item.name} ({item.id})</option>
+            ))}
+          </select>
+          <Btn disabled={!targetId || busy !== null} onClick={() => void bind()}>
+            {busy === "bind" ? "Привязка…" : project.bound ? "Перепривязать" : "Привязать"}
+          </Btn>
+        </div>
+      ) : null}
+      <Bar>
+        {project.bbProjectId ? (
+          <Btn onClick={() => { navigate.toProject(project.bbProjectId!); onClose(); }}>Диалоги</Btn>
+        ) : null}
+        {health?.adopted === true ? (
+          <Tag>AKS внедрён</Tag>
+        ) : (
+          <Btn disabled={busy !== null} onClick={() => void adopt()}>
+            {busy === "adopt" ? "Внедряю AKS…" : "Внедрить AKS в проект"}
+          </Btn>
+        )}
+      </Bar>
+    </Modal>
+  );
+}
+
+function ProjectsTab({
+  data,
+  onChanged,
+  initialProjectId,
+}: {
+  data: DashboardData;
+  onChanged: () => void;
+  initialProjectId?: string | null;
+}) {
+  const navigate = useBbNavigate();
+  const [query, setQuery] = useState("");
+  const [projectFilter, setProjectFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [detailId, setDetailId] = useState<string | null>(initialProjectId ?? null);
+
+  useEffect(() => {
+    if (initialProjectId) setDetailId(initialProjectId);
+  }, [initialProjectId]);
+
+  const visible = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    return data.projects.filter((project) => {
+      if (projectFilter !== "all" && project.id !== projectFilter) return false;
+      const adopted = project.health?.adopted === true;
+      if (statusFilter === "adopted" && !adopted) return false;
+      if (statusFilter === "not-adopted" && adopted) return false;
+      if (!needle) return true;
+      return [project.name, project.code, project.path, project.repoUrl, project.bbProjectName]
+        .filter(Boolean)
+        .some((value) => String(value).toLowerCase().includes(needle));
+    });
+  }, [data.projects, projectFilter, query, statusFilter]);
+
+  const detail = detailId ? data.projects.find((project) => project.id === detailId) ?? null : null;
+
+  return (
+    <div>
+      <Bar>
+        <select
+          aria-label="Проект"
+          value={projectFilter}
+          onChange={(event) => setProjectFilter(event.target.value)}
+          className={cn(inputClass, "cursor-pointer")}
+        >
+          <option value="all">Все проекты</option>
+          {data.projects.map((project) => (
+            <option key={project.id} value={project.id}>{project.name}</option>
+          ))}
+        </select>
+        <input
+          aria-label="Поиск"
+          type="search"
+          placeholder="Поиск…"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          className={cn(inputClass, "min-w-[140px] flex-1")}
+        />
+        <select
+          aria-label="Фильтр"
+          value={statusFilter}
+          onChange={(event) => setStatusFilter(event.target.value)}
+          className={cn(inputClass, "cursor-pointer")}
+        >
+          <option value="all">Все</option>
+          <option value="adopted">Внедрён</option>
+          <option value="not-adopted">Не внедрён</option>
+        </select>
+      </Bar>
+      {visible.length === 0 ? <Empty>Нет совпадений</Empty> : visible.map((project) => {
+        const adopted = project.health?.adopted === true;
+        const warnings = project.health?.warnings ?? [];
+        return (
+          <div key={project.id} className="flex flex-wrap items-center justify-between gap-2 border-b border-border py-3">
+            <div className="min-w-0 flex-1 basis-[155px]">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setDetailId(project.id)}
+                  className="border-0 bg-transparent p-0 text-left text-sm font-semibold hover:text-primary hover:underline"
+                >
+                  {project.name}
+                </button>
+                <Tag>{adopted ? "Внедрён" : "Не внедрён"}</Tag>
+              </div>
+              <small className="block text-xs text-muted-foreground">
+                {[project.code, project.path].filter(Boolean).join(" · ")}
+                {" · "}память {project.memoryActive}/{project.memoryCount} · задачи {project.taskCount}
+              </small>
+              {warnings.length > 0 ? (
+                <small className="block text-xs text-amber-700 dark:text-amber-300">{warnings[0]}</small>
+              ) : null}
+            </div>
+            <Btn
+              onClick={() => {
+                if (project.bbProjectId) navigate.toProject(project.bbProjectId);
+                else setDetailId(project.id);
+              }}
+            >
+              Диалоги
+            </Btn>
+          </div>
+        );
+      })}
+      {detail ? (
+        <ProjectDetailsModal
+          project={detail}
+          projects={data.projects}
+          onClose={() => setDetailId(null)}
+          onChanged={onChanged}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function TasksTab({ data }: { data: DashboardData }) {
+  const [query, setQuery] = useState("");
+  const [projectFilter, setProjectFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [board, setBoard] = useState(false);
+  const [selected, setSelected] = useState<DashboardData["tasks"][number] | null>(null);
+
+  const projectsWithTasks = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const task of data.tasks) map.set(task.projectId, task.projectName);
+    return [...map.entries()].sort((a, b) => a[1].localeCompare(b[1]));
+  }, [data.tasks]);
+
+  const visible = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    return data.tasks.filter((task) => {
+      if (projectFilter !== "all" && task.projectId !== projectFilter) return false;
+      if (statusFilter !== "all" && task.status !== statusFilter) return false;
+      if (!needle) return true;
+      return [task.id, task.projectName, task.description, String(task.score ?? "")]
+        .some((value) => value.toLowerCase().includes(needle));
+    });
+  }, [data.tasks, projectFilter, query, statusFilter]);
+
+  const statusColumns = useMemo(() => {
+    const ids = Object.keys(TASK_STATUS_LABEL);
+    for (const task of data.tasks) if (!ids.includes(task.status)) ids.push(task.status);
+    return ids;
+  }, [data.tasks]);
+
+  return (
+    <div>
+      <Bar>
+        <select
+          aria-label="Проект"
+          value={projectFilter}
+          onChange={(event) => setProjectFilter(event.target.value)}
+          className={cn(inputClass, "cursor-pointer")}
+        >
+          <option value="all">Все проекты</option>
+          {projectsWithTasks.map(([id, name]) => (
+            <option key={id} value={id}>{name}</option>
+          ))}
+        </select>
+        <input
+          aria-label="Поиск"
+          type="search"
+          placeholder="Поиск…"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          className={cn(inputClass, "min-w-[140px] flex-1")}
+        />
+        <select
+          aria-label="Фильтр"
+          value={statusFilter}
+          onChange={(event) => setStatusFilter(event.target.value)}
+          className={cn(inputClass, "cursor-pointer")}
+        >
+          <option value="all">Все</option>
+          {Object.entries(TASK_STATUS_LABEL).map(([value, label]) => (
+            <option key={value} value={value}>{label}</option>
+          ))}
+        </select>
+        <Btn active={!board} onClick={() => setBoard(false)}>Список</Btn>
+        <Btn active={board} onClick={() => setBoard(true)}>Канбан</Btn>
+      </Bar>
+      {visible.length === 0 ? <Empty>Нет совпадений</Empty> : board ? (
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(min(190px,100%),1fr))] gap-3">
+          {statusColumns.map((status) => {
+            const tasks = visible.filter((task) => task.status === status);
+            return (
+              <div key={status} className="flex flex-col gap-2">
+                <b className="text-sm">{TASK_STATUS_LABEL[status] ?? status} · {tasks.length}</b>
+                {tasks.length === 0 ? (
+                  <small className="text-xs text-muted-foreground">Нет задач</small>
+                ) : tasks.map((task) => (
+                  <Card key={task.id}>
+                    <button
+                      type="button"
+                      onClick={() => setSelected(task)}
+                      className="border-0 bg-transparent p-0 text-left text-sm font-medium hover:text-primary hover:underline"
+                    >
+                      {task.description}
+                    </button>
+                    <small className="mt-1 block text-xs text-muted-foreground">
+                      {task.projectName} · {formatAge(task.createdAt)}
+                    </small>
+                  </Card>
+                ))}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="overflow-auto">
+          <table className="w-full border-collapse text-left">
+            <thead>
+              <tr>
+                {["Задача", "Проект", "Статус", "Создана"].map((header) => (
+                  <th key={header} className="whitespace-nowrap border-b border-border px-2 py-2.5 text-sm font-medium text-muted-foreground">
+                    {header}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {visible.map((task) => (
+                <tr key={task.id} className="hover:bg-primary/5">
+                  <td className="border-b border-border px-2 py-2.5 text-sm">
+                    <button
+                      type="button"
+                      onClick={() => setSelected(task)}
+                      className="border-0 bg-transparent p-0 text-left font-medium hover:text-primary hover:underline"
+                    >
+                      {task.description}
+                    </button>
+                    <div className="font-mono text-xs text-muted-foreground">{task.id}</div>
+                  </td>
+                  <td className="border-b border-border px-2 py-2.5 text-sm">{task.projectName}</td>
+                  <td className="border-b border-border px-2 py-2.5 text-sm">
+                    <Tag>{TASK_STATUS_LABEL[task.status] ?? task.status}</Tag>
+                  </td>
+                  <td className="whitespace-nowrap border-b border-border px-2 py-2.5 text-sm">
+                    {formatAge(task.createdAt)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {selected ? (
+        <Modal title={selected.id} onClose={() => setSelected(null)}>
+          <p className="my-2 break-words text-sm font-medium">{selected.description}</p>
+          <div>
+            <Row left="Проект" right={selected.projectName} />
+            <Row left="Статус" right={<Tag>{TASK_STATUS_LABEL[selected.status] ?? selected.status}</Tag>} />
+            <Row left="Оценка" right={selected.score !== null ? `${selected.score}/10` : "—"} />
+            <Row left="Создана" right={formatDateTime(selected.createdAt)} />
+            <Row left="Обновлена" right={formatDateTime(selected.updatedAt)} />
+          </div>
+        </Modal>
+      ) : null}
+    </div>
+  );
+}
+
+function parsePlanningList(value: string): string[] {
+  return value
+    .split(/[|\n]/u)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function compactRecord(input: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(input).filter(([, value]) => (
+    value !== undefined && value !== null && value !== ""
+  )));
+}
+
+function planningMetricsText(value: unknown): string {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "—";
+  const entries = Object.entries(value as Record<string, unknown>);
+  return entries.length ? entries.map(([key, item]) => `${key}=${String(item)}`).join("; ") : "—";
+}
+
+type PlanningAction =
+  | "strategy_create"
+  | "plan_create"
+  | "cycle_budget_set"
+  | "cycle_start"
+  | "cycle_close"
+  | "decision_create"
+  | "decision_resolve"
+  | "decision_reopen";
+
+function StrategyTab({
+  data,
+  onChanged,
+  onOpenTasks,
+}: {
+  data: DashboardData;
+  onChanged: () => void;
+  onOpenTasks: () => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const projects = useMemo(
+    () => data.projects.filter((project) => Boolean(project.bbProjectId)),
+    [data.projects],
+  );
+  const [projectId, setProjectId] = useState(() => projects[0]?.bbProjectId ?? "");
+  const [state, setState] = useState<PlanningState | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [strategyOpen, setStrategyOpen] = useState(false);
+  const [strategyForm, setStrategyForm] = useState({ title: "", goals: "", metrics: "", guardrails: "" });
+  const [budgetOpen, setBudgetOpen] = useState(false);
+  const [budgetForm, setBudgetForm] = useState({ taskId: "", maxCycles: "" });
+  const [resolving, setResolving] = useState<PlanningState["decisions"][number] | null>(null);
+  const [resolveForm, setResolveForm] = useState({ choice: "1", rationale: "" });
+
+  useEffect(() => {
+    if (!projectId && projects[0]?.bbProjectId) setProjectId(projects[0]!.bbProjectId);
+  }, [projectId, projects]);
+
+  const reload = useCallback(() => {
+    if (!projectId) {
+      setState(null);
+      return Promise.resolve();
+    }
+    setLoading(true);
+    setError(null);
+    return rpc.call("planning_state", { projectId }).then((result) => {
+      setState(result);
+    }, (cause: unknown) => {
+      setError(errorText(cause));
+    }).finally(() => setLoading(false));
+  }, [projectId, rpc]);
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  const act = (
+    key: string,
+    action: PlanningAction,
+    input: Record<string, unknown>,
+    onSuccess?: () => void,
+  ) => {
+    if (!projectId) return;
+    setBusy(key);
+    setMessage(null);
+    setError(null);
+    rpc.call("planning_action", { projectId, action, input }).then((result) => {
+      if (result.ok) {
+        setMessage(result.message);
+        onSuccess?.();
+        onChanged();
+        void reload();
+      } else {
+        setError(result.message);
+      }
+    }, (cause: unknown) => {
+      setError(errorText(cause));
+    }).finally(() => setBusy(null));
+  };
+
+  const strategies = state?.strategies ?? [];
+  const plans = state?.plans ?? [];
+  const cycles = state?.cycles ?? [];
+  const decisions = state?.decisions ?? [];
+  const openDecisions = decisions.filter((decision) => decision.status === "open");
+  const openBlocking = openDecisions.filter((decision) => Number(decision.blocking) === 1);
+  const strategy = strategies[0] ?? null;
+  const nextDecision = openDecisions[0] ?? null;
+
+  const submitStrategy = () => {
+    if (!strategyForm.title.trim()) return;
+    act("strategy", "strategy_create", compactRecord({
+      title: strategyForm.title.trim(),
+      goals: parsePlanningList(strategyForm.goals),
+      metrics: parsePlanningList(strategyForm.metrics),
+      guardrails: parsePlanningList(strategyForm.guardrails),
+    }), () => {
+      setStrategyOpen(false);
+      setStrategyForm({ title: "", goals: "", metrics: "", guardrails: "" });
+    });
+  };
+
+  const submitBudget = () => {
+    const maxCycles = Number(budgetForm.maxCycles);
+    if (!budgetForm.taskId.trim() || !Number.isInteger(maxCycles) || maxCycles < 1) return;
+    act("budget", "cycle_budget_set", { taskId: budgetForm.taskId.trim(), maxCycles }, () => {
+      setBudgetOpen(false);
+      setBudgetForm({ taskId: "", maxCycles: "" });
+    });
+  };
+
+  const submitDecision = () => {
+    if (!resolving || !resolveForm.rationale.trim()) return;
+    act(`resolve:${resolving.memory_id}`, "decision_resolve", {
+      id: `m_${resolving.memory_id}`,
+      choice: Number(resolveForm.choice),
+      rationale: resolveForm.rationale.trim(),
+    }, () => {
+      setResolving(null);
+      setResolveForm({ choice: "1", rationale: "" });
+    });
+  };
+
+  if (projects.length === 0) {
+    return <Empty>Нет проектов, привязанных к BB. Привяжите проект, чтобы работать со стратегиями и циклами.</Empty>;
+  }
+
+  return (
+    <div>
+      <Bar>
+        <select
+          aria-label="Проект стратегии"
+          value={projectId}
+          onChange={(event) => setProjectId(event.target.value)}
+          className={cn(inputClass, "cursor-pointer")}
+        >
+          {projects.map((project) => (
+            <option key={project.bbProjectId ?? project.id} value={project.bbProjectId ?? ""}>
+              {project.name}
+            </option>
+          ))}
+        </select>
+        {loading ? <small className="text-xs text-muted-foreground">Загрузка…</small> : null}
+        {message ? <small role="status" className="text-xs text-emerald-700 dark:text-emerald-300">{message}</small> : null}
+        {error ? <small role="alert" className="text-xs text-destructive">{error}</small> : null}
+      </Bar>
+
+      <p className="my-2 text-sm">
+        Здесь решают, стоит ли продолжать работу. Задайте цель, способ измерения и условие остановки.
+        Шаги исполнения ведутся в задачах.
+      </p>
+      {openBlocking.length > 0 ? (
+        <p role="alert" className="my-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+          Открытые blocking-решения блокируют старт задач: {openBlocking.map((decision) => `m_${decision.memory_id} — ${decision.title}`).join("; ")}
+        </p>
+      ) : null}
+
+      <Card>
+        <Field label="Цель">
+          <input readOnly value={strategy?.title ?? ""} placeholder="Не задана" className={inputClass} />
+        </Field>
+        <Field label="Метрика">
+          <input readOnly value={(strategy?.metrics ?? []).join("; ")} placeholder="Не задана" className={inputClass} />
+        </Field>
+        <Field label="Целевое значение">
+          <input readOnly value={(strategy?.goals ?? []).join("; ")} placeholder="Не задано" className={inputClass} />
+        </Field>
+        <Field label="Стоп после циклов без улучшений">
+          <input readOnly value={state?.cycleStatus?.patience ?? 2} className={inputClass} />
+        </Field>
+      </Card>
+      <Bar>
+        <Btn onClick={() => setStrategyOpen(true)}>Новая стратегия</Btn>
+        <Btn onClick={() => setBudgetOpen(true)}>Лимит циклов</Btn>
+      </Bar>
+
+      <h2 className="mb-1 mt-5 text-[15px] font-semibold">Стратегии и планы</h2>
+      {strategies.length === 0 && plans.length === 0 ? <Empty>Стратегий и планов пока нет.</Empty> : null}
+      {strategies.map((item) => (
+        <Row
+          key={`strategy-${item.id}`}
+          left={(
+            <div>
+              <b>#{item.id} {item.title}</b>
+              {item.vision ? <small className="block text-xs text-muted-foreground">{item.vision}</small> : null}
+            </div>
+          )}
+          right={<Tag>{item.status ?? "active"}</Tag>}
+        />
+      ))}
+      {plans.map((item) => (
+        <Row
+          key={`plan-${item.id}`}
+          left={(
+            <div>
+              <b>#{item.id} {item.title}</b>
+              {item.goal ? <small className="block text-xs text-muted-foreground">{item.goal}</small> : null}
+            </div>
+          )}
+          right={<Tag>{item.status ?? "ready"}</Tag>}
+        />
+      ))}
+
+      <h2 className="mb-1 mt-5 text-[15px] font-semibold">Результаты экспериментов</h2>
+      {cycles.length === 0 ? <Empty>Циклов пока нет.</Empty> : cycles.map((cycle) => (
+        <Row
+          key={`cycle-${cycle.id}`}
+          left={(
+            <div>
+              <b>{cycle.hypothesis ?? `Цикл ${cycle.id}`}</b>
+              <small className="block text-xs text-muted-foreground">
+                Цикл {cycle.iteration ?? cycle.id} · {cycle.verdict ?? cycle.status}
+              </small>
+            </div>
+          )}
+          right={<span className="text-sm tabular-nums">{planningMetricsText(cycle.baseline)} → {planningMetricsText(cycle.evaluation)}</span>}
+        />
+      ))}
+
+      <h2 className="mb-1 mt-5 text-[15px] font-semibold">Решения</h2>
+      {decisions.length === 0 ? <Empty>Решений пока нет.</Empty> : decisions.map((decision) => (
+        <Row
+          key={`decision-${decision.memory_id}`}
+          left={(
+            <div>
+              <b>{decision.title}</b>
+              <small className="block text-xs text-muted-foreground">
+                m_{decision.memory_id} · {decision.status}{Number(decision.blocking) === 1 ? " · blocking" : ""}
+              </small>
+            </div>
+          )}
+          right={decision.status === "open" ? (
+            <Btn onClick={() => {
+              setResolving(decision);
+              setResolveForm({ choice: String(decision.options[0]?.idx ?? 1), rationale: "" });
+            }}>
+              Принять решение
+            </Btn>
+          ) : <Tag>принято</Tag>}
+        />
+      ))}
+
+      <Card className="mt-4">
+        <Field label="Следующее решение">
+          <input readOnly value={nextDecision?.title ?? ""} placeholder="Нет открытых решений" className={inputClass} />
+        </Field>
+        <Btn onClick={onOpenTasks}>Открыть задачи</Btn>
+      </Card>
+
+      {strategyOpen ? (
+        <Modal title="Новая стратегия" onClose={() => setStrategyOpen(false)}>
+          <Field label="Название стратегии">
+            <input
+              aria-label="Название стратегии"
+              value={strategyForm.title}
+              onChange={(event) => setStrategyForm({ ...strategyForm, title: event.target.value })}
+              className={inputClass}
+            />
+          </Field>
+          <Field label="Цели стратегии (через |)">
+            <input
+              aria-label="Цели стратегии"
+              value={strategyForm.goals}
+              onChange={(event) => setStrategyForm({ ...strategyForm, goals: event.target.value })}
+              placeholder="Adoption|Trust"
+              className={inputClass}
+            />
+          </Field>
+          <Field label="Метрики стратегии (через |)">
+            <input
+              aria-label="Метрики стратегии"
+              value={strategyForm.metrics}
+              onChange={(event) => setStrategyForm({ ...strategyForm, metrics: event.target.value })}
+              placeholder="quality=8"
+              className={inputClass}
+            />
+          </Field>
+          <Field label="Guardrails (через |)">
+            <input
+              aria-label="Guardrails стратегии"
+              value={strategyForm.guardrails}
+              onChange={(event) => setStrategyForm({ ...strategyForm, guardrails: event.target.value })}
+              placeholder="coverage>=80"
+              className={inputClass}
+            />
+          </Field>
+          <Bar>
+            <Btn disabled={busy !== null || !strategyForm.title.trim()} onClick={submitStrategy}>
+              {busy === "strategy" ? "Создание…" : "Создать стратегию"}
+            </Btn>
+          </Bar>
+        </Modal>
+      ) : null}
+
+      {budgetOpen ? (
+        <Modal title="Лимит циклов" onClose={() => setBudgetOpen(false)}>
+          <Field label="Задача">
+            <input
+              aria-label="Задача для лимита циклов"
+              value={budgetForm.taskId}
+              onChange={(event) => setBudgetForm({ ...budgetForm, taskId: event.target.value })}
+              placeholder="DEM-1"
+              className={inputClass}
+            />
+          </Field>
+          <Field label="Максимум циклов">
+            <input
+              aria-label="Максимум циклов задачи"
+              type="number"
+              min={1}
+              value={budgetForm.maxCycles}
+              onChange={(event) => setBudgetForm({ ...budgetForm, maxCycles: event.target.value })}
+              className={inputClass}
+            />
+          </Field>
+          <Bar>
+            <Btn disabled={busy !== null || !budgetForm.taskId.trim() || !budgetForm.maxCycles} onClick={submitBudget}>
+              {busy === "budget" ? "Сохранение…" : "Сохранить лимит"}
+            </Btn>
+          </Bar>
+        </Modal>
+      ) : null}
+
+      {resolving ? (
+        <Modal title={`Решение · m_${resolving.memory_id}`} onClose={() => setResolving(null)}>
+          <p className="my-2 text-sm">{resolving.title}</p>
+          {resolving.context ? <p className="my-2 text-xs text-muted-foreground">{resolving.context}</p> : null}
+          <Field label="Вариант">
+            <select
+              aria-label="Вариант решения"
+              value={resolveForm.choice}
+              onChange={(event) => setResolveForm({ ...resolveForm, choice: event.target.value })}
+              className={cn(inputClass, "cursor-pointer")}
+            >
+              {resolving.options.map((option) => (
+                <option key={option.idx} value={String(option.idx)}>{option.label}</option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Обоснование">
+            <textarea
+              aria-label={`Обоснование решения m_${resolving.memory_id}`}
+              value={resolveForm.rationale}
+              onChange={(event) => setResolveForm({ ...resolveForm, rationale: event.target.value })}
+              className={cn(inputClass, "min-h-[110px] w-full")}
+            />
+          </Field>
+          <Bar>
+            <Btn disabled={busy !== null || !resolveForm.rationale.trim()} onClick={submitDecision}>
+              {busy?.startsWith("resolve") ? "Сохранение…" : "Принять"}
+            </Btn>
+          </Bar>
+        </Modal>
+      ) : null}
+    </div>
+  );
+}
+
+type ModeDefaultValue = ExperimentalProviderModelPickerValue;
+type WorkerRoleOption = "planner" | "test-writer" | "implementer" | "verifier" | "researcher";
+const WORKER_ROLE_OPTIONS: readonly WorkerRoleOption[] = ["planner", "test-writer", "implementer", "verifier", "researcher"];
+type ModeDefaultKey = "off" | "strategist" | "orchestrator" | "worker" | `worker:${WorkerRoleOption}`;
+type ModeDefaultsMap = Partial<Record<ModeDefaultKey, ModeDefaultValue>>;
+
+function parseModeDefaults(raw: unknown): ModeDefaultsMap {
+  let source: unknown;
+  if (typeof raw === "string") {
+    if (!raw.trim()) return {};
+    try {
+      source = JSON.parse(raw);
+    } catch {
+      return {};
+    }
+  } else {
+    source = raw;
+  }
+  if (!source || typeof source !== "object" || Array.isArray(source)) return {};
+  const record = source as Record<string, unknown>;
+  const result: ModeDefaultsMap = {};
+  const keys: ModeDefaultKey[] = ["off", "strategist", "orchestrator", "worker",
+    ...WORKER_ROLE_OPTIONS.map((role): ModeDefaultKey => `worker:${role}`)];
+  for (const mode of keys) {
+    const entry = record[mode];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const value = entry as Record<string, unknown>;
+    if (typeof value.providerId !== "string" || !value.providerId.trim()) continue;
+    if (typeof value.model !== "string" || !value.model.trim()) continue;
+    const reasoningLevel = typeof value.reasoningLevel === "string" && value.reasoningLevel.trim()
+      ? value.reasoningLevel.trim()
+      : "medium";
+    result[mode] = {
+      providerId: value.providerId.trim(),
+      model: value.model.trim(),
+      reasoningLevel: reasoningLevel as ModeDefaultValue["reasoningLevel"],
+      ...(typeof value.serviceTier === "string" && value.serviceTier.trim()
+        ? { serviceTier: value.serviceTier.trim() as ModeDefaultValue["serviceTier"] }
+        : {}),
+    };
+  }
+  return result;
+}
+
+function ModeDefaultPicker({
+  mode,
+  value,
+  onChange,
+  onClear,
+}: {
+  mode: ModeDefaultKey;
+  value: ModeDefaultValue | undefined;
+  onChange: (value: ModeDefaultValue) => void;
+  onClear: () => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  if (value && !editing) {
+    return (
+      <div className="flex flex-wrap items-center gap-2">
+        <ProviderModelPicker value={value} onChange={onChange} className="h-7 max-w-full" />
+        <Btn onClick={onClear}>Сбросить</Btn>
+      </div>
+    );
+  }
+  if (editing) {
+    return (
+      <div className="flex flex-wrap items-center gap-2">
+        <ProviderModelPicker
+          value={value ?? { providerId: "", model: "", reasoningLevel: "medium" }}
+          onChange={(next) => {
+            setEditing(false);
+            onChange(next);
+          }}
+          className="h-7 max-w-full"
+        />
+        <Btn onClick={() => setEditing(false)}>Отмена</Btn>
+      </div>
+    );
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <small className="text-xs text-muted-foreground">По умолчанию</small>
+      <Btn
+        aria-label={mode.startsWith("worker:") ? `Выбрать модель для роли ${mode.slice(7)}` : `Выбрать модель для режима ${mode}`}
+        onClick={() => setEditing(true)}
+      >
+        Выбрать модель
+      </Btn>
+    </div>
+  );
+}
+
+function ModesTab({
+  data,
+  onChanged,
+  initialProjectScope = "",
+  lockProjectScope = false,
+}: {
+  data: DashboardData;
+  onChanged: () => void;
+  initialProjectScope?: string;
+  lockProjectScope?: boolean;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [modeDefaults, setModeDefaults] = useState<ModeDefaultsMap>(() => parseModeDefaults(data.modeDefaults));
+  const [saving, setSaving] = useState(false);
+  const [projectScope, setProjectScope] = useState(initialProjectScope);
+  const [loadedScope, setLoadedScope] = useState("");
+  const [scopeLoading, setScopeLoading] = useState(Boolean(initialProjectScope));
+  const [effectiveDefaults, setEffectiveDefaults] = useState<ModeDefaultsMap>({});
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const settingsKey = JSON.stringify(data.modeDefaults ?? {});
+
+  useEffect(() => {
+    if (!projectScope) setModeDefaults(parseModeDefaults(data.modeDefaults));
+  }, [projectScope, settingsKey, data.modeDefaults]);
+
+  useEffect(() => {
+    if (!projectScope) return;
+    let active = true;
+    rpc.call("aks_mode_defaults_project", { projectId: projectScope }).then((result) => {
+      if (!active) return;
+      setModeDefaults(parseModeDefaults(result.overrides));
+      setEffectiveDefaults(parseModeDefaults(result.defaults));
+      setLoadedScope(projectScope);
+    }, (cause: unknown) => {
+      if (active) setError(errorText(cause));
+    }).finally(() => { if (active) setScopeLoading(false); });
+    return () => { active = false; };
+  }, [projectScope, rpc]);
+
+  const persist = (next: ModeDefaultsMap) => {
+    if (saving || scopeLoading || (projectScope && loadedScope !== projectScope)) return;
+    setSaving(true);
+    setError(null);
+    setMessage(null);
+    rpc.call("aks_mode_defaults_update", {
+      defaults: next,
+      ...(projectScope ? { projectId: projectScope } : {}),
+    }).then(async (result) => {
+      const updated = parseModeDefaults(result.defaults);
+      setModeDefaults(updated);
+      if (projectScope) {
+        try {
+          const scope = await rpc.call("aks_mode_defaults_project", { projectId: projectScope });
+          setEffectiveDefaults(parseModeDefaults(scope.defaults));
+        } catch {
+          setEffectiveDefaults(updated);
+        }
+      }
+      setMessage(projectScope ? "Модели по умолчанию сохранены для проекта" : "Модели по умолчанию сохранены");
+      onChanged();
+    }, (cause: unknown) => {
+      setError(errorText(cause));
+    }).finally(() => setSaving(false));
+  };
+
+  const rows: Array<{ key: ModeDefaultKey; label: string }> = [
+    { key: "strategist", label: "Strategist" },
+    { key: "orchestrator", label: "Orchestrator" },
+    ...WORKER_ROLE_OPTIONS.map((role) => ({
+      key: `worker:${role}` as ModeDefaultKey,
+      label: role.charAt(0).toUpperCase() + role.slice(1),
+    })),
+  ];
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        {lockProjectScope && initialProjectScope ? (
+          <span className="text-sm text-muted-foreground">
+            Область настроек моделей: {data.projects.find((project) => project.bbProjectId === initialProjectScope)?.name ?? initialProjectScope}
+          </span>
+        ) : (
+          <select
+            aria-label="Область настроек моделей"
+            value={projectScope}
+            disabled={saving}
+            onChange={(event) => {
+              const scope = event.target.value;
+              setProjectScope(scope);
+              setLoadedScope("");
+              setScopeLoading(Boolean(scope));
+              setModeDefaults(scope ? {} : parseModeDefaults(data.modeDefaults));
+              setEffectiveDefaults({});
+              setError(null);
+              setMessage(null);
+            }}
+            className={cn(inputClass, "cursor-pointer")}
+          >
+            <option value="">Глобально</option>
+            {data.projects.filter((project) => project.bbProjectId).map((project) => (
+              <option key={project.id} value={project.bbProjectId ?? ""}>{project.name}</option>
+            ))}
+          </select>
+        )}
+        {projectScope ? (
+          <Btn disabled={saving || scopeLoading} onClick={() => persist({})}>Наследовать всё</Btn>
+        ) : null}
+        {scopeLoading ? <small className="text-xs text-muted-foreground">Загрузка…</small> : null}
+        {saving ? <small className="text-xs text-muted-foreground">Сохранение…</small> : null}
+        {message ? <small role="status" className="text-xs text-emerald-700 dark:text-emerald-300">{message}</small> : null}
+        {error ? <small role="alert" className="text-xs text-destructive">{error}</small> : null}
+      </div>
+      <div className="border-b border-border pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+          <div className="min-w-0">
+            <b className="block text-sm font-medium">Модель по умолчанию</b>
+            <small className="block text-xs text-muted-foreground">
+              Для ролей без своей модели и новых worker-диалогов
+            </small>
+          </div>
+          {(!projectScope || loadedScope === projectScope) ? (
+            <div data-aks-mode-default="worker" className="flex flex-wrap items-center gap-2">
+              {!modeDefaults.worker && (projectScope ? effectiveDefaults.worker?.model : undefined) ? (
+                <small className="text-xs text-muted-foreground">
+                  Наследуется: {projectScope ? effectiveDefaults.worker?.model : undefined}
+                </small>
+              ) : null}
+              <ModeDefaultPicker
+                mode="worker"
+                value={modeDefaults.worker}
+                onChange={(value) => persist({ ...modeDefaults, worker: value })}
+                onClear={() => {
+                  const next = { ...modeDefaults };
+                  delete next.worker;
+                  persist(next);
+                }}
+              />
+            </div>
+          ) : <small className="text-xs text-muted-foreground">Загрузка…</small>}
+        </div>
+      </div>
+      <div>
+        {rows.map((row) => {
+          const current = modeDefaults[row.key];
+          const inherited = projectScope
+            ? (row.key.startsWith("worker:") && row.key !== "worker"
+              ? (effectiveDefaults[row.key] ?? effectiveDefaults.worker)
+              : effectiveDefaults[row.key])
+            : (row.key.startsWith("worker:") ? modeDefaults.worker : undefined);
+          const modelLabel = current?.model ?? (inherited?.model ? `Наследуется: ${inherited.model}` : "По умолчанию");
+          return (
+            <details key={row.key} className="border-b border-border py-2.5">
+              <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2 text-sm">
+                <span className="font-medium">{row.label}</span>
+                <small className="text-xs text-muted-foreground">{modelLabel}</small>
+              </summary>
+              <div className="grid gap-2 pb-2 pt-2">
+                {(!projectScope || loadedScope === projectScope) ? (
+                  <div data-aks-mode-default={row.key} className="flex flex-wrap items-center gap-2">
+                    {!current && inherited?.model ? (
+                      <small className="text-xs text-muted-foreground">Наследуется: {inherited.model}</small>
+                    ) : null}
+                    <ModeDefaultPicker
+                      mode={row.key}
+                      value={current}
+                      onChange={(value) => persist({ ...modeDefaults, [row.key]: value })}
+                      onClear={() => {
+                        const next = { ...modeDefaults };
+                        delete next[row.key];
+                        persist(next);
+                      }}
+                    />
+                  </div>
+                ) : <small className="text-xs text-muted-foreground">Загрузка…</small>}
+              </div>
+            </details>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+const MEMORY_VIEWS_KEY = "aks-memory-views-v1";
+const MEMORY_COLUMNS = [
+  { id: "project", label: "Проект" },
+  { id: "type", label: "Тип" },
+  { id: "status", label: "Статус" },
+  { id: "version", label: "Версия" },
+] as const;
+type MemoryColumnId = (typeof MEMORY_COLUMNS)[number]["id"];
+type MemorySavedView = {
+  name: string;
+  project: string;
+  q: string;
+  filter: string;
+  sortDesc: boolean;
+  hidden: MemoryColumnId[];
+};
+
+function loadMemoryViews(): MemorySavedView[] {
+  try {
+    if (typeof window === "undefined") return [];
+    const raw = window.localStorage.getItem(MEMORY_VIEWS_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+      const record = item as Record<string, unknown>;
+      if (typeof record.name !== "string" || !record.name.trim()) return [];
+      const hidden = Array.isArray(record.hidden)
+        ? record.hidden.filter((id): id is MemoryColumnId => (
+          typeof id === "string" && MEMORY_COLUMNS.some((column) => column.id === id)
+        ))
+        : [];
+      return [{
+        name: record.name.trim(),
+        project: typeof record.project === "string" ? record.project : "all",
+        q: typeof record.q === "string" ? record.q : "",
+        filter: typeof record.filter === "string" ? record.filter : "Все",
+        sortDesc: typeof record.sortDesc === "boolean" ? record.sortDesc : true,
+        hidden: [...new Set(hidden)],
+      }];
+    });
+  } catch {
+    return [];
+  }
+}
+
+function saveMemoryViews(views: MemorySavedView[]) {
+  try {
+    if (typeof window === "undefined") return;
+    window.localStorage.setItem(MEMORY_VIEWS_KEY, JSON.stringify(views));
+  } catch {
+    // localStorage may be unavailable
+  }
+}
+
+const MEMORY_FILTERS = ["Все", "Активна", "Предложена", "Решение", "Факт", "Правило"];
+
+function MemoryTab({
+  data,
+  initialFilter,
+  onChanged,
+}: {
+  data: DashboardData;
+  initialFilter?: string | null;
+  onChanged: () => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [query, setQuery] = useState("");
+  const [projectFilter, setProjectFilter] = useState("all");
+  const [filter, setFilter] = useState(initialFilter || "Все");
+  const [sortDesc, setSortDesc] = useState(true);
+  const [hidden, setHidden] = useState<Set<MemoryColumnId>>(() => new Set());
+  const [savedViews, setSavedViews] = useState<MemorySavedView[]>(() => loadMemoryViews());
+  const [selected, setSelected] = useState<DashboardData["memories"][number] | null>(null);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveMessage, setSaveMessage] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  const projectOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const project of data.projects) map.set(project.id, project.name);
+    for (const memory of data.memories) {
+      if (memory.projectId && !map.has(memory.projectId)) {
+        map.set(memory.projectId, memory.projectName ?? memory.projectId);
+      }
+    }
+    return [...map.entries()];
+  }, [data.projects, data.memories]);
+
+  const visibleColumns = MEMORY_COLUMNS.filter((column) => !hidden.has(column.id));
+
+  const visible = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    const filtered = data.memories.filter((memory) => {
+      if (projectFilter !== "all" && (memory.projectId ?? "") !== projectFilter) return false;
+      const statusLabel = MEMORY_STATUS_LABEL[memory.status] ?? memory.status;
+      const typeLabel = MEMORY_TYPE_LABEL[memory.type] ?? memory.type;
+      if (filter !== "Все" && filter !== statusLabel && filter !== typeLabel) return false;
+      if (!needle) return true;
+      return [memory.title, memory.key, memory.projectName, memory.type, memory.scope, memory.status, statusLabel, typeLabel]
+        .filter(Boolean)
+        .some((value) => String(value).toLowerCase().includes(needle));
+    });
+    return filtered.sort((a, b) => (sortDesc ? b.updatedAt - a.updatedAt : a.updatedAt - b.updatedAt));
+  }, [data.memories, filter, projectFilter, query, sortDesc]);
+
+  const openMemory = (memory: DashboardData["memories"][number]) => {
+    setSelected(memory);
+    setDraft(memory.body ?? memory.title);
+    setSaveMessage(null);
+    setSaveError(null);
+  };
+
+  const closeMemory = () => {
+    setSelected(null);
+    setSaveMessage(null);
+    setSaveError(null);
+  };
+
+  const saveMemory = () => {
+    if (!selected || saving) return;
+    const text = draft.trim();
+    if (!text) {
+      setSaveError("Содержание не может быть пустым");
+      return;
+    }
+    const selectedProject = selected.projectId
+      ? data.projects.find((project) => project.id === selected.projectId)
+      : null;
+    const projectId = selectedProject?.bbProjectId
+      ?? data.projects.find((project) => project.bbProjectId)?.bbProjectId
+      ?? "";
+    if (!projectId) {
+      setSaveError("Нет проекта BB для контекста памяти");
+      return;
+    }
+    setSaving(true);
+    setSaveMessage(null);
+    setSaveError(null);
+    rpc.call("memory_update", {
+      id: selected.id,
+      text,
+      expectedRevision: selected.revision,
+      projectId,
+    }).then((result) => {
+      if (!result.ok) {
+        setSaveError(result.message);
+        return;
+      }
+      const updated = result.memory;
+      setSelected((current) => {
+        if (!current) return current;
+        return {
+          ...current,
+          ...(updated
+            ? {
+              title: updated.title,
+              body: updated.body,
+              status: updated.status,
+              revision: updated.revision,
+            }
+            : { body: text }),
+        };
+      });
+      setDraft(updated?.body ?? text);
+      setSaveMessage(result.message);
+      onChanged();
+    }, (cause: unknown) => {
+      setSaveError(errorText(cause));
+    }).finally(() => setSaving(false));
+  };
+
+  const saveView = () => {
+    let rawName: string | null = null;
+    try {
+      rawName = typeof window !== "undefined" && typeof window.prompt === "function"
+        ? window.prompt("Имя представления")
+        : null;
+    } catch {
+      rawName = null;
+    }
+    const name = rawName?.trim();
+    if (!name) return;
+    const next = [
+      ...savedViews.filter((view) => view.name !== name),
+      { name, project: projectFilter, q: query, filter, sortDesc, hidden: [...hidden] },
+    ];
+    setSavedViews(next);
+    saveMemoryViews(next);
+  };
+
+  return (
+    <div>
+      <Bar>
+        <Btn onClick={saveView}>Сохранить вид</Btn>
+        {savedViews.map((view) => (
+          <span key={view.name} className="inline-flex items-center gap-0.5">
+            <Btn onClick={() => {
+              setProjectFilter(view.project);
+              setQuery(view.q);
+              setFilter(view.filter);
+              setSortDesc(view.sortDesc);
+              setHidden(new Set(view.hidden));
+            }}>{view.name}</Btn>
+            <Btn
+              aria-label={`Удалить вид ${view.name}`}
+              onClick={() => {
+                const next = savedViews.filter((item) => item.name !== view.name);
+                setSavedViews(next);
+                saveMemoryViews(next);
+              }}
+              className="px-2"
+            >
+              ×
+            </Btn>
+          </span>
+        ))}
+        <Btn onClick={() => setSortDesc((current) => !current)}>По дате ↕</Btn>
+      </Bar>
+      <details className="mb-2">
+        <summary className="cursor-pointer text-xs text-muted-foreground">Поля таблицы</summary>
+        <Bar>
+          {MEMORY_COLUMNS.map((column) => (
+            <label key={column.id} className="inline-flex cursor-pointer items-center gap-1.5 text-sm">
+              <input
+                type="checkbox"
+                checked={!hidden.has(column.id)}
+                onChange={(event) => {
+                  setHidden((current) => {
+                    const next = new Set(current);
+                    if (event.target.checked) next.delete(column.id);
+                    else next.add(column.id);
+                    return next;
+                  });
+                }}
+                className="accent-primary"
+              />
+              {column.label}
+            </label>
+          ))}
+        </Bar>
+      </details>
+      <Bar>
+        <select
+          aria-label="Проект"
+          value={projectFilter}
+          onChange={(event) => setProjectFilter(event.target.value)}
+          className={cn(inputClass, "cursor-pointer")}
+        >
+          <option value="all">Все проекты</option>
+          {projectOptions.map(([id, name]) => (
+            <option key={id} value={id}>{name}</option>
+          ))}
+        </select>
+        <input
+          aria-label="Поиск"
+          type="search"
+          placeholder="Поиск…"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          className={cn(inputClass, "min-w-[140px] flex-1")}
+        />
+        <select
+          aria-label="Фильтр"
+          value={filter}
+          onChange={(event) => setFilter(event.target.value)}
+          className={cn(inputClass, "cursor-pointer")}
+        >
+          {MEMORY_FILTERS.map((option) => <option key={option} value={option}>{option}</option>)}
+        </select>
+      </Bar>
+      {visible.length === 0 ? <Empty>Нет совпадений</Empty> : (
+        <div className="overflow-auto">
+          <table className="w-full border-collapse text-left">
+            <thead>
+              <tr>
+                <th className="whitespace-nowrap border-b border-border px-2 py-2.5 text-sm font-medium text-muted-foreground">Запись</th>
+                {visibleColumns.map((column) => (
+                  <th key={column.id} className="whitespace-nowrap border-b border-border px-2 py-2.5 text-sm font-medium text-muted-foreground">
+                    {column.label}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {visible.map((memory) => (
+                <tr key={memory.id} data-aks-memory-id={memory.id} className="hover:bg-primary/5">
+                  <td className="border-b border-border px-2 py-2.5 text-sm">
+                    <button
+                      type="button"
+                      onClick={() => openMemory(memory)}
+                      className="border-0 bg-transparent p-0 text-left font-medium hover:text-primary hover:underline"
+                    >
+                      m_{memory.id} · {memory.title}
+                    </button>
+                  </td>
+                  {visibleColumns.map((column) => (
+                    <td key={column.id} className="border-b border-border px-2 py-2.5 text-sm">
+                      {column.id === "project" ? (memory.projectName ?? "—") : null}
+                      {column.id === "type" ? <Tag>{MEMORY_TYPE_LABEL[memory.type] ?? memory.type}</Tag> : null}
+                      {column.id === "status" ? <Tag>{MEMORY_STATUS_LABEL[memory.status] ?? memory.status}</Tag> : null}
+                      {column.id === "version" ? `v${memory.revision}` : null}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {selected ? (
+        <Modal title={`m_${selected.id}`} onClose={closeMemory}>
+          <Field label="Содержание">
+            <textarea
+              aria-label="Содержание записи"
+              value={draft}
+              disabled={saving}
+              onChange={(event) => {
+                setDraft(event.target.value);
+                setSaveMessage(null);
+                setSaveError(null);
+              }}
+              className={cn(inputClass, "min-h-[110px] w-full")}
+            />
+          </Field>
+          <Row left="Ключ" right={<span className="break-all font-mono text-xs">{selected.key}</span>} />
+          <Row left="Проект" right={selected.projectName ?? "—"} />
+          <Row left="Тип" right={<Tag>{MEMORY_TYPE_LABEL[selected.type] ?? selected.type}</Tag>} />
+          <Row left="Статус" right={<Tag>{MEMORY_STATUS_LABEL[selected.status] ?? selected.status}</Tag>} />
+          <Row left="Версия" right={`v${selected.revision}`} />
+          <Bar>
+            <Btn
+              disabled={saving || !draft.trim() || draft.trim() === (selected.body ?? selected.title).trim()}
+              onClick={saveMemory}
+            >
+              {saving ? "Сохранение…" : "Сохранить"}
+            </Btn>
+          </Bar>
+          {saveMessage ? <small role="status" className="block text-xs text-emerald-700 dark:text-emerald-300">{saveMessage}</small> : null}
+          {saveError ? <small role="alert" className="block text-xs text-destructive">{saveError}</small> : null}
+          <small className="mt-2 block text-xs text-muted-foreground">
+            Изменение сохраняется в AKS и создаёт новую версию записи.
+          </small>
+        </Modal>
+      ) : null}
+    </div>
+  );
+}
+
+const SKILLS_SH_ORIGIN = "https:" + "//skills.sh";
+const HTTPS_PREFIX = "https:" + "//";
+
+function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => void }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [query, setQuery] = useState("");
+  const [projectFilter, setProjectFilter] = useState("all");
+  const [filter, setFilter] = useState("Все");
+  const [sortUses, setSortUses] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [editor, setEditor] = useState<{
+    mode: "new" | "edit";
+    skill: DashboardData["skills"][number] | null;
+    initial: SkillEditorValue;
+  } | null>(null);
+  const [projectTarget, setProjectTarget] = useState("");
+  const projectTargets = useMemo(
+    () => data.projects.filter((project) => Boolean(project.bbProjectId)),
+    [data.projects],
+  );
+
+  const visible = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    const project = data.projects.find((item) => item.id === projectFilter);
+    const rows = data.skills.filter((skill) => {
+      if (project && skill.scope !== "global" && skill.projectId !== project.id && skill.projectName !== project.name) return false;
+      if (filter === "Глобальные" && skill.scope !== "global") return false;
+      if (filter === "Проектные" && skill.scope !== "project") return false;
+      if (filter === "Черновик" && skill.status !== "draft") return false;
+      if (filter === "Активен" && skill.status !== "active") return false;
+      if (!needle) return true;
+      return skill.name.toLowerCase().includes(needle)
+        || skill.description.toLowerCase().includes(needle)
+        || (skill.projectName ?? "").toLowerCase().includes(needle);
+    });
+    return sortUses ? [...rows].sort((a, b) => b.usageCount - a.usageCount) : rows;
+  }, [data.projects, data.skills, filter, projectFilter, query, sortUses]);
+
+  const runAction = (
+    key: string,
+    action: Promise<{ ok: boolean; message: string }>,
+    onDone?: () => void,
+  ) => {
+    setBusy(key);
+    setMessage(null);
+    setError(null);
+    action.then((result) => {
+      if (result.ok) {
+        setMessage(result.message);
+        onDone?.();
+        onChanged();
+      } else {
+        setError(result.message);
+      }
+    }, (cause: unknown) => {
+      setError(errorText(cause));
+    }).finally(() => setBusy(null));
+  };
+
+  const projectIdForSkill = (skill: DashboardData["skills"][number]): string | null => (
+    skill.bbProjectId ?? (skill.projectId
+      ? data.projects.find((project) => project.id === skill.projectId)?.bbProjectId ?? null
+      : null)
+  );
+
+  const transition = (skill: DashboardData["skills"][number], action: "promote" | "archive") => {
+    if (skill.scope === "project") {
+      const projectId = projectIdForSkill(skill);
+      if (!projectId) {
+        setError("Проектный навык не привязан к проекту BB: сначала привяжите проект.");
+        return;
+      }
+      runAction(`${action}:${skill.name}`, rpc.call("project_skills_transition", {
+        projectId,
+        name: skill.name,
+        action,
+      }));
+      return;
+    }
+    runAction(`${action}:${skill.name}`, rpc.call("skills_transition", { name: skill.name, action }));
+  };
+
+  const closeEditor = () => setEditor(null);
+
+  const openNewDraft = () => {
+    setMessage(null);
+    setError(null);
+    setEditor({
+      mode: "new",
+      skill: null,
+      initial: { name: "", description: "", body: "", projectId: "" },
+    });
+  };
+
+  const saveEditor = (value: SkillEditorValue): Promise<{ ok: boolean; message: string }> => {
+    if (!editor) {
+      return Promise.resolve({ ok: false, message: "Редактор навыка уже закрыт" });
+    }
+    if (value.projectId) {
+      return rpc.call("project_skills_draft", {
+        projectId: value.projectId,
+        name: value.name,
+        description: value.description,
+        body: value.body,
+      });
+    }
+    return rpc.call("skills_draft", {
+      name: value.name,
+      description: value.description,
+      body: value.body,
+    });
+  };
+
+  const finishEditor = (savedMessage: string) => {
+    setEditor(null);
+    setMessage(savedMessage);
+    setError(null);
+    onChanged();
+  };
+
+  const editHint = (skill: DashboardData["skills"][number]): string | null => (
+    skill.origin === "agent" || skill.origin === "user" ? null : "Управляется источником"
+  );
+
+  const openEdit = (skill: DashboardData["skills"][number]) => {
+    if (editHint(skill)) return;
+    let request: Promise<{ ok: boolean; skill?: unknown; content?: string; message?: string }>;
+    let target: { scope: "global" } | { scope: "project"; projectId: string };
+    if (skill.scope === "project") {
+      const projectId = projectIdForSkill(skill);
+      if (!projectId) {
+        setError("Проектный навык не привязан к проекту BB: сначала привяжите проект.");
+        return;
+      }
+      request = rpc.call("project_skills_get", { projectId, name: skill.name });
+      target = { scope: "project", projectId };
+    } else {
+      request = rpc.call("skills_get", { name: skill.name, includeDraft: true });
+      target = { scope: "global" };
+    }
+    setBusy(`edit:${skill.name}`);
+    setMessage(null);
+    setError(null);
+    request.then((result) => {
+      if (!result.ok) {
+        setError(result.message ?? "Не удалось загрузить навык");
+        return;
+      }
+      const loaded = result.skill && typeof result.skill === "object"
+        ? result.skill as { description?: unknown }
+        : null;
+      const description = typeof loaded?.description === "string" && loaded.description.trim()
+        ? loaded.description
+        : skill.description;
+      const raw = result.content ?? "";
+      const frontmatter = raw.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/);
+      setMessage(null);
+      setError(null);
+      setEditor({
+        mode: "edit",
+        skill,
+        initial: {
+          name: skill.name,
+          description,
+          body: (frontmatter ? raw.slice(frontmatter[0].length) : raw).trim(),
+          projectId: target.scope === "project" ? target.projectId : "",
+        },
+      });
+    }, (cause: unknown) => {
+      setError(errorText(cause));
+    }).finally(() => setBusy(null));
+  };
+
+  const routerStats = data.skillsRouterStats;
+  const totalPart = routerStats.totalSkills > routerStats.managedSkills
+    ? `${routerStats.totalSkills} (AKS: ${routerStats.managedSkills})`
+    : `${routerStats.totalSkills}`;
+  const routerSavingsText = routerStats.savingsTokens > 0
+    ? `оценка экономии в каталоге AKS ≈${routerStats.savingsPercent}% (≈${formatNumber(routerStats.savingsTokens)} токенов)`
+    : "для этого каталога экономия не ожидается";
+
+  return (
+    <div>
+      <details className="mb-2">
+        <summary className="cursor-pointer text-sm font-medium">Роутер и синхронизация</summary>
+        <div className="mt-2">
+          <Row
+            left={(
+              <div>
+                <b className="font-medium">Показывать агенту только нужную категорию</b>
+                <small className="block text-xs text-muted-foreground">
+                  В системе {totalPart} навыков — {routerSavingsText}.
+                </small>
+              </div>
+            )}
+            right={(
+              <Toggle
+                label="Умный роутер навыков"
+                checked={data.settings.skillsRouterEnabled}
+                disabled={busy !== null}
+                onChange={(enabled) => runAction(
+                  "router",
+                  rpc.call("skills_router_update", { enabled }).then((result) => ({ ok: result.ok, message: result.message })),
+                )}
+              />
+            )}
+          />
+          <Row
+            left="Обновить общий каталог из локальных источников"
+            right={(
+              <Btn disabled={busy !== null} onClick={() => runAction("sync", rpc.call("skills_sync", {}))}>
+                {busy === "sync" ? "Синхронизация…" : "Перечитать источники"}
+              </Btn>
+            )}
+          />
+          <Row
+            left={(
+              <div className="flex flex-wrap items-center gap-2">
+                <span>Применить активные Skills к выбранному проекту</span>
+                <select
+                  aria-label="Проект для синхронизации проектных навыков"
+                  value={projectTarget}
+                  onChange={(event) => setProjectTarget(event.target.value)}
+                  className={cn(inputClass, "cursor-pointer")}
+                >
+                  <option value="">Проект…</option>
+                  {projectTargets.map((project) => (
+                    <option key={project.id} value={project.bbProjectId ?? ""}>{project.name}</option>
+                  ))}
+                </select>
+              </div>
+            )}
+            right={(
+              <Btn
+                disabled={busy !== null || !projectTarget}
+                onClick={() => runAction("project-sync", rpc.call("project_skills_sync", { projectId: projectTarget }))}
+              >
+                {busy === "project-sync" ? "Применение…" : "Применить к проекту"}
+              </Btn>
+            )}
+          />
+        </div>
+      </details>
+
+      <Bar>
+        <Btn onClick={openNewDraft}>+ Новый Skill</Btn>
+        <Btn
+          disabled={!query.trim()}
+          onClick={() => {
+            const url = `${SKILLS_SH_ORIGIN}/?q=${encodeURIComponent(query.trim())}`;
+            window.open(url, "_blank", "noopener");
+          }}
+        >
+          Искать на skills.sh
+        </Btn>
+      </Bar>
+      {message ? <p role="status" className="my-2 text-sm text-emerald-700 dark:text-emerald-300">{message}</p> : null}
+      {error ? <p role="alert" className="my-2 text-sm text-destructive">{error}</p> : null}
+      <Bar>
+        <select
+          aria-label="Проект"
+          value={projectFilter}
+          onChange={(event) => setProjectFilter(event.target.value)}
+          className={cn(inputClass, "cursor-pointer")}
+        >
+          <option value="all">Все проекты</option>
+          {data.projects.map((project) => (
+            <option key={project.id} value={project.id}>{project.name}</option>
+          ))}
+        </select>
+        <input
+          aria-label="Поиск"
+          type="search"
+          placeholder="Поиск…"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          className={cn(inputClass, "min-w-[140px] flex-1")}
+        />
+        <select
+          aria-label="Фильтр"
+          value={filter}
+          onChange={(event) => setFilter(event.target.value)}
+          className={cn(inputClass, "cursor-pointer")}
+        >
+          {["Все", "Глобальные", "Проектные", "Черновик", "Активен"].map((option) => (
+            <option key={option} value={option}>{option}</option>
+          ))}
+        </select>
+        <Btn active={sortUses} onClick={() => setSortUses((current) => !current)}>По использованию</Btn>
+      </Bar>
+      {visible.length === 0 ? <Empty>Нет совпадений</Empty> : visible.map((skill) => {
+        const hint = editHint(skill);
+        const scopeLabel = skill.scope === "project"
+          ? (skill.projectName ?? "Проект")
+          : "Глобально";
+        return (
+          <div key={`${skill.scope}:${skill.projectId ?? ""}:${skill.name}`} className="flex flex-wrap items-center justify-between gap-2 border-b border-border py-3">
+            <div className="min-w-0 flex-1 basis-[155px]">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <b className="break-all font-mono text-sm font-medium">{skill.name}</b>
+                <Tag>{scopeLabel}</Tag>
+                <Tag>{skill.status === "draft" ? "Черновик" : skill.status === "active" ? "Активен" : skill.status}</Tag>
+              </div>
+              <small className="mt-1 block text-xs text-muted-foreground">
+                {skill.description} · {skill.usageCount} использований за 30 дней
+              </small>
+              {hint ? <small className="block text-xs text-muted-foreground">{hint}</small> : null}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Btn
+                disabled={busy !== null || Boolean(hint)}
+                title={hint ?? undefined}
+                onClick={() => openEdit(skill)}
+              >
+                {busy === `edit:${skill.name}` ? "Загрузка…" : "Изменить"}
+              </Btn>
+              {skill.status === "draft" ? (
+                <Btn disabled={busy !== null} onClick={() => transition(skill, "promote")}>
+                  {busy === `promote:${skill.name}` ? "Активация…" : "Опубликовать"}
+                </Btn>
+              ) : null}
+            </div>
+          </div>
+        );
+      })}
+      {editor ? (
+        <SkillEditorModal
+          mode={editor.mode}
+          meta={editor.skill ? {
+            status: editor.skill.status,
+            scope: editor.skill.scope,
+            usageCount: editor.skill.usageCount,
+            updatedAt: editor.skill.updatedAt,
+            projectName: editor.skill.projectName,
+          } : null}
+          initial={editor.initial}
+          projects={data.projects}
+          onSave={saveEditor}
+          onSuccess={finishEditor}
+          onClose={closeEditor}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+const GRAPH_COLORS = ["#658dd6", "#24ad90", "#a480da", "#da9445"];
+
+function graphType(kind: string): number {
+  if (kind === "project") return 0;
+  if (kind === "skill") return 2;
+  if (kind === "task") return 3;
+  return 1;
+}
+
+function GraphTab({ data }: { data: DashboardData }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [projectId, setProjectId] = useState("all");
+  const [graph, setGraph] = useState<GraphData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [offsets, setOffsets] = useState<Record<string, { dx: number; dy: number }>>({});
+  const [size, setSize] = useState({ w: 800, h: 440 });
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const dragRef = useRef<{ id: string; startX: number; startY: number; baseDx: number; baseDy: number } | null>(null);
+
+  useEffect(() => {
+    setLoading(true);
+    setError(null);
+    setSelectedId(null);
+    setOffsets({});
+    rpc.call("graph", {
+      limit: 600,
+      statuses: "active",
+      ...(projectId !== "all" ? { projectIds: [projectId] } : {}),
+    }).then((result) => {
+      setGraph(result);
+    }, (cause: unknown) => {
+      setError(errorText(cause));
+    }).finally(() => setLoading(false));
+  }, [projectId, rpc]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (rect && rect.width > 0) {
+        setSize({ w: Math.round(rect.width), h: Math.round(rect.height) || 440 });
+      }
+    });
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, []);
+
+  const nodes = useMemo(() => graph?.nodes ?? [], [graph]);
+  const edges = useMemo(() => graph?.edges ?? [], [graph]);
+
+  const basePositions = useMemo(() => {
+    const map = new Map<string, { x: number; y: number }>();
+    nodes.forEach((node, index) => {
+      const angle = index * 2.39996;
+      const distance = Math.sqrt((index + 0.3) / Math.max(1, nodes.length));
+      map.set(node.id, {
+        x: size.w * (0.5 + 0.43 * distance * Math.cos(angle)),
+        y: size.h * (0.5 + 0.43 * distance * Math.sin(angle)),
+      });
+    });
+    return map;
+  }, [nodes, size]);
+
+  const positions = useMemo(() => {
+    const map = new Map(basePositions);
+    for (const [id, offset] of Object.entries(offsets)) {
+      const point = map.get(id);
+      if (point) map.set(id, { x: point.x + offset.dx, y: point.y + offset.dy });
+    }
+    return map;
+  }, [basePositions, offsets]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.max(1, Math.round(size.w * dpr));
+    canvas.height = Math.max(1, Math.round(size.h * dpr));
+    context.setTransform(dpr, 0, 0, dpr, 0, 0);
+    context.clearRect(0, 0, size.w, size.h);
+    context.save();
+    context.translate(size.w / 2, size.h / 2);
+    context.scale(zoom, zoom);
+    context.translate(-size.w / 2, -size.h / 2);
+    for (const edge of edges) {
+      const source = positions.get(edge.source);
+      const target = positions.get(edge.target);
+      if (!source || !target) continue;
+      context.strokeStyle = selectedId && (edge.source === selectedId || edge.target === selectedId)
+        ? GRAPH_COLORS[graphType(nodes.find((node) => node.id === edge.target)?.kind ?? "memory")]
+        : "#8191aa66";
+      context.beginPath();
+      context.moveTo(source.x, source.y);
+      context.lineTo(target.x, target.y);
+      context.stroke();
+    }
+    const textColor = getComputedStyle(canvas).color || "#222b39";
+    for (const node of nodes) {
+      const point = positions.get(node.id);
+      if (!point) continue;
+      const type = graphType(node.kind);
+      const selected = selectedId === node.id;
+      context.fillStyle = GRAPH_COLORS[type] ?? GRAPH_COLORS[1]!;
+      context.beginPath();
+      context.arc(point.x, point.y, selected ? 10 : type === 0 ? 9 : 5, 0, Math.PI * 2);
+      context.fill();
+      if (type === 0 || selected) {
+        context.fillStyle = textColor;
+        context.font = "12px system-ui";
+        context.textAlign = "center";
+        context.fillText(node.label.slice(0, 18), point.x, point.y - 14);
+      }
+    }
+    context.restore();
+  }, [edges, nodes, positions, selectedId, size, zoom]);
+
+  const selectedNode = nodes.find((node) => node.id === selectedId) ?? null;
+  const neighborLabels = selectedNode
+    ? edges
+      .filter((edge) => edge.source === selectedNode.id || edge.target === selectedNode.id)
+      .map((edge) => nodes.find((node) => node.id === (edge.source === selectedNode.id ? edge.target : edge.source))?.label)
+      .filter((label): label is string => Boolean(label))
+    : [];
+
+  const pointFromEvent = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return { x: 0, y: 0 };
+    const rect = canvas.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    return {
+      x: (x - size.w / 2) / zoom + size.w / 2,
+      y: (y - size.h / 2) / zoom + size.h / 2,
+    };
+  };
+
+  return (
+    <div>
+      <Bar>
+        <select
+          aria-label="Проект"
+          value={projectId}
+          onChange={(event) => setProjectId(event.target.value)}
+          className={cn(inputClass, "cursor-pointer")}
+        >
+          <option value="all">Все проекты</option>
+          {data.projects.map((project) => (
+            <option key={project.id} value={project.id}>{project.name}</option>
+          ))}
+        </select>
+        <input
+          aria-label="Масштаб"
+          type="range"
+          min={0.5}
+          max={2}
+          step={0.1}
+          value={zoom}
+          onChange={(event) => setZoom(Number(event.target.value))}
+          className="max-w-full accent-primary"
+        />
+      </Bar>
+      <div className="mb-2 flex flex-wrap gap-x-2 gap-y-1 text-xs">
+        {["Проекты", "Память", "Skills", "Задачи"].map((label, index) => (
+          <span key={label}>
+            <span style={{ color: GRAPH_COLORS[index] }}>● </span>
+            {label}
+            {index < 3 ? " ·" : ""}
+          </span>
+        ))}
+      </div>
+      {loading ? <p className="text-sm text-muted-foreground">Загрузка графа…</p> : null}
+      {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
+      <canvas
+        ref={canvasRef}
+        aria-label="Граф связей"
+        className="h-[350px] w-full cursor-grab touch-none rounded-[10px] bg-muted/40 @[840px]/aks:h-[440px]"
+        onPointerDown={(event) => {
+          const point = pointFromEvent(event);
+          const nearest = nodes
+            .map((node) => ({ node, position: positions.get(node.id) }))
+            .filter((entry): entry is { node: GraphData["nodes"][number]; position: { x: number; y: number } } => Boolean(entry.position))
+            .find((entry) => Math.hypot(entry.position.x - point.x, entry.position.y - point.y) < 14);
+          setSelectedId(nearest?.node.id ?? null);
+          if (nearest) {
+            const offset = offsets[nearest.node.id] ?? { dx: 0, dy: 0 };
+            dragRef.current = {
+              id: nearest.node.id,
+              startX: point.x,
+              startY: point.y,
+              baseDx: offset.dx,
+              baseDy: offset.dy,
+            };
+            try {
+              event.currentTarget.setPointerCapture(event.pointerId);
+            } catch {
+              // jsdom may not implement pointer capture
+            }
+          }
+        }}
+        onPointerMove={(event) => {
+          const drag = dragRef.current;
+          if (!drag) return;
+          const point = pointFromEvent(event);
+          setOffsets((current) => ({
+            ...current,
+            [drag.id]: {
+              dx: drag.baseDx + point.x - drag.startX,
+              dy: drag.baseDy + point.y - drag.startY,
+            },
+          }));
+        }}
+        onPointerUp={() => { dragRef.current = null; }}
+        onPointerCancel={() => { dragRef.current = null; }}
+      />
+      <p className="my-2 text-sm text-muted-foreground">
+        {selectedNode
+          ? `${selectedNode.label} → ${neighborLabels.join(", ") || "—"}`
+          : "Выберите узел, чтобы увидеть его связи. Узлы можно перемещать."}
+      </p>
+    </div>
+  );
+}
+
+function PromptsTab({ data }: { data: DashboardData }) {
+  const [query, setQuery] = useState("");
+  const [projectFilter, setProjectFilter] = useState("all");
+  const [sortLength, setSortLength] = useState(false);
+  const [copied, setCopied] = useState<string | null>(null);
+
+  const visible = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    const project = data.projects.find((item) => item.id === projectFilter);
+    const filtered = data.prompts.items.filter((prompt) => {
+      if (project && !prompt.projectNames.includes(project.name)) return false;
+      if (!needle) return true;
+      return prompt.text.toLowerCase().includes(needle)
+        || prompt.projectNames.some((name) => name.toLowerCase().includes(needle));
+    });
+    return sortLength
+      ? [...filtered].sort((a, b) => b.chars - a.chars)
+      : [...filtered].sort((a, b) => b.count - a.count);
+  }, [data.projects, data.prompts.items, projectFilter, query, sortLength]);
+
+  const copyPrompt = (text: string) => {
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopied(text);
+      window.setTimeout(() => setCopied((current) => current === text ? null : current), 1500);
+    }).catch(() => {});
+  };
+
+  if (!data.prompts.available) {
+    return <Empty>История промптов недоступна: {data.prompts.error ?? "неизвестная ошибка"}</Empty>;
+  }
+
+  return (
+    <div>
+      <p className="my-2 text-sm">
+        Повторяющиеся запросы за 30 дней сгруппированы по тексту. Копируется исходный запрос.
+      </p>
+      <Bar>
+        <select
+          aria-label="Проект"
+          value={projectFilter}
+          onChange={(event) => setProjectFilter(event.target.value)}
+          className={cn(inputClass, "cursor-pointer")}
+        >
+          <option value="all">Все проекты</option>
+          {data.projects.map((project) => (
+            <option key={project.id} value={project.id}>{project.name}</option>
+          ))}
+        </select>
+        <input
+          aria-label="Поиск"
+          type="search"
+          placeholder="Поиск…"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          className={cn(inputClass, "min-w-[140px] flex-1")}
+        />
+        <Btn active={sortLength} onClick={() => setSortLength((current) => !current)}>По длине</Btn>
+      </Bar>
+      {visible.length === 0 ? <Empty>Нет совпадений</Empty> : visible.map((prompt, index) => (
+        <div key={`${prompt.lastUsedAt}-${index}`} className="flex flex-wrap items-center justify-between gap-2 border-b border-border py-3">
+          <div className="min-w-0 flex-1 basis-[155px]">
+            <b className="block break-words text-sm font-medium">{prompt.text}</b>
+            <small className="block text-xs text-muted-foreground">
+              {prompt.projectNames.join(", ") || "Все проекты"} · {prompt.count} повторов · {formatNumber(prompt.chars)} символов
+            </small>
+          </div>
+          <Btn onClick={() => copyPrompt(prompt.text)}>
+            {copied === prompt.text ? "Скопировано" : "Копировать"}
+          </Btn>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ContextTab({ data }: { data: DashboardData }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const bbContext = useBbContext();
+  const [bbSystem, setBbSystem] = useState<{
+    loading: boolean;
+    available: boolean;
+    tokens: number | null;
+  }>({ loading: true, available: false, tokens: null });
+  const { context } = data;
+  const items = [
+    { label: "Инструкции инструментов", value: context.toolInstructionsTokens },
+    { label: "Каталог навыков", value: context.skillSummaryTokens },
+    { label: "Память (лимит выдачи)", value: data.config.recallMaxTokens },
+  ];
+  const total = items.reduce((sum, item) => sum + item.value, 0);
+  const max = Math.max(1, total);
+
+  useEffect(() => {
+    let live = true;
+    setBbSystem({ loading: true, available: false, tokens: null });
+    Promise.resolve()
+      .then(() => rpc.call("thread_system_context", {
+        ...(bbContext.threadId ? { threadId: bbContext.threadId } : {}),
+        ...(bbContext.projectId ? { projectId: bbContext.projectId } : {}),
+      }))
+      .then((result) => {
+        if (!live) return;
+        setBbSystem({
+          loading: false,
+          available: result.available && result.systemInstructionsTokens !== null,
+          tokens: result.systemInstructionsTokens,
+        });
+      }, () => {
+        if (live) setBbSystem({ loading: false, available: false, tokens: null });
+      });
+    return () => { live = false; };
+  }, [bbContext.projectId, bbContext.threadId, rpc]);
+
+  return (
+    <div>
+      <Card className="mb-3">
+        <small className="block text-xs text-muted-foreground">
+          BB добавляет в начале диалога · <code className="font-mono">&lt;system_instructions&gt;</code>
+        </small>
+        <div className="text-[25px] font-semibold tabular-nums">
+          {bbSystem.loading
+            ? "Загрузка…"
+            : bbSystem.available && bbSystem.tokens !== null
+              ? `≈ ${formatNumber(bbSystem.tokens)} токенов`
+              : "Нет данных"}
+        </div>
+        <small className="block text-xs text-muted-foreground">
+          Системные инструкции BB, плагинов и проекта. Отправляются один раз при старте сессии и дальше остаются в контексте истории; при новой сессии без истории могут отправиться снова.
+        </small>
+      </Card>
+      <Card className="mb-4">
+        <small className="block text-xs text-muted-foreground">AKS добавляет в контекст BB</small>
+        <div className="text-[25px] font-semibold tabular-nums">≈ {formatNumber(total)} токенов</div>
+        <small className="block text-xs text-muted-foreground">
+          На один запрос: инструкции {formatNumber(context.toolInstructionsTokens)} + каталог {formatNumber(context.skillSummaryTokens)} + лимит памяти {formatNumber(data.config.recallMaxTokens)}.
+          {" "}Навык {context.skillName} ≈ {formatNumber(context.skillTokens)} токенов загружается отдельно по запросу.
+        </small>
+      </Card>
+      <h2 className="mb-2 mt-2 text-[15px] font-semibold">Состав контекста · оценка на один запрос</h2>
+      {items.map((item) => (
+        <div key={item.label}>
+          <Row left={item.label} right={`${formatNumber(item.value)} токенов`} />
+          <progress className="w-full accent-primary" value={item.value} max={max} />
+        </div>
+      ))}
+      <small className="mt-2 block text-xs text-muted-foreground">
+        Навык {context.skillName} ≈ {formatNumber(context.skillTokens)} токенов загружается по запросу.
+      </small>
+    </div>
+  );
+}
+
+function SemanticSettings() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [status, setStatus] = useState<SemanticStatus | null>(null);
+  const [form, setForm] = useState({ enabled: false, cmd: "", model: "", dimensions: 0, minScore: 0.25 });
+  const [saving, setSaving] = useState(false);
+  const [reindexing, setReindexing] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    rpc.call("semantic_status", null).then((next) => {
+      setStatus(next);
+      setForm({
+        enabled: next.enabled,
+        cmd: next.cmd,
+        model: next.model,
+        dimensions: next.dimensions,
+        minScore: next.minScore,
+      });
+    }, (cause: unknown) => {
+      setError(errorText(cause));
+    });
+  }, [rpc]);
+
+  const save = () => {
+    setSaving(true);
+    setError(null);
+    setMessage(null);
+    rpc.call("semantic_update", { ...form, provider: "command" }).then((next) => {
+      setStatus(next);
+      setMessage("Настройки семантики сохранены");
+    }, (cause: unknown) => setError(errorText(cause)))
+      .finally(() => setSaving(false));
+  };
+
+  const reindex = () => {
+    setReindexing(true);
+    setError(null);
+    setMessage(null);
+    rpc.call("semantic_reindex", {}).then((result) => {
+      setMessage(`Индекс обновлён: ${result.indexed} новых, ${result.skipped} без изменений, ошибок ${result.errors.length}`);
+    }, (cause: unknown) => setError(errorText(cause)))
+      .finally(() => setReindexing(false));
+  };
+
+  return (
+    <div className="mt-2">
+      <Row
+        left={(
+          <div>
+            <b className="font-medium">Семантический поиск (опционально)</b>
+            <small className="block text-xs text-muted-foreground">
+              По умолчанию выключен: AKS работает на FTS5.
+            </small>
+          </div>
+        )}
+        right={(
+          <Toggle
+            label="Включить семантический поиск"
+            checked={form.enabled}
+            onChange={(checked) => setForm({ ...form, enabled: checked })}
+          />
+        )}
+      />
+      <Field label="Команда локального эмбеддера">
+        <input
+          value={form.cmd}
+          onChange={(event) => setForm({ ...form, cmd: event.target.value })}
+          placeholder="node /path/to/embed.mjs"
+          className={cn(inputClass, "w-full font-mono text-xs")}
+        />
+      </Field>
+      <Field label="Модель">
+        <input
+          value={form.model}
+          onChange={(event) => setForm({ ...form, model: event.target.value })}
+          placeholder="local-embed-768"
+          className={cn(inputClass, "w-full font-mono text-xs")}
+        />
+      </Field>
+      <Field label="Размерность и порог">
+        <div className="flex flex-wrap gap-2">
+          <input
+            type="number"
+            min={0}
+            aria-label="Размерность embedding"
+            value={form.dimensions}
+            onChange={(event) => setForm({ ...form, dimensions: Number(event.target.value) || 0 })}
+            className={cn(inputClass, "w-28 font-mono text-xs")}
+          />
+          <input
+            type="number"
+            min={0}
+            max={1}
+            step={0.05}
+            aria-label="Минимальный cosine"
+            value={form.minScore}
+            onChange={(event) => setForm({ ...form, minScore: Number(event.target.value) || 0 })}
+            className={cn(inputClass, "w-28 font-mono text-xs")}
+          />
+        </div>
+      </Field>
+      <Bar>
+        <Btn disabled={saving || !status} onClick={save}>{saving ? "Сохранение…" : "Сохранить семантику"}</Btn>
+        <Btn disabled={reindexing || !form.enabled || !form.cmd.trim()} onClick={reindex}>
+          {reindexing ? "Индексация…" : "Переиндексировать память"}
+        </Btn>
+        {status ? <small className="text-xs text-muted-foreground">embeddings: {status.embeddings ?? 0}</small> : null}
+        {message ? <small className="text-xs text-emerald-700 dark:text-emerald-300">{message}</small> : null}
+        {error ? <small role="alert" className="text-xs text-destructive">{error}</small> : null}
+      </Bar>
+    </div>
+  );
+}
+
+function SettingsTab({
+  data,
+  onSaved,
+  onOpenModes,
+  onRecheck,
+}: {
+  data: DashboardData;
+  onSaved: () => void;
+  onOpenModes: () => void;
+  onRecheck: () => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [form, setForm] = useState<PluginSettingsValues>(data.settings);
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const settingsKey = JSON.stringify(data.settings);
+
+  useEffect(() => {
+    if (!dirty) setForm(data.settings);
+  }, [settingsKey, dirty, data.settings]);
+
+  const save = () => {
+    setSaving(true);
+    setError(null);
+    setMessage(null);
+    rpc.call("settings_update", {
+      autoDisableConflicts: form.autoDisableConflicts,
+      extraConflictingPlugins: form.extraConflictingPlugins,
+      memoryHostId: form.memoryHostId,
+      aksHome: form.aksHome,
+      autoHealProjects: form.autoHealProjects,
+    }).then(() => {
+      setDirty(false);
+      setMessage("Настройки сохранены, активация перепроверена");
+      onSaved();
+    }, (cause: unknown) => {
+      setError(errorText(cause));
+    }).finally(() => setSaving(false));
+  };
+
+  return (
+    <div>
+      <p className="my-2 text-sm">
+        Общие параметры задают, где AKS ищет знания и как обслуживает историю. Они применяются
+        ко всему узлу; проектные интеграции и модули настраиваются отдельно.
+      </p>
+      <Field label="Узел памяти">
+        <input
+          value={form.memoryHostId}
+          placeholder={data.activation.hostId || "host_..."}
+          onChange={(event) => {
+            setDirty(true);
+            setForm({ ...form, memoryHostId: event.target.value });
+          }}
+          className={cn(inputClass, "w-full font-mono text-xs")}
+        />
+      </Field>
+      <Field label="Каталог AKS">
+        <input
+          value={form.aksHome}
+          placeholder="По умолчанию"
+          onChange={(event) => {
+            setDirty(true);
+            setForm({ ...form, aksHome: event.target.value });
+          }}
+          className={cn(inputClass, "w-full font-mono text-xs")}
+        />
+      </Field>
+      <Field label="Срок хранения истории, дней">
+        <input readOnly value={data.config.retentionDays} className={inputClass} />
+      </Field>
+      <Field label="Лимит записей при поиске">
+        <input readOnly value={data.config.recallLimit} className={inputClass} />
+      </Field>
+      <Bar>
+        <Btn disabled={saving || !dirty} onClick={save}>
+          {saving ? "Сохранение…" : "Сохранить и проверить"}
+        </Btn>
+        <Btn
+          disabled={saving || !dirty}
+          onClick={() => {
+            setDirty(false);
+            setForm(data.settings);
+            setError(null);
+            setMessage(null);
+          }}
+        >
+          Сбросить
+        </Btn>
+        {message ? <small role="status" className="text-xs text-emerald-700 dark:text-emerald-300">{message}</small> : null}
+        {error ? <small role="alert" className="text-xs text-destructive">{error}</small> : null}
+      </Bar>
+      <Bar>
+        <Btn onClick={onOpenModes}>Настроить модели по умолчанию для режимов диалога</Btn>
+      </Bar>
+
+      <details className="my-2">
+        <summary className="cursor-pointer text-sm font-medium">Диагностика подключения</summary>
+        <div className="mt-2">
+          <Row left="Core API" right={data.activation.coreApiVersion ?? "—"} />
+          <Row left="Состояние" right={data.activation.ready ? "AKS готов" : data.activation.state} />
+          <Row left="Узел памяти" right={<span className="break-all font-mono text-xs">{data.activation.hostId || "не выбран"}</span>} />
+          <Bar>
+            <Btn onClick={onRecheck}>Проверить</Btn>
+          </Bar>
+        </div>
+      </details>
+
+      <details className="my-2">
+        <summary className="cursor-pointer text-sm font-medium">Дополнительно</summary>
+        <div className="mt-2">
+          <Row
+            left="Автоматически отключать конфликтующие плагины памяти"
+            right={(
+              <Toggle
+                label="Автоматически отключать конфликтующие плагины памяти"
+                checked={form.autoDisableConflicts}
+                onChange={(checked) => {
+                  setDirty(true);
+                  setForm({ ...form, autoDisableConflicts: checked });
+                }}
+              />
+            )}
+          />
+          <Row
+            left="Автоматически исправлять конфликты проектов AKS"
+            right={(
+              <Toggle
+                label="Автоматически исправлять конфликты проектов AKS"
+                checked={form.autoHealProjects}
+                onChange={(checked) => {
+                  setDirty(true);
+                  setForm({ ...form, autoHealProjects: checked });
+                }}
+              />
+            )}
+          />
+          <Field label="Дополнительные ID конфликтующих плагинов">
+            <input
+              value={form.extraConflictingPlugins}
+              placeholder="custom-memory, another-memory"
+              onChange={(event) => {
+                setDirty(true);
+                setForm({ ...form, extraConflictingPlugins: event.target.value });
+              }}
+              className={cn(inputClass, "w-full font-mono text-xs")}
+            />
+          </Field>
+          <SemanticSettings />
+        </div>
+      </details>
+    </div>
+  );
+}
+
+function IntegrationsTab({ data }: { data: DashboardData }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [status, setStatus] = useState<TrackerStatusData | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [service, setService] = useState<0 | 1>(0);
+  const [projectId, setProjectId] = useState(() => (
+    data.projects.find((project) => project.bbProjectId) ?? data.projects[0]
+  )?.id ?? "");
+  const [form, setForm] = useState({ url: "", email: "", token: "", code: "" });
+  const project = data.projects.find((item) => item.id === projectId) ?? data.projects[0] ?? null;
+  const provider = service === 0 ? "jira" : "confluence";
+
+  const loadStatus = useCallback(() => {
+    return rpc.call("tracker_status", {}).then((result) => {
+      setStatus(result);
+    }, () => {
+      // The simplified form still works without the optional status request.
+    });
+  }, [rpc]);
+
+  useEffect(() => {
+    void loadStatus();
+  }, [loadStatus]);
+
+  const binding = useMemo(() => (
+    status?.bindings.find((item) => (
+      (project?.code && (item.aks_code === project.code || item.project === project.code))
+      || (project && item.project_id === project.id)
+    )) ?? null
+  ), [project, status]);
+
+  const account = useMemo(() => (
+    status?.accounts.find((item) => item.id === binding?.tracker_id && item.provider === provider)
+    ?? status?.accounts.find((item) => item.provider === provider)
+    ?? null
+  ), [binding?.tracker_id, provider, status]);
+
+  useEffect(() => {
+    setForm({
+      url: account?.base_url ?? "",
+      email: account?.email ?? "",
+      token: "",
+      code: binding?.external_project_key ?? binding?.external_key ?? project?.code ?? "",
+    });
+  }, [account?.id, account?.base_url, account?.email, binding?.external_project_key, binding?.external_key, project?.code, project?.id, service]);
+
+  if (!project) {
+    return <Empty>Выберите проект для настройки Jira и Confluence.</Empty>;
+  }
+
+  const accountId = account?.id ?? `${provider}-${(project.code || project.id).toLowerCase().replace(/[^a-z0-9_-]+/gu, "-")}`.slice(0, 64);
+  const direction = binding?.direction && ["push", "pull", "both", "off"].includes(binding.direction)
+    ? binding.direction as "push" | "pull" | "both" | "off"
+    : "push";
+
+  const testConnection = async () => {
+    setMessage(null);
+    setError(null);
+    if (account) {
+      setBusy("test");
+      try {
+        const result = await rpc.call("tracker_test", { accountId: account.id });
+        if (result.ok) setMessage(result.message);
+        else setError(result.message);
+      } catch (cause) {
+        setError(errorText(cause));
+      } finally {
+        setBusy(null);
+      }
+      return;
+    }
+    if (!form.url.trim().startsWith(HTTPS_PREFIX) || !form.email.trim() || !form.token) {
+      setError("Проверьте HTTPS, email и токен");
+      return;
+    }
+    setMessage("Поля заполнены. Сохраните настройки, чтобы создать подключение.");
+  };
+
+  const save = async () => {
+    const url = form.url.trim();
+    if (!url) {
+      setError("Укажите адрес сайта");
+      return;
+    }
+    setBusy("save");
+    setMessage(null);
+    setError(null);
+    try {
+      const accountResult = await rpc.call("tracker_account_add", {
+        id: accountId,
+        name: `${project.name} · ${provider}`,
+        provider,
+        baseUrl: url,
+        authKind: "pat",
+        ...(form.email.trim() ? { email: form.email.trim() } : {}),
+        ...(form.token ? { token: form.token } : account?.secret_ref ? { secretRef: account.secret_ref } : {}),
+        confirm: true,
+      });
+      if (!accountResult.ok) {
+        setError(accountResult.message);
+        return;
+      }
+      const parts = [accountResult.message];
+      const externalKey = form.code.trim();
+      if (externalKey) {
+        if (!project.code) {
+          parts.push("Аккаунт сохранён, но у проекта нет кода AKS для привязки");
+        } else {
+          const bindResult = await rpc.call("tracker_bind", {
+            trackerId: accountId,
+            project: project.code,
+            externalProjectKey: externalKey,
+            direction,
+            importPolicy: "off",
+            confirm: true,
+          });
+          parts.push(bindResult.message);
+          if (!bindResult.ok) setError(bindResult.message);
+        }
+      }
+      setForm((current) => ({ ...current, token: "" }));
+      setMessage(parts.join(" · "));
+      void loadStatus();
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div>
+      <Bar>
+        <select
+          aria-label="Проект"
+          value={project.id}
+          onChange={(event) => setProjectId(event.target.value)}
+          className={cn(inputClass, "cursor-pointer")}
+        >
+          {data.projects.map((item) => (
+            <option key={item.id} value={item.id}>{item.name}</option>
+          ))}
+        </select>
+        <Btn active={service === 0} onClick={() => setService(0)}>Jira</Btn>
+        <Btn active={service === 1} onClick={() => setService(1)}>Confluence</Btn>
+      </Bar>
+      <p className="my-2 text-sm text-muted-foreground">
+        Настройки · {project.name} · {service ? "Confluence" : "Jira"}
+        {account ? ` · подключение ${account.status}` : ""}
+      </p>
+      <Field label="Адрес сайта">
+        <input
+          type="url"
+          placeholder={`${HTTPS_PREFIX}team.atlassian.net`}
+          value={form.url}
+          onChange={(event) => setForm({ ...form, url: event.target.value })}
+          className={inputClass}
+        />
+      </Field>
+      <Field label="Email пользователя">
+        <input
+          type="email"
+          value={form.email}
+          onChange={(event) => setForm({ ...form, email: event.target.value })}
+          className={inputClass}
+        />
+      </Field>
+      <Field label="API-токен · введите только тестовое значение">
+        <input
+          type="password"
+          autoComplete="off"
+          placeholder={account?.secret_ref ? "Указан" : "Не задан"}
+          value={form.token}
+          onChange={(event) => setForm({ ...form, token: event.target.value })}
+          className={inputClass}
+        />
+      </Field>
+      <Field label={service ? "Ключ пространства" : "Ключ проекта Jira"}>
+        <input
+          value={form.code}
+          onChange={(event) => setForm({ ...form, code: event.target.value })}
+          className={inputClass}
+        />
+      </Field>
+      <Bar>
+        <Btn disabled={busy !== null} onClick={() => void testConnection()}>
+          {busy === "test" ? "Проверка…" : "Проверить соединение"}
+        </Btn>
+        <Btn disabled={busy !== null} onClick={() => void save()}>
+          {busy === "save" ? "Сохранение…" : "Сохранить"}
+        </Btn>
+      </Bar>
+      {message ? <p role="status" className="my-2 text-sm text-emerald-700 dark:text-emerald-300">{message}</p> : null}
+      {error ? <p role="alert" className="my-2 text-sm text-destructive">{error}</p> : null}
+      <small className="block text-xs text-muted-foreground">
+        Токен хранится только на хосте AKS и не возвращается в интерфейс.
+      </small>
+    </div>
+  );
+}
+
+const TAB_MODULES: Partial<Record<TabId, string>> = {
+  skills: "skills",
+  memory: "memory",
+  tasks: "tasks",
+  strategy: "strategy",
+  integrations: "integrations",
+  context: "context",
+  cloud: "analytics",
+  prompts: "history",
+};
+
+function hiddenTabsFromModules(status: ModuleStatus | null): TabId[] {
+  if (!status) return [];
+  return (Object.entries(TAB_MODULES) as Array<[TabId, string]>)
+    .filter(([, moduleId]) => status.modules[moduleId]?.active === false)
+    .map(([tabId]) => tabId);
+}
+
+export function AKSApp({ experimental_search }: { subPath?: string; experimental_search?: string } = {}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [tab, setTab] = useState<TabId>(() => tabFromSearch(experimental_search) ?? "overview");
+  const [data, setData] = useState<DashboardData | null>(null);
+  const [moduleStatus, setModuleStatus] = useState<ModuleStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [memorySeed, setMemorySeed] = useState<string | null>(null);
+  const requestSeq = useRef(0);
+
+  useEffect(() => {
+    const next = tabFromSearch(experimental_search);
+    if (next) setTab(next);
+  }, [experimental_search]);
+
+  const loadModules = useCallback(() => {
+    return Promise.resolve()
+      .then(() => rpc.call("modules", { args: [], preview: false }))
+      .then((result) => setModuleStatus(result), () => setModuleStatus(null));
+  }, [rpc]);
+
+  const load = useCallback((options: { silent?: boolean } = {}) => {
+    const seq = ++requestSeq.current;
+    void loadModules();
+    if (!options.silent) setRefreshing(true);
+    return rpc.call("dashboard")
+      .then((result) => {
+        if (seq !== requestSeq.current) return;
+        setData(result);
+        setError(null);
+      }, (cause: unknown) => {
+        if (seq !== requestSeq.current) return;
+        setError(errorText(cause));
+      })
+      .finally(() => {
+        if (seq === requestSeq.current && !options.silent) setRefreshing(false);
+      });
+  }, [rpc, loadModules]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useRealtime("activation-changed", () => {
+    void load({ silent: true });
+  });
+
+  useRealtime("dashboard-changed", () => {
+    void load({ silent: true });
+  });
+
+  const recheck = () => {
+    setRefreshing(true);
+    setError(null);
+    rpc.call("activation_refresh")
+      .then(() => load({ silent: true }), (cause: unknown) => {
+        setError(errorText(cause));
+      })
+      .finally(() => setRefreshing(false));
+  };
+
+  const badgeFor = (id: TabId): string | number | null => {
+    if (!data) return null;
+    if (id === "projects") return data.counts.projectsActive;
+    if (id === "tasks") return data.counts.tasks;
+    if (id === "prompts") return data.prompts.available ? data.prompts.total : null;
+    if (id === "memory") return data.counts.memories;
+    if (id === "skills") return data.counts.skills;
+    return null;
+  };
+
+  const active = data?.activation;
+  const ready = active?.ready === true;
+  const hiddenTabs = useMemo(() => hiddenTabsFromModules(moduleStatus), [moduleStatus]);
+  const currentTab: TabId = hiddenTabs.includes(tab) ? "overview" : tab;
+  const initialProjectId = projectFromSearch(experimental_search);
+
+  const openTab = (next: TabId) => {
+    setMemorySeed(null);
+    setTab(next);
+  };
+
+  return (
+    <div className="@container/aks h-full min-h-0 flex-1 overflow-y-auto">
+      <div className="mx-auto w-full max-w-[1360px]">
+        <header className="mx-3 flex flex-wrap items-center justify-between gap-2 border-b border-border py-3 md:mx-5">
+          <div className="flex flex-wrap items-center gap-2">
+            <b className="text-[17px] font-semibold">AKS Memory</b>
+            {data ? (
+              <small className={cn("text-xs", ready ? "text-emerald-600 dark:text-emerald-400" : "text-muted-foreground")}>
+                {ready ? "готово" : active?.state === "error" ? "ошибка" : "проверка"}
+              </small>
+            ) : null}
+          </div>
+          <Bar>
+            <Btn onClick={recheck} disabled={refreshing}>{refreshing ? "Проверка…" : "Проверить"}</Btn>
+            <Btn onClick={() => void load()} disabled={refreshing}>Обновить</Btn>
+          </Bar>
+        </header>
+
+        {error ? (
+          <div role="alert" className="mx-3 mt-3 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive md:mx-5">
+            {error}
+          </div>
+        ) : null}
+        {data?.loadError ? (
+          <div role="alert" className="mx-3 mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-700 dark:text-amber-300 md:mx-5">
+            Не удалось загрузить статистику: {data.loadError}
+          </div>
+        ) : null}
+        {active?.error ? (
+          <div role="alert" className="mx-3 mt-3 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive md:mx-5">
+            {active.error}
+          </div>
+        ) : null}
+
+        {data === null && error === null ? (
+          <p className="p-5 text-sm text-muted-foreground">Загрузка статистики AKS…</p>
+        ) : !data ? null : (
+          <article className="grid grid-cols-[minmax(0,1fr)] gap-4 p-3 md:p-5 @[840px]/aks:grid-cols-[197px_minmax(0,1fr)] @[840px]/aks:gap-6">
+            <Navigation
+              tab={tab}
+              setTab={openTab}
+              badgeFor={badgeFor}
+              hiddenTabs={hiddenTabs}
+            />
+            <section className="min-w-0">
+              <main id={`aks-panel-${currentTab}`} role="tabpanel" aria-label={tabMeta(currentTab).label} className="min-w-0 [overflow-wrap:anywhere]">
+                <h1 className="mb-4 text-[19px] font-semibold">{tabMeta(currentTab).label}</h1>
+                {currentTab === "overview" ? (
+                  <OverviewTab
+                    data={data}
+                    onOpenMemory={() => {
+                      setMemorySeed("Предложена");
+                      setTab("memory");
+                    }}
+                  />
+                ) : null}
+                {currentTab === "projects" ? (
+                  <ProjectsTab
+                    data={data}
+                    initialProjectId={initialProjectId}
+                    onChanged={() => { void load({ silent: true }); }}
+                  />
+                ) : null}
+                {currentTab === "tasks" ? <TasksTab data={data} /> : null}
+                {currentTab === "strategy" ? (
+                  <StrategyTab
+                    data={data}
+                    onChanged={() => { void load({ silent: true }); }}
+                    onOpenTasks={() => openTab("tasks")}
+                  />
+                ) : null}
+                {currentTab === "modes" ? (
+                  <ModesTab data={data} onChanged={() => { void load({ silent: true }); }} />
+                ) : null}
+                {currentTab === "memory" ? (
+                  <MemoryTab
+                    data={data}
+                    initialFilter={memorySeed}
+                    onChanged={() => { void load({ silent: true }); }}
+                  />
+                ) : null}
+                {currentTab === "skills" ? (
+                  <SkillsTab data={data} onChanged={() => { void load({ silent: true }); }} />
+                ) : null}
+                {currentTab === "cloud" ? <GraphTab data={data} /> : null}
+                {currentTab === "prompts" ? <PromptsTab data={data} /> : null}
+                {currentTab === "context" ? <ContextTab data={data} /> : null}
+                {currentTab === "settings" ? (
+                  <SettingsTab
+                    data={data}
+                    onSaved={() => { void load({ silent: true }); }}
+                    onOpenModes={() => openTab("modes")}
+                    onRecheck={recheck}
+                  />
+                ) : null}
+                {currentTab === "integrations" ? <IntegrationsTab data={data} /> : null}
+                {currentTab === "modules" ? (
+                  <ModulesTab projects={data.projects} onChanged={() => { void load({ silent: true }); }} />
+                ) : null}
+              </main>
+            </section>
+          </article>
+        )}
+      </div>
+    </div>
+  );
+}

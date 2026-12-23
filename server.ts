@@ -195,6 +195,12 @@ const semanticReindexSchema = z.object({
   total: z.number(),
 }).passthrough();
 
+const threadSystemContextSchema = z.object({
+  available: z.boolean(),
+  systemInstructionsTokens: z.number().int().nonnegative().nullable(),
+  threadId: z.string().nullable(),
+});
+
 const trackerOutboxCountsSchema = z.object({
   pending: z.number(),
   running: z.number(),
@@ -535,6 +541,7 @@ const dashboardSchema = z.object({
     type: z.string(),
     key: z.string(),
     title: z.string(),
+    body: z.string().optional(),
     status: z.string(),
     confidence: z.number(),
     revision: z.number(),
@@ -726,6 +733,13 @@ export const rpcContract = defineRpcContract({
     input: z.null(),
     output: dashboardSchema,
   },
+  thread_system_context: {
+    input: z.object({
+      threadId: z.string().trim().min(1).max(512).optional(),
+      projectId: z.string().trim().min(1).max(512).optional(),
+    }).strict(),
+    output: threadSystemContextSchema,
+  },
   settings_update: {
     input: settingsSchema.partial().strict(),
     output: z.object({
@@ -812,6 +826,25 @@ export const rpcContract = defineRpcContract({
       input: z.record(z.string(), z.unknown()),
     }).strict(),
     output: z.object({ ok: z.boolean(), message: z.string() }),
+  },
+  memory_update: {
+    input: z.object({
+      id: z.number().int().positive(),
+      text: z.string().trim().min(1).max(20000),
+      expectedRevision: z.number().int().positive(),
+      projectId: z.string().trim().min(1).max(512),
+    }).strict(),
+    output: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      memory: z.object({
+        id: z.number(),
+        title: z.string(),
+        body: z.string(),
+        status: z.string(),
+        revision: z.number(),
+      }).optional(),
+    }),
   },
   skills_sync: {
     input: z.object({ dryRun: z.boolean().optional(), offline: z.boolean().optional(), update: z.boolean().optional() }).strict(),
@@ -3698,6 +3731,46 @@ export default async function plugin(bb: BbPluginApi) {
     activation_status: async () => publicStatus(await ensureActivation()),
     activation_refresh: async () => publicStatus(await ensureActivation({ force: true })),
     dashboard: async (_input, context) => buildDashboard(context?.experimental_signal),
+    thread_system_context: async (input, context) => {
+      const signal = context?.experimental_signal;
+      const empty = { available: false, systemInstructionsTokens: null, threadId: input.threadId ?? null };
+      const readSystemInstructions = async (threadId: string) => {
+        const result = await bb.sdk.threads.context({
+          threadId,
+          ...(signal ? { signal } : {}),
+        });
+        const entries = result.usage?.snapshot?.categories.flatMap((category) => category.entries) ?? [];
+        const matching = entries.filter((entry) => entry.label.trimStart().startsWith("<system_instructions>"));
+        return {
+          found: matching.length > 0,
+          tokens: matching.reduce((sum, entry) => sum + entry.tokens, 0),
+        };
+      };
+      try {
+        if (input.threadId) {
+          const found = await readSystemInstructions(input.threadId);
+          return found.found
+            ? { available: true, systemInstructionsTokens: found.tokens, threadId: input.threadId }
+            : empty;
+        }
+        const listed = await bb.sdk.threads.list({
+          limit: 8,
+          ...(input.projectId ? { projectId: input.projectId } : {}),
+          ...(signal ? { signal } : {}),
+        });
+        for (const thread of Array.isArray(listed) ? listed.slice(0, 5) : []) {
+          const threadId = typeof thread?.id === "string" ? thread.id : null;
+          if (!threadId) continue;
+          const found = await readSystemInstructions(threadId);
+          if (found.found) {
+            return { available: true, systemInstructionsTokens: found.tokens, threadId };
+          }
+        }
+        return empty;
+      } catch {
+        return empty;
+      }
+    },
     settings_update: async (input) => {
       const next = await settings.experimental_set(input);
       const activation = await ensureActivation({ force: true });
@@ -3786,6 +3859,33 @@ export default async function plugin(bb: BbPluginApi) {
           decision_reopen: "Решение переоткрыто",
         };
         return { ok: true, message: messages[input.action] ?? "Сохранено" };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
+    memory_update: async (input, context) => {
+      try {
+        const result = await knowledge(
+          {
+            operation: "memory_update",
+            input: {
+              id: input.id,
+              text: input.text,
+              expectedRevision: input.expectedRevision,
+            },
+          },
+          { projectId: input.projectId, signal: context?.experimental_signal },
+        ) as Record<string, unknown>;
+        const stored = asRecord(asRecord(result)?.memory ?? result);
+        const memory = {
+          id: Number(stored.id ?? input.id),
+          title: String(stored.title ?? input.text.split(/(?<=[.!?])\s+/)[0]?.slice(0, 90) ?? input.text),
+          body: String(stored.body ?? input.text),
+          status: String(stored.status ?? "active"),
+          revision: Number(stored.revision ?? input.expectedRevision + 1),
+        };
+        safeRealtimePublish("dashboard-changed", { at: Date.now() });
+        return { ok: true, message: "Запись памяти сохранена", memory };
       } catch (error) {
         return { ok: false, message: messageOf(error) };
       }

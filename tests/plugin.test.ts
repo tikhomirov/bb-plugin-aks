@@ -4942,3 +4942,77 @@ it("keeps Skills in the spawned worker prompt when the skills module is enabled"
   expect(promptText).toContain("aks_skills");
   expect(promptText).toContain("Project skills: inspect them through aks_skills");
 });
+
+
+describe("AKS memory editing from UI", () => {
+  it("updates memory content with revision checks and returns editable body", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-memory-edit-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "memory-edit");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_edit", name: "Edit BB", sources: [{ path: workspace }] }],
+    });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_edit", name: "Edit", path: workspace, code: "EDT" });
+    const context = { projectId: "proj_edit", threadId: "thr_edit" };
+    await ctx.harness.behavior.callAgentTool("aks_remember", {
+      text: "Исходное содержание записи.",
+      key: "ui.edit",
+      status: "proposed",
+    }, context);
+    await ctx.harness.behavior.callAgentTool("aks_remember", {
+      text: "Глобальная запись для редактирования.",
+      key: "ui.edit.global",
+      scope: "global",
+    }, context);
+    const before = await ctx.harness.behavior.callRpc("dashboard", null) as Record<string, any>;
+    const memory = before.memories.find((item: { key: string }) => item.key === "ui.edit");
+    expect(memory).toMatchObject({
+      title: "Исходное содержание записи.",
+      body: "Исходное содержание записи.",
+      revision: 1,
+      status: "proposed",
+    });
+    const saved = await ctx.harness.behavior.callRpc("memory_update", {
+      id: memory.id,
+      text: "Обновлённое содержание записи.",
+      expectedRevision: 1,
+      projectId: "proj_edit",
+    }) as Record<string, any>;
+    expect(saved).toMatchObject({
+      ok: true,
+      memory: {
+        id: memory.id,
+        title: "Обновлённое содержание записи.",
+        body: "Обновлённое содержание записи.",
+        revision: 2,
+        status: "active",
+      },
+    });
+    const stale = await ctx.harness.behavior.callRpc("memory_update", {
+      id: memory.id,
+      text: "Устаревшее изменение.",
+      expectedRevision: 1,
+      projectId: "proj_edit",
+    }) as Record<string, any>;
+    expect(stale.ok).toBe(false);
+    expect(stale.message).toMatch(/revision/i);
+    const globalMemory = before.memories.find((item: { key: string }) => item.key === "ui.edit.global");
+    const globalSaved = await ctx.harness.behavior.callRpc("memory_update", {
+      id: globalMemory.id,
+      text: "Обновлённая глобальная запись.",
+      expectedRevision: globalMemory.revision,
+      projectId: "proj_edit",
+    }) as Record<string, any>;
+    expect(globalSaved).toMatchObject({
+      ok: true,
+      memory: { title: "Обновлённая глобальная запись.", body: "Обновлённая глобальная запись.", revision: 2 },
+    });
+    const after = await ctx.harness.behavior.callRpc("dashboard", null) as Record<string, any>;
+    expect(after.memories.find((item: { id: number }) => item.id === memory.id)).toMatchObject({
+      title: "Обновлённое содержание записи.",
+      body: "Обновлённое содержание записи.",
+      revision: 2,
+    });
+  });
+});

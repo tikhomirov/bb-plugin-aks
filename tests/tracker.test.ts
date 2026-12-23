@@ -782,7 +782,7 @@ describe("vendored AKS tracker runtime", () => {
   });
 
   it("keeps app.tsx free of direct network calls", async () => {
-    const source = (await Promise.all(["../app.tsx", "../components/navigation.tsx"].map(
+    const source = (await Promise.all(["../app.tsx", "../components/navigation.tsx", "../components/panel.tsx", "../components/modules.tsx"].map(
       path => readFile(new URL(path, import.meta.url), "utf8"),
     ))).join("\n");
     expect(source).not.toMatch(/\bfetch\s*\(/);
