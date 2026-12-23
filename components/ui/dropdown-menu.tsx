@@ -25,7 +25,7 @@ const DropdownMenuSub = DropdownMenuPrimitive.Sub;
 const DropdownMenuContent = React.forwardRef<
   React.ElementRef<typeof DropdownMenuPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Content>
->(({ className, sideOffset = 6, "aria-label": ariaLabel, ...props }, ref) => (
+>(({ className, sideOffset = 6, onMouseDown, "aria-label": ariaLabel, ...props }, ref) => (
   <DropdownMenuPrimitive.Portal>
     <DropdownMenuPrimitive.Content
       ref={ref}
@@ -34,6 +34,13 @@ const DropdownMenuContent = React.forwardRef<
       aria-labelledby={ariaLabel ? undefined : props["aria-labelledby"]}
       className={cn(MENU_SURFACE_CLASS, MENU_SCROLL_CLASS, className)}
       {...props}
+      // Portaled menu content lives outside the composer DOM but stays inside
+      // its React tree. Keep mousedown from reaching composer background
+      // handlers (they focus the editor and close the menu before click).
+      onMouseDown={(event) => {
+        event.stopPropagation();
+        onMouseDown?.(event);
+      }}
     />
   </DropdownMenuPrimitive.Portal>
 ));
@@ -89,7 +96,7 @@ DropdownMenuSubTrigger.displayName =
 const DropdownMenuSubContent = React.forwardRef<
   React.ElementRef<typeof DropdownMenuPrimitive.SubContent>,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.SubContent>
->(({ className, sideOffset = 4, "aria-label": ariaLabel, ...props }, ref) => (
+>(({ className, sideOffset = 4, onMouseDown, "aria-label": ariaLabel, ...props }, ref) => (
   <DropdownMenuPrimitive.Portal>
     <DropdownMenuPrimitive.SubContent
       ref={ref}
@@ -98,6 +105,10 @@ const DropdownMenuSubContent = React.forwardRef<
       aria-labelledby={ariaLabel ? undefined : props["aria-labelledby"]}
       className={cn(MENU_SURFACE_CLASS, MENU_SCROLL_CLASS, className)}
       {...props}
+      onMouseDown={(event) => {
+        event.stopPropagation();
+        onMouseDown?.(event);
+      }}
     />
   </DropdownMenuPrimitive.Portal>
 ));
