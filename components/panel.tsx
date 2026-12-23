@@ -21,7 +21,8 @@ import type {
 import { cn } from "@/lib/utils";
 import { Navigation, tabFromSearch, tabMeta, type TabId } from "./navigation";
 import { ModulesTab } from "./modules";
-import { SkillEditorModal, type SkillEditorValue } from "./skill-editor";
+import { SkillEditorModal, type SkillAiUpdateInput, type SkillAiUpdateResult, type SkillEditorValue } from "./skill-editor";
+import { SkillsShSearchModal } from "./skills-sh-search";
 
 const TASK_STATUS_LABEL: Record<string, string> = {
   in_progress: "в работе",
@@ -111,7 +112,7 @@ function Btn({
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <label className="my-2 grid gap-1.5 text-sm">
+    <label className="my-1.5 grid gap-1 text-sm">
       <span>{label}</span>
       {children}
     </label>
@@ -120,7 +121,7 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 
 function Row({ left, right }: { left: ReactNode; right: ReactNode }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border py-3">
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border py-2">
       <div className="min-w-0 flex-1 basis-[155px]">{left}</div>
       <div className="min-w-0 max-w-full">{right}</div>
     </div>
@@ -128,7 +129,7 @@ function Row({ left, right }: { left: ReactNode; right: ReactNode }) {
 }
 
 function Bar({ children }: { children: ReactNode }) {
-  return <div className="my-2.5 flex flex-wrap items-center gap-2">{children}</div>;
+  return <div className="my-2 flex flex-wrap items-center gap-2">{children}</div>;
 }
 
 function Toggle({
@@ -192,7 +193,7 @@ function Modal({
           aria-label={title}
           className="max-h-[95vh] w-full max-w-[490px] overflow-y-auto rounded-xl border border-border bg-background p-4 shadow-lg"
         >
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2">
             <b className="min-w-0 break-words text-base font-semibold">{title}</b>
             <button
               type="button"
@@ -223,6 +224,30 @@ function projectFromSearch(search?: string): string | null {
   const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
   const projectId = params.get("project")?.trim();
   return projectId ? projectId : null;
+}
+
+const MEMORY_TIDY_PROMPT = [
+  "Проведи ревизию памяти AKS: пройди по всем записям памяти (включая предложенные), проанализируй каждую и реши, несёт ли она полезный смысл для проекта и остаётся ли актуальной.",
+  "Нужные записи оставь; если формулировка неточная или устарела — исправь её через aks_remember с replace: true и актуальным expectedRevision.",
+  "Ненужные, дублирующиеся или устаревшие записи удали через `bb aks forget <id> --expected-revision <revision> --json`.",
+  "Ничего не меняй без анализа. В конце кратко отчитайся: сколько записей проверено, оставлено, исправлено и удалено.",
+].join(" ");
+
+function TidyMemoryButton() {
+  const navigate = useBbNavigate();
+  const context = useBbContext();
+  return (
+    <Btn
+      onClick={() => navigate.toCompose({
+        ...(context.projectId ? { projectId: context.projectId } : {}),
+        initialPrompt: MEMORY_TIDY_PROMPT,
+        experimental_replacePrompt: true,
+        focusPrompt: true,
+      })}
+    >
+      ✨ Навести порядок агентом
+    </Btn>
+  );
 }
 
 function OverviewTab({
@@ -303,7 +328,12 @@ function OverviewTab({
       <progress className="w-full accent-primary" value={accepted} max={Math.max(1, scored.length)} />
       <Row
         left="Требуют решения"
-        right={<Btn onClick={onOpenMemory}>{pending} предложений памяти</Btn>}
+        right={(
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Btn onClick={onOpenMemory}>{pending} предложений памяти</Btn>
+            <TidyMemoryButton />
+          </div>
+        )}
       />
     </div>
   );
@@ -1501,7 +1531,7 @@ function MemoryTab({
   const [savedViews, setSavedViews] = useState<MemorySavedView[]>(() => loadMemoryViews());
   const [selected, setSelected] = useState<DashboardData["memories"][number] | null>(null);
   const [draft, setDraft] = useState("");
-  const [saving, setSaving] = useState(false);
+  const [busy, setBusy] = useState<"save" | "delete" | null>(null);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
 
@@ -1546,24 +1576,28 @@ function MemoryTab({
     setSaveError(null);
   };
 
+  const memoryProjectId = (memory: DashboardData["memories"][number]) => {
+    const selectedProject = memory.projectId
+      ? data.projects.find((project) => project.id === memory.projectId)
+      : null;
+    return selectedProject?.bbProjectId
+      ?? data.projects.find((project) => project.bbProjectId)?.bbProjectId
+      ?? "";
+  };
+
   const saveMemory = () => {
-    if (!selected || saving) return;
+    if (!selected || busy) return;
     const text = draft.trim();
     if (!text) {
       setSaveError("Содержание не может быть пустым");
       return;
     }
-    const selectedProject = selected.projectId
-      ? data.projects.find((project) => project.id === selected.projectId)
-      : null;
-    const projectId = selectedProject?.bbProjectId
-      ?? data.projects.find((project) => project.bbProjectId)?.bbProjectId
-      ?? "";
+    const projectId = memoryProjectId(selected);
     if (!projectId) {
       setSaveError("Нет проекта BB для контекста памяти");
       return;
     }
-    setSaving(true);
+    setBusy("save");
     setSaveMessage(null);
     setSaveError(null);
     rpc.call("memory_update", {
@@ -1596,7 +1630,33 @@ function MemoryTab({
       onChanged();
     }, (cause: unknown) => {
       setSaveError(errorText(cause));
-    }).finally(() => setSaving(false));
+    }).finally(() => setBusy(null));
+  };
+
+  const deleteMemory = () => {
+    if (!selected || busy) return;
+    const projectId = memoryProjectId(selected);
+    if (!projectId) {
+      setSaveError("Нет проекта BB для контекста памяти");
+      return;
+    }
+    setBusy("delete");
+    setSaveMessage(null);
+    setSaveError(null);
+    rpc.call("memory_delete", {
+      id: selected.id,
+      expectedRevision: selected.revision,
+      projectId,
+    }).then((result) => {
+      if (!result.ok) {
+        setSaveError(result.message);
+        return;
+      }
+      onChanged();
+      closeMemory();
+    }, (cause: unknown) => {
+      setSaveError(errorText(cause));
+    }).finally(() => setBusy(null));
   };
 
   const saveView = () => {
@@ -1645,6 +1705,9 @@ function MemoryTab({
           </span>
         ))}
         <Btn onClick={() => setSortDesc((current) => !current)}>По дате ↕</Btn>
+        <div className="ml-auto">
+          <TidyMemoryButton />
+        </div>
       </Bar>
       <details className="mb-2">
         <summary className="cursor-pointer text-xs text-muted-foreground">Поля таблицы</summary>
@@ -1743,13 +1806,13 @@ function MemoryTab({
             <textarea
               aria-label="Содержание записи"
               value={draft}
-              disabled={saving}
+              disabled={busy !== null}
               onChange={(event) => {
                 setDraft(event.target.value);
                 setSaveMessage(null);
                 setSaveError(null);
               }}
-              className={cn(inputClass, "min-h-[110px] w-full")}
+              className={cn(inputClass, "min-h-[80px] w-full")}
             />
           </Field>
           <Row left="Ключ" right={<span className="break-all font-mono text-xs">{selected.key}</span>} />
@@ -1759,10 +1822,17 @@ function MemoryTab({
           <Row left="Версия" right={`v${selected.revision}`} />
           <Bar>
             <Btn
-              disabled={saving || !draft.trim() || draft.trim() === (selected.body ?? selected.title).trim()}
+              disabled={busy !== null || !draft.trim() || draft.trim() === (selected.body ?? selected.title).trim()}
               onClick={saveMemory}
             >
-              {saving ? "Сохранение…" : "Сохранить"}
+              {busy === "save" ? "Сохранение…" : "Сохранить"}
+            </Btn>
+            <Btn
+              disabled={busy !== null}
+              onClick={deleteMemory}
+              className="hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
+            >
+              {busy === "delete" ? "Удаление…" : "Удалить"}
             </Btn>
           </Bar>
           {saveMessage ? <small role="status" className="block text-xs text-emerald-700 dark:text-emerald-300">{saveMessage}</small> : null}
@@ -1776,11 +1846,11 @@ function MemoryTab({
   );
 }
 
-const SKILLS_SH_ORIGIN = "https:" + "//skills.sh";
 const HTTPS_PREFIX = "https:" + "//";
 
 function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => void }) {
   const rpc = useRpc<typeof rpcContract>();
+  const bbContext = useBbContext();
   const [query, setQuery] = useState("");
   const [projectFilter, setProjectFilter] = useState("all");
   const [filter, setFilter] = useState("Все");
@@ -1788,6 +1858,7 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [skillsShOpen, setSkillsShOpen] = useState(false);
   const [editor, setEditor] = useState<{
     mode: "new" | "edit";
     skill: DashboardData["skills"][number] | null;
@@ -1896,6 +1967,19 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
     setMessage(savedMessage);
     setError(null);
     onChanged();
+  };
+
+  const aiUpdateSkill = (input: SkillAiUpdateInput): Promise<SkillAiUpdateResult> => {
+    const projectId = input.projectId.trim() || bbContext.projectId?.trim() || undefined;
+    return rpc.call("skills_ai_update", {
+      target: input.target,
+      ...(input.name.trim() ? { name: input.name.trim() } : {}),
+      description: input.description.trim(),
+      body: input.body.trim(),
+      skillScope: input.skillScope,
+      ...(projectId ? { projectId } : {}),
+      ...(bbContext.threadId ? { threadId: bbContext.threadId } : {}),
+    });
   };
 
   const editHint = (skill: DashboardData["skills"][number]): string | null => (
@@ -2025,10 +2109,10 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
       <Bar>
         <Btn onClick={openNewDraft}>+ Новый Skill</Btn>
         <Btn
-          disabled={!query.trim()}
           onClick={() => {
-            const url = `${SKILLS_SH_ORIGIN}/?q=${encodeURIComponent(query.trim())}`;
-            window.open(url, "_blank", "noopener");
+            setMessage(null);
+            setError(null);
+            setSkillsShOpen(true);
           }}
         >
           Искать на skills.sh
@@ -2103,6 +2187,13 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
           </div>
         );
       })}
+      {skillsShOpen ? (
+        <SkillsShSearchModal
+          initialQuery={query.trim()}
+          onSearch={(term) => rpc.call("skills_search_online", { query: term })}
+          onClose={() => setSkillsShOpen(false)}
+        />
+      ) : null}
       {editor ? (
         <SkillEditorModal
           mode={editor.mode}
@@ -2118,6 +2209,7 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
           onSave={saveEditor}
           onSuccess={finishEditor}
           onClose={closeEditor}
+          onAiUpdate={aiUpdateSkill}
         />
       ) : null}
     </div>

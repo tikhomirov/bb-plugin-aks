@@ -17,6 +17,27 @@ export type SkillEditorProject = {
   bbProjectId?: string | null;
 };
 
+export type SkillAiTarget = "skill" | "description" | "body";
+
+export type SkillAiUpdateInput = {
+  target: SkillAiTarget;
+  name: string;
+  description: string;
+  body: string;
+  projectId: string;
+  skillScope: "global" | "project";
+};
+
+export type SkillAiUpdateResult = {
+  ok: boolean;
+  message: string;
+  target?: SkillAiTarget;
+  description?: string;
+  body?: string;
+  providerId?: string | null;
+  model?: string | null;
+};
+
 export type SkillEditorMeta = {
   status?: string | null;
   scope?: string | null;
@@ -24,6 +45,19 @@ export type SkillEditorMeta = {
   updatedAt?: number | null;
   projectName?: string | null;
 };
+
+// Mirrors AKS core SKILL_LIMITS / validateSkillContent so the editor catches
+// server-side rejections before the user loses context.
+const SKILL_EDITOR_LIMITS = {
+  nameMin: 2,
+  nameMax: 60,
+  descriptionMax: 180,
+  bodyMin: 40,
+  bodyMax: 8000,
+  totalMax: 8000,
+} as const;
+const SKILL_NAME_RULE = /^[a-z0-9][a-z0-9-]*$/;
+const SKILL_DESCRIPTION_TRIGGER = /Use (?:when|before|after|for|to)\b|Используй/i;
 
 type Template = {
   id: string;
@@ -107,7 +141,8 @@ type GlyphName =
   | "heading"
   | "list"
   | "save"
-  | "sparkles";
+  | "sparkles"
+  | "undo";
 
 const GLYPHS: Record<GlyphName, ReactNode> = {
   alert: (
@@ -166,6 +201,12 @@ const GLYPHS: Record<GlyphName, ReactNode> = {
       <path d="m19 15 .8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15Z" />
     </>
   ),
+  undo: (
+    <>
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <path d="M3 3v5h5" />
+    </>
+  ),
 };
 
 function Glyph({ name, className }: { name: GlyphName; className?: string }) {
@@ -185,7 +226,7 @@ function Glyph({ name, className }: { name: GlyphName; className?: string }) {
   );
 }
 
-const FIELD_CLASS = "w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 focus-visible:border-primary/60 focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50";
+const FIELD_CLASS = "w-full rounded-lg border border-border bg-background px-3 py-2 text-base text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 focus-visible:border-primary/60 focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50 sm:text-sm";
 
 const MONO_FIELD_CLASS = "font-mono text-[13px] leading-6";
 
@@ -368,6 +409,7 @@ export function SkillEditorModal({
   onSave,
   onSuccess,
   onClose,
+  onAiUpdate,
 }: {
   mode: SkillEditorMode;
   meta?: SkillEditorMeta | null;
@@ -376,6 +418,7 @@ export function SkillEditorModal({
   onSave: (value: SkillEditorValue) => Promise<{ ok: boolean; message: string }>;
   onSuccess: (message: string) => void;
   onClose: () => void;
+  onAiUpdate?: (value: SkillAiUpdateInput) => Promise<SkillAiUpdateResult>;
 }) {
   const projectOptions = useMemo(
     () => projects.filter((project) => Boolean(project.bbProjectId)),
@@ -390,7 +433,15 @@ export function SkillEditorModal({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [aiBusy, setAiBusy] = useState<SkillAiTarget | null>(null);
+  const [aiMessage, setAiMessage] = useState<string | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [bodyHistory, setBodyHistory] = useState<string[]>([]);
+  const [touched, setTouched] = useState<{ name?: boolean; description?: boolean; body?: boolean }>({});
+  const [submitAttempted, setSubmitAttempted] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const nameRef = useRef<HTMLInputElement | null>(null);
+  const descriptionRef = useRef<HTMLInputElement | null>(null);
   const bodyRef = useRef<HTMLTextAreaElement | null>(null);
   const bodyId = useId();
   const descriptionId = useId();
@@ -398,28 +449,47 @@ export function SkillEditorModal({
 
   const isNew = mode === "new";
   const targetProject = projectOptions.find((project) => project.bbProjectId === projectId) ?? null;
-  const nameMax = projectId ? 200 : 80;
-  const descriptionMax = projectId ? 1000 : 180;
-  const bodyMax = projectId ? 20000 : 8000;
+  const nameMax = SKILL_EDITOR_LIMITS.nameMax;
+  const descriptionMax = SKILL_EDITOR_LIMITS.descriptionMax;
+  const bodyMax = SKILL_EDITOR_LIMITS.bodyMax;
+  const nameValue = name.trim();
+  const descriptionValue = description.trim();
+  const bodyValue = body.trim();
+  const nameError = !nameValue
+    ? "Имя навыка обязательно."
+    : nameValue.length < SKILL_EDITOR_LIMITS.nameMin || nameValue.length > nameMax || !SKILL_NAME_RULE.test(nameValue)
+      ? "Имя: 2–60 символов, только строчные латинские буквы, цифры и дефис."
+      : null;
+  const descriptionError = !descriptionValue
+    ? "Опишите, когда использовать навык."
+    : descriptionValue.length > descriptionMax
+      ? `Описание не должно быть длиннее ${descriptionMax} символов.`
+      : !SKILL_DESCRIPTION_TRIGGER.test(descriptionValue)
+        ? "Начните описание с триггера «Use when…» или «Используй…»."
+        : null;
+  const combinedChars = descriptionValue.length + bodyValue.length;
+  const bodyError = !bodyValue
+    ? "Добавьте пошаговую процедуру для агента."
+    : bodyValue.length < SKILL_EDITOR_LIMITS.bodyMin
+      ? `Процедура должна быть не короче ${SKILL_EDITOR_LIMITS.bodyMin} символов.`
+      : bodyValue.length > bodyMax || combinedChars > SKILL_EDITOR_LIMITS.totalMax
+        ? `Описание и процедура вместе не должны превышать ${SKILL_EDITOR_LIMITS.totalMax} символов.`
+        : null;
+  const showNameError = Boolean(nameError && (submitAttempted || touched.name));
+  const showDescriptionError = Boolean(descriptionError && (submitAttempted || touched.description));
+  const showBodyError = Boolean(bodyError && (submitAttempted || touched.body));
   const dirty = name !== initial.name
     || description !== initial.description
     || body !== initial.body
     || projectId !== initial.projectId;
-  const canSave = !saving
-    && dirty
-    && name.trim().length > 0
-    && name.trim().length <= nameMax
-    && description.trim().length > 0
-    && description.trim().length <= descriptionMax
-    && body.trim().length > 0
-    && body.trim().length <= bodyMax;
-  const nameLooksUnusual = name.trim().length > 0 && !/^[a-z0-9][a-z0-9._-]*$/.test(name.trim());
-  const bodyChars = body.trim().length;
+  const locked = saving || aiBusy !== null;
+  const canSave = !locked && dirty;
+  const bodyChars = bodyValue.length;
   const linesCount = body ? body.split(/\r?\n/).length : 0;
   const checks = [
-    { ok: name.trim().length > 0, soft: false, label: "Имя навыка заполнено" },
-    { ok: description.trim().length >= 10, soft: false, label: "Понятно, когда открывать навык" },
-    { ok: bodyChars >= 40, soft: true, label: "Процедура описана подробно (от 40 символов)" },
+    { ok: !nameError, soft: false, label: "Имя навыка корректно" },
+    { ok: !descriptionError, soft: false, label: "Триггер и описание корректны" },
+    { ok: !bodyError, soft: false, label: "Процедура описана подробно (от 40 символов)" },
   ];
   const completeCount = checks.filter((check) => check.ok).length;
   const completeness = Math.round((completeCount / checks.length) * 100);
@@ -441,13 +511,26 @@ export function SkillEditorModal({
   }, [confirmDiscard, dirty, onClose, saving]);
 
   const submit = useCallback(() => {
-    if (!canSave || saving) return;
+    if (locked || !dirty) return;
+    setSubmitAttempted(true);
+    if (nameError) {
+      nameRef.current?.focus();
+      return;
+    }
+    if (descriptionError) {
+      descriptionRef.current?.focus();
+      return;
+    }
+    if (bodyError) {
+      bodyRef.current?.focus();
+      return;
+    }
     setSaving(true);
     setSaveError(null);
     void onSave({
-      name: name.trim(),
-      description: description.trim(),
-      body: body.trim(),
+      name: nameValue,
+      description: descriptionValue,
+      body: bodyValue,
       projectId,
     }).then((result) => {
       if (result.ok) {
@@ -458,7 +541,7 @@ export function SkillEditorModal({
     }, (cause: unknown) => {
       setSaveError(cause instanceof Error ? cause.message : String(cause));
     }).finally(() => setSaving(false));
-  }, [body, canSave, description, name, onSave, onSuccess, projectId, saving]);
+  }, [bodyError, descriptionError, descriptionValue, dirty, locked, nameError, nameValue, onSave, onSuccess, projectId]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -495,14 +578,20 @@ export function SkillEditorModal({
   const updateDescription = (value: string) => {
     setDescription(value);
     setSaveError(null);
+    setAiError(null);
+    setAiMessage(null);
   };
   const updateBody = (value: string) => {
     setBody(value);
     setSaveError(null);
+    setAiError(null);
+    setAiMessage(null);
   };
   const updateName = (value: string) => {
     setName(value);
     setSaveError(null);
+    setAiError(null);
+    setAiMessage(null);
   };
 
   const insertMarkdown = (before: string, after = "", placeholder = "текст") => {
@@ -528,6 +617,104 @@ export function SkillEditorModal({
     setBody(template.body);
     setTab("edit");
     setSaveError(null);
+    setAiError(null);
+    setAiMessage(null);
+  };
+
+  const runAi = (target: SkillAiTarget) => {
+    if (!onAiUpdate || aiBusy !== null || saving || !name.trim()) return;
+    const previousDescription = description;
+    const previousBody = body;
+    setAiBusy(target);
+    setAiMessage(null);
+    setAiError(null);
+    setSaveError(null);
+    void onAiUpdate({
+      target,
+      name: name.trim(),
+      description: previousDescription.trim(),
+      body: previousBody.trim(),
+      projectId,
+      skillScope: projectId ? "project" : "global",
+    }).then((result) => {
+      if (!result.ok) {
+        setAiError(result.message || "Не удалось обновить навык с помощью агента");
+        return;
+      }
+      let changed = false;
+      if ((target === "body" || target === "skill") && typeof result.body === "string" && result.body.trim()) {
+        const nextBody = result.body.trim();
+        if (nextBody !== previousBody) {
+          setBodyHistory((history) => [...history, previousBody]);
+          setBody(nextBody);
+          setTouched((current) => ({ ...current, body: true }));
+          changed = true;
+        }
+      }
+      if ((target === "description" || target === "skill")
+        && typeof result.description === "string"
+        && result.description.trim()) {
+        const nextDescription = result.description.trim();
+        if (nextDescription !== previousDescription) {
+          setDescription(nextDescription);
+          setTouched((current) => ({ ...current, description: true }));
+          changed = true;
+        }
+      }
+      if (!changed) {
+        setAiMessage("Агент не изменил выбранный текст.");
+        return;
+      }
+      const baseMessage = result.message?.trim() || "Текст обновлён агентом.";
+      setAiMessage(baseMessage.includes("не сохран")
+        ? baseMessage
+        : `${baseMessage} Изменения не сохранены — проверьте и нажмите «Сохранить».`);
+    }, (cause: unknown) => {
+      setAiError(cause instanceof Error ? cause.message : String(cause));
+    }).finally(() => setAiBusy(null));
+  };
+
+  const rollbackBody = () => {
+    if (!bodyHistory.length || locked) return;
+    const previous = bodyHistory[bodyHistory.length - 1] ?? "";
+    setBodyHistory((history) => history.slice(0, -1));
+    setBody(previous);
+    setSaveError(null);
+    setAiError(null);
+    setAiMessage("Содержимое возвращено к версии до ИИ-обновления. Изменения не сохранены.");
+  };
+
+  const aiButton = (
+    target: SkillAiTarget,
+    idleLabel: string,
+    ariaLabel: string,
+    className?: string,
+  ) => {
+    const busy = aiBusy === target;
+    return (
+      <button
+        type="button"
+        aria-label={ariaLabel}
+        aria-busy={busy || undefined}
+        title={`${ariaLabel}. Модель берётся из настроек «Режимы диалога».`}
+        disabled={!onAiUpdate || locked || !name.trim()}
+        onClick={() => runAi(target)}
+        className={cn(
+          "inline-flex min-h-8 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-primary/30 bg-primary/5 px-2.5 py-1 text-xs font-medium text-primary transition-colors hover:border-primary/50 hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50",
+          className,
+        )}
+      >
+        {busy ? (
+          <span
+            aria-hidden="true"
+            className="size-3.5 shrink-0 rounded-full border-2 border-current border-r-transparent motion-safe:animate-spin"
+          />
+        ) : (
+          <Glyph name="sparkles" className="size-3.5" />
+        )}
+        <span>{idleLabel}</span>
+      </button>
+    );
   };
 
   const scopeBadge = mode === "edit"
@@ -551,7 +738,7 @@ export function SkillEditorModal({
           aria-modal="true"
           aria-label={ariaTitle}
           className={cn(
-            "flex h-full w-full flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-2xl",
+            "flex h-full w-full flex-col overflow-hidden overscroll-contain rounded-2xl border border-border bg-background shadow-2xl",
             expanded ? "max-h-full max-w-none" : "max-h-[900px] max-w-[1120px]",
           )}
         >
@@ -615,6 +802,20 @@ export function SkillEditorModal({
 
           <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:flex-row md:overflow-hidden">
             <main className="min-w-0 p-5 sm:p-6 md:flex-1 md:overflow-y-auto">
+              {aiMessage || aiError ? (
+                <div
+                  role={aiError ? "alert" : "status"}
+                  className={cn(
+                    "mb-4 flex items-start gap-2 rounded-xl border px-3 py-2.5 text-xs leading-5",
+                    aiError
+                      ? "border-destructive/30 bg-destructive/10 text-destructive"
+                      : "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+                  )}
+                >
+                  <Glyph name={aiError ? "alert" : "sparkles"} className="mt-0.5 size-4 shrink-0" />
+                  <span>{aiError ?? aiMessage}</span>
+                </div>
+              ) : null}
               <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_230px]">
                 <div className="min-w-0">
                   <label htmlFor={nameId} className="block">
@@ -626,29 +827,50 @@ export function SkillEditorModal({
                     </span>
                     <span className="mt-1 block text-xs text-muted-foreground">
                       {isNew
-                        ? "Короткое уникальное имя: строчные латинские буквы, цифры, дефис или подчёркивание."
+                        ? "2–60 символов: строчные латинские буквы, цифры и дефис. Например, release-check."
                         : "Имя существующего навыка нельзя изменить, чтобы не сломать ссылки на него."}
                     </span>
                     <input
+                      ref={nameRef}
                       id={nameId}
+                      name="skill-name"
                       aria-label="Имя навыка"
+                      aria-invalid={showNameError || undefined}
+                      aria-describedby={showNameError ? `${nameId}-error` : undefined}
                       value={name}
                       readOnly={!isNew}
+                      disabled={locked}
                       autoFocus={isNew}
+                      autoCapitalize="none"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      spellCheck={false}
                       maxLength={nameMax}
+                      onBlur={() => setTouched((current) => ({ ...current, name: true }))}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          submit();
+                        }
+                      }}
                       onChange={(event) => updateName(event.target.value)}
                       placeholder="release-check"
                       className={cn(
                         FIELD_CLASS,
                         MONO_FIELD_CLASS,
                         "mt-2",
+                        showNameError && "border-destructive/60 focus-visible:border-destructive",
                         !isNew && "cursor-default bg-muted/50 text-muted-foreground focus-visible:border-border focus-visible:ring-0",
                       )}
                     />
                   </label>
-                  {nameLooksUnusual ? (
-                    <p className="mt-1.5 text-xs text-amber-700 dark:text-amber-300">
-                      Обычно имя пишут строчными латинскими буквами, цифрами и дефисом — например, release-check.
+                  {showNameError ? (
+                    <p
+                      id={`${nameId}-error`}
+                      aria-live="polite"
+                      className="mt-1.5 text-xs text-destructive"
+                    >
+                      {nameError}
                     </p>
                   ) : null}
                 </div>
@@ -663,10 +885,12 @@ export function SkillEditorModal({
                       <select
                         aria-label="Область навыка"
                         value={projectId}
-                        disabled={saving}
+                        disabled={locked}
                         onChange={(event) => {
                           setProjectId(event.target.value);
                           setSaveError(null);
+                          setAiError(null);
+                          setAiMessage(null);
                         }}
                         className={cn(FIELD_CLASS, "mt-2 cursor-pointer")}
                       >
@@ -690,61 +914,107 @@ export function SkillEditorModal({
                 </div>
               </div>
 
-              <label htmlFor={descriptionId} className="mt-5 block">
-                <span className="flex items-center justify-between gap-2 text-sm font-medium">
-                  <span>Когда использовать</span>
+              <div className="mt-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label htmlFor={descriptionId} className="text-sm font-medium">Когда использовать</label>
+                    {aiButton("description", "Улучшить", "Улучшить описание с агентом")}
+                  </div>
                   <span className={cn("font-mono text-[11px] tabular-nums", description.length > descriptionMax ? "text-destructive" : description.length > descriptionMax * 0.9 ? "text-amber-600 dark:text-amber-300" : "text-muted-foreground")}>
                     {description.length} / {descriptionMax}
                   </span>
-                </span>
-                <span className="mt-1 block text-xs text-muted-foreground">
-                  Одно-два предложения о ситуации, в которой агент должен вспомнить этот навык. Начните с «Use when…».
-                </span>
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Одно-два предложения до {descriptionMax} символов с триггером «Use when…» или «Используй…»: когда агенту открывать навык.
+                </p>
                 <input
+                  ref={descriptionRef}
                   id={descriptionId}
+                  name="skill-description"
                   aria-label="Когда использовать"
+                  aria-invalid={showDescriptionError || undefined}
+                  aria-describedby={showDescriptionError ? `${descriptionId}-error` : undefined}
                   value={description}
+                  disabled={locked}
                   autoFocus={!isNew}
+                  autoComplete="off"
                   maxLength={descriptionMax}
+                  onBlur={() => setTouched((current) => ({ ...current, description: true }))}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      submit();
+                    }
+                  }}
                   onChange={(event) => updateDescription(event.target.value)}
                   placeholder="Use when preparing a project release."
-                  className={cn(FIELD_CLASS, "mt-2")}
+                  className={cn(
+                    FIELD_CLASS,
+                    "mt-2",
+                    showDescriptionError && "border-destructive/60 focus-visible:border-destructive",
+                  )}
                 />
-              </label>
+                {showDescriptionError ? (
+                  <p
+                    id={`${descriptionId}-error`}
+                    aria-live="polite"
+                    className="mt-1.5 text-xs text-destructive"
+                  >
+                    {descriptionError}
+                  </p>
+                ) : null}
+              </div>
 
               <div className="mt-5">
                 <div className="flex flex-wrap items-end justify-between gap-2">
-                  <div>
+                  <div className="min-w-0">
                     <label htmlFor={bodyId} className="text-sm font-medium">Процедура</label>
                     <p className="mt-1 text-xs text-muted-foreground">
                       Пошаговая инструкция для агента. Поддерживается Markdown: заголовки, списки, команды и блоки кода.
                     </p>
                   </div>
-                  <div className="inline-flex shrink-0 rounded-lg border border-border bg-muted/40 p-0.5">
-                    <button
-                      type="button"
-                      aria-pressed={tab === "edit"}
-                      onClick={() => setTab("edit")}
-                      className={cn(
-                        "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        tab === "edit" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      <Glyph name="edit" className="size-3.5" />
-                      Редактор
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={tab === "preview"}
-                      onClick={() => setTab("preview")}
-                      className={cn(
-                        "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        tab === "preview" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      <Glyph name="eye" className="size-3.5" />
-                      Предпросмотр
-                    </button>
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    {bodyHistory.length > 0 ? (
+                      <button
+                        type="button"
+                        aria-label="Откатить содержимое к версии до ИИ"
+                        title="Вернуть содержимое, которое было до ИИ-обновления"
+                        disabled={locked}
+                        onClick={rollbackBody}
+                        className="inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
+                      >
+                        <Glyph name="undo" className="size-3.5" />
+                        Откатить
+                        {bodyHistory.length > 1 ? <span className="tabular-nums opacity-70">{bodyHistory.length}</span> : null}
+                      </button>
+                    ) : null}
+                    {aiButton("body", "Улучшить", "Улучшить содержимое с агентом")}
+                    <div className="inline-flex shrink-0 rounded-lg border border-border bg-muted/40 p-0.5">
+                      <button
+                        type="button"
+                        aria-pressed={tab === "edit"}
+                        onClick={() => setTab("edit")}
+                        className={cn(
+                          "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          tab === "edit" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        <Glyph name="edit" className="size-3.5" />
+                        Редактор
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={tab === "preview"}
+                        onClick={() => setTab("preview")}
+                        className={cn(
+                          "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          tab === "preview" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        <Glyph name="eye" className="size-3.5" />
+                        Предпросмотр
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -756,9 +1026,10 @@ export function SkillEditorModal({
                           type="button"
                           aria-label="Добавить заголовок"
                           title="Заголовок раздела"
+                          disabled={locked}
                           onMouseDown={(event) => event.preventDefault()}
                           onClick={() => insertMarkdown("## ", "\n", "Заголовок раздела")}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
                         >
                           <Glyph name="heading" className="size-3.5" />
                           H2
@@ -767,9 +1038,10 @@ export function SkillEditorModal({
                           type="button"
                           aria-label="Добавить жирный текст"
                           title="Жирный текст"
+                          disabled={locked}
                           onMouseDown={(event) => event.preventDefault()}
                           onClick={() => insertMarkdown("**", "**", "важно")}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
                         >
                           <Glyph name="bold" className="size-3.5" />
                           Жирный
@@ -778,9 +1050,10 @@ export function SkillEditorModal({
                           type="button"
                           aria-label="Добавить список"
                           title="Маркированный список"
+                          disabled={locked}
                           onMouseDown={(event) => event.preventDefault()}
                           onClick={() => insertMarkdown("- ", "\n", "Пункт списка")}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
                         >
                           <Glyph name="list" className="size-3.5" />
                           Список
@@ -789,9 +1062,10 @@ export function SkillEditorModal({
                           type="button"
                           aria-label="Добавить блок кода"
                           title="Блок кода"
+                          disabled={locked}
                           onMouseDown={(event) => event.preventDefault()}
                           onClick={() => insertMarkdown("\n```\n", "\n```\n", "команда")}
-                          className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
                         >
                           <Glyph name="code" className="size-3.5" />
                           Код
@@ -810,13 +1084,24 @@ export function SkillEditorModal({
                     <textarea
                       ref={bodyRef}
                       id={bodyId}
+                      name="skill-body"
                       aria-label="Процедура навыка"
+                      aria-invalid={showBodyError || undefined}
+                      aria-describedby={showBodyError ? `${bodyId}-error` : `${bodyId}-counter`}
                       value={body}
+                      disabled={locked}
                       maxLength={bodyMax}
                       spellCheck={false}
+                      onBlur={() => setTouched((current) => ({ ...current, body: true }))}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                          event.preventDefault();
+                          submit();
+                        }
+                      }}
                       onChange={(event) => updateBody(event.target.value)}
                       placeholder={"## Порядок действий\n1. Проверьте условие.\n2. Выполните команду `npm test`.\n3. Опишите результат."}
-                      className="block min-h-[320px] w-full resize-y border-0 bg-background px-4 py-3 font-mono text-[13px] leading-6 text-foreground outline-none placeholder:text-muted-foreground/60 focus-visible:ring-0 md:min-h-[380px]"
+                      className="block min-h-[320px] w-full resize-y border-0 bg-background px-4 py-3 font-mono text-base leading-6 text-foreground outline-none placeholder:text-muted-foreground/60 focus-visible:ring-0 disabled:bg-muted/30 sm:text-[13px] md:min-h-[380px]"
                     />
                   </div>
                   {tab === "preview" ? (
@@ -835,20 +1120,52 @@ export function SkillEditorModal({
                 </div>
 
                 <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                  <span>
+                  <span id={`${bodyId}-counter`}>
                     {linesCount} строк · {body.length} / {bodyMax} символов
                   </span>
-                  <span className={bodyChars >= 40 ? "text-emerald-700 dark:text-emerald-300" : "text-amber-700 dark:text-amber-300"}>
-                    {bodyChars >= 40
-                      ? "Процедура достаточно подробная"
-                      : `Ещё ${Math.max(0, 40 - bodyChars)} симв. до рекомендуемого минимума`}
+                  <span className={bodyError ? "text-destructive" : "text-emerald-700 dark:text-emerald-300"}>
+                    {bodyChars < SKILL_EDITOR_LIMITS.bodyMin
+                      ? `Ещё ${Math.max(0, SKILL_EDITOR_LIMITS.bodyMin - bodyChars)} симв. до минимума`
+                      : combinedChars > SKILL_EDITOR_LIMITS.totalMax
+                        ? "Превышен общий лимит описания и процедуры"
+                        : "Процедура достаточно подробная"}
                   </span>
                 </div>
+                {showBodyError ? (
+                  <p
+                    id={`${bodyId}-error`}
+                    aria-live="polite"
+                    className="mt-1.5 text-xs text-destructive"
+                  >
+                    {bodyError}
+                  </p>
+                ) : null}
               </div>
             </main>
 
             <aside className="shrink-0 border-t border-border bg-muted/20 p-5 md:w-[300px] md:overflow-y-auto md:border-l md:border-t-0">
               <div className="space-y-4">
+                {onAiUpdate ? (
+                  <section className="rounded-xl border border-primary/20 bg-primary/5 p-3.5">
+                    <h3 className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                      <Glyph name="sparkles" className="size-3.5 text-primary" />
+                      ИИ-помощник
+                    </h3>
+                    <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
+                      Использует модель из настроек «Режимы диалога». Результат не сохраняется автоматически — проверьте и нажмите «Сохранить».
+                    </p>
+                    {aiButton(
+                      "skill",
+                      "Улучшить навык целиком",
+                      "Улучшить весь навык с агентом",
+                      "mt-2.5 w-full",
+                    )}
+                    <p className="mt-2 text-[11px] leading-4 text-muted-foreground">
+                      Отдельные поля можно обновить кнопками с иконкой магии рядом с описанием и содержимым.
+                    </p>
+                  </section>
+                ) : null}
+
                 {!isNew && meta ? (
                   <section className="rounded-xl border border-border bg-background p-3.5">
                     <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
@@ -890,8 +1207,9 @@ export function SkillEditorModal({
                         <button
                           key={template.id}
                           type="button"
+                          disabled={locked}
                           onClick={() => applyTemplate(template)}
-                          className="group w-full cursor-pointer rounded-lg border border-border bg-background px-2.5 py-2 text-left transition-colors hover:border-primary/40 hover:bg-primary/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          className="group w-full cursor-pointer rounded-lg border border-border bg-background px-2.5 py-2 text-left transition-colors hover:border-primary/40 hover:bg-primary/5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
                         >
                           <span className="block text-xs font-medium text-foreground group-hover:text-primary">
                             {template.title}
@@ -997,7 +1315,12 @@ export function SkillEditorModal({
             ) : null}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0 text-[11px] text-muted-foreground">
-                {dirty ? (
+                {aiBusy ? (
+                  <span className="inline-flex items-center gap-1.5 text-primary">
+                    <Glyph name="sparkles" className="size-3.5 motion-safe:animate-pulse" />
+                    Агент обновляет навык…
+                  </span>
+                ) : dirty ? (
                   <span className="inline-flex items-center gap-1.5 text-amber-700 dark:text-amber-300">
                     <span className="size-1.5 rounded-full bg-amber-500" aria-hidden="true" />
                     Есть несохранённые изменения
@@ -1018,12 +1341,20 @@ export function SkillEditorModal({
                 <button
                   type="button"
                   disabled={!canSave}
+                  aria-busy={saving || undefined}
                   onClick={submit}
                   title={`Сохранить (${shortcutModifier}+S)`}
                   className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-primary px-3.5 py-1.5 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
                 >
-                  <Glyph name="save" className="size-4" />
-                  {saving ? "Сохранение…" : "Сохранить"}
+                  {saving ? (
+                    <span
+                      aria-hidden="true"
+                      className="size-4 shrink-0 rounded-full border-2 border-current border-r-transparent motion-safe:animate-spin"
+                    />
+                  ) : (
+                    <Glyph name="save" className="size-4" />
+                  )}
+                  Сохранить
                 </button>
               </div>
             </div>

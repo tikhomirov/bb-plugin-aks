@@ -29,6 +29,7 @@ export interface KnowledgeRequest {
     | "get"
     | "forget"
     | "memory_update"
+    | "memory_delete"
     | "history"
     | "tdd_status"
     | "task_done"

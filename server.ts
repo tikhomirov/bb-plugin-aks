@@ -41,6 +41,7 @@ import {
   type WorkerRole,
 } from "./lib/role-policy";
 import { renderMissingInstructionBlocks } from "./lib/instruction-blocks";
+import { parseSkillsShSearchOutput, skillsShSearchUrl, type SkillsShSearchItem } from "./lib/skills-sh";
 
 export { WORKER_ROLES, parseThreadMetadata, resolveCanonicalTaskId };
 export type { AksMode, WorkerRole };
@@ -846,6 +847,14 @@ export const rpcContract = defineRpcContract({
       }).optional(),
     }),
   },
+  memory_delete: {
+    input: z.object({
+      id: z.number().int().positive(),
+      expectedRevision: z.number().int().positive(),
+      projectId: z.string().trim().min(1).max(512),
+    }).strict(),
+    output: z.object({ ok: z.boolean(), message: z.string() }),
+  },
   skills_sync: {
     input: z.object({ dryRun: z.boolean().optional(), offline: z.boolean().optional(), update: z.boolean().optional() }).strict(),
     output: z.object({
@@ -893,11 +902,31 @@ export const rpcContract = defineRpcContract({
   },
   skills_draft: {
     input: z.object({
-      name: z.string().trim().min(1).max(80),
+      name: z.string().trim().min(2).max(60),
       description: z.string().trim().min(1).max(180),
       body: z.string().trim().min(40).max(8000),
     }).strict(),
     output: z.object({ ok: z.boolean(), message: z.string() }),
+  },
+  skills_ai_update: {
+    input: z.object({
+      target: z.enum(["skill", "description", "body"]),
+      name: z.string().trim().max(200).optional(),
+      description: z.string().trim().max(2000).optional(),
+      body: z.string().trim().max(20000).optional(),
+      skillScope: z.enum(["global", "project"]).optional(),
+      projectId: z.string().trim().min(1).max(512).optional(),
+      threadId: z.string().trim().min(1).max(512).optional(),
+    }).strict(),
+    output: z.object({
+      ok: z.boolean(),
+      message: z.string(),
+      target: z.enum(["skill", "description", "body"]),
+      description: z.string().optional(),
+      body: z.string().optional(),
+      providerId: z.string().nullable().optional(),
+      model: z.string().nullable().optional(),
+    }),
   },
   skills_get: {
     input: z.object({
@@ -926,9 +955,9 @@ export const rpcContract = defineRpcContract({
   project_skills_draft: {
     input: z.object({
       projectId: z.string().trim().min(1).max(512),
-      name: z.string().trim().min(1).max(200),
-      description: z.string().trim().min(1).max(1000),
-      body: z.string().trim().min(1).max(20000),
+      name: z.string().trim().min(2).max(60),
+      description: z.string().trim().min(1).max(180),
+      body: z.string().trim().min(40).max(8000),
     }).strict(),
     output: z.object({ ok: z.boolean(), message: z.string() }),
   },
@@ -939,6 +968,16 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       ok: z.boolean(),
       message: z.string(),
+      query: z.string().optional(),
+      searchUrl: z.string().optional(),
+      items: z.array(z.object({
+        package: z.string(),
+        name: z.string(),
+        repository: z.string(),
+        installs: z.string(),
+        url: z.string(),
+        installCommand: z.string(),
+      })).optional(),
       result: z.unknown().optional(),
     }),
   },
@@ -3727,6 +3766,269 @@ export default async function plugin(bb: BbPluginApi) {
     return bounded(lines.join("\n"));
   }
 
+  type SkillAiTarget = "skill" | "description" | "body";
+
+  function stripOuterCodeFence(value: string): string {
+    const trimmed = value.trim();
+    const match = trimmed.match(/^```[a-zA-Z0-9_-]*\r?\n([\s\S]*?)\r?\n```$/);
+    return match ? (match[1] ?? "").trim() : trimmed;
+  }
+
+  function normalizeSkillAiMarkers(value: string): string {
+    return value.replace(/<<<\s*aks_([a-z]+)\s*>>>/gi, (_match, name: string) => `<<<AKS_${name.toUpperCase()}>>>`);
+  }
+
+  function markerValue(value: string, marker: string): string | null {
+    const start = value.indexOf(marker);
+    if (start < 0) return null;
+    const rest = value.slice(start + marker.length);
+    const end = rest.search(/<<<AKS_(?:DESCRIPTION|BODY|END)>>>/);
+    return (end >= 0 ? rest.slice(0, end) : rest).trim();
+  }
+
+  function parseSkillAiOutput(
+    raw: string,
+    target: SkillAiTarget,
+    limits: { descriptionMax: number; bodyMax: number },
+  ): { description?: string; body?: string } {
+    const normalized = normalizeSkillAiMarkers(raw.trim());
+    let description = target === "description" || target === "skill"
+      ? markerValue(normalized, "<<<AKS_DESCRIPTION>>>")
+      : null;
+    let body = target === "body" || target === "skill"
+      ? markerValue(normalized, "<<<AKS_BODY>>>")
+      : null;
+
+    if (target === "description" && description === null) {
+      description = stripOuterCodeFence(normalized);
+    }
+    if (target === "body" && body === null) {
+      body = stripOuterCodeFence(normalized);
+    }
+    if (target === "skill" && (!description || !body)) {
+      try {
+        const start = normalized.indexOf("{");
+        const end = normalized.lastIndexOf("}");
+        if (start >= 0 && end > start) {
+          const parsed = asRecord(JSON.parse(normalized.slice(start, end + 1)));
+          if (!description && typeof parsed.description === "string") description = parsed.description.trim();
+          if (!body && typeof parsed.body === "string") body = parsed.body.trim();
+        }
+      } catch { /* fall through to the format error */ }
+    }
+    if ((target === "skill" && (!description || !body))
+      || (target === "description" && !description)
+      || (target === "body" && !body)) {
+      throw new Error(
+        "Агент вернул ответ в неожиданном формате: не найдены маркеры <<<AKS_DESCRIPTION>>> и <<<AKS_BODY>>>. Попробуйте ещё раз.",
+      );
+    }
+    const result: { description?: string; body?: string } = {};
+    if (description) {
+      const cleaned = stripOuterCodeFence(description).replace(/^(["'«»])([\s\S]*)\1$/, "$2").trim();
+      if (!cleaned) throw new Error("Агент вернул пустое описание навыка. Попробуйте ещё раз.");
+      if (cleaned.length > limits.descriptionMax) {
+        throw new Error(`Агент вернул описание длиннее ${limits.descriptionMax} символов. Попробуйте ещё раз.`);
+      }
+      if (!/Use (?:when|before|after|for|to)\b|Используй/i.test(cleaned)) {
+        throw new Error("Агент вернул описание без триггера «Use when…» или «Используй…». Попробуйте ещё раз.");
+      }
+      result.description = cleaned;
+    }
+    if (body) {
+      const cleaned = stripOuterCodeFence(body);
+      if (cleaned.length < 40) {
+        throw new Error("Агент вернул слишком короткую процедуру навыка (нужно не меньше 40 символов). Попробуйте ещё раз.");
+      }
+      if (cleaned.length > limits.bodyMax) {
+        throw new Error(`Агент вернул процедуру длиннее допустимых ${limits.bodyMax} символов. Попробуйте ещё раз.`);
+      }
+      result.body = cleaned;
+    }
+    const combined = (result.description?.length ?? 0) + (result.body?.length ?? 0);
+    if (combined > 8000) {
+      throw new Error("Агент вернул описание и процедуру длиннее общего лимита 8000 символов. Попробуйте ещё раз.");
+    }
+    return result;
+  }
+
+  function buildSkillAiPrompt(
+    input: {
+      target: SkillAiTarget;
+      name?: string;
+      description?: string;
+      body?: string;
+      skillScope?: "global" | "project";
+    },
+    limits: { descriptionMax: number; bodyMax: number },
+  ): string {
+    const current = [
+      `Slug навыка: ${input.name?.trim() || "(не указан)"}`,
+      `Область: ${input.skillScope === "project" ? "проектный" : "глобальный"} навык`,
+      `Текущее описание:\n"""\n${input.description?.trim() || ""}\n"""`,
+      `Текущая процедура (Markdown):\n"""\n${input.body?.trim() || ""}\n"""`,
+    ].join("\n\n");
+    const task = input.target === "description"
+      ? "Обнови только поле «Когда использовать» (description): одно-два точных предложения-триггера, объясняющих, когда агенту открывать навык. Сохрани язык оригинала."
+      : input.target === "body"
+        ? "Обнови только процедуру навыка (Markdown): сделай шаги конкретными, проверяемыми и практичными, сохрани полезные детали и язык оригинала."
+        : "Обнови навык целиком: согласуй описание «Когда использовать» и процедуру между собой, сохрани смысл и язык оригинала, сделай шаги конкретными и проверяемыми.";
+    const format = input.target === "description"
+      ? "Верни строго:\n<<<AKS_DESCRIPTION>>>\nитоговое описание\n<<<AKS_END>>>"
+      : input.target === "body"
+        ? "Верни строго:\n<<<AKS_BODY>>>\nитоговая процедура в Markdown\n<<<AKS_END>>>"
+        : "Верни строго:\n<<<AKS_DESCRIPTION>>>\nитоговое описание\n<<<AKS_BODY>>>\nитоговая процедура в Markdown\n<<<AKS_END>>>";
+    return [
+      "Ты — аккуратный редактор навыков AKS для AI-агентов.",
+      task,
+      "Не вызывай инструменты, не читай и не изменяй файлы, не запускай команды: это чисто текстовая редакция. Не выдумывай факты о проекте и не добавляй YAML frontmatter.",
+      `Ограничения: описание не длиннее ${limits.descriptionMax} символов и обязательно с триггером «Use when…» или «Используй…»; процедура не короче 40 и не длиннее ${limits.bodyMax} символов; описание и процедура вместе не длиннее 8000 символов.`,
+      current,
+      format,
+      "Верни только итоговый результат в указанном формате, без пояснений вокруг.",
+    ].join("\n\n");
+  }
+
+  async function generateSkillAiUpdate(
+    input: {
+      target: SkillAiTarget;
+      name?: string;
+      description?: string;
+      body?: string;
+      skillScope?: "global" | "project";
+      projectId?: string;
+      threadId?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<{
+    ok: boolean;
+    message: string;
+    target: SkillAiTarget;
+    description?: string;
+    body?: string;
+    providerId?: string | null;
+    model?: string | null;
+  }> {
+    let projectId = input.projectId?.trim() || undefined;
+    let environment: Record<string, unknown> = { type: "project-default" };
+    if (input.threadId) {
+      try {
+        const thread = asRecord(await bb.sdk.threads.get({
+          threadId: input.threadId,
+          ...(signal ? { signal } : {}),
+        }) as unknown);
+        if (!projectId && typeof thread.projectId === "string" && thread.projectId.trim()) {
+          projectId = thread.projectId.trim();
+        }
+        const environmentId = typeof thread.environmentId === "string" ? thread.environmentId.trim() : "";
+        if (environmentId) environment = { type: "reuse", environmentId };
+      } catch { /* project and environment fall back to the explicit target */ }
+    }
+    if (!projectId) {
+      try {
+        const listed = await bb.sdk.projects.list() as unknown;
+        const first = Array.isArray(listed) && listed.length ? asRecord(listed[0]) : {};
+        if (typeof first.id === "string" && first.id.trim()) projectId = first.id.trim();
+      } catch { /* explicit error below */ }
+    }
+    if (!projectId) {
+      throw new Error("Не удалось определить проект BB для ИИ-обновления навыка.");
+    }
+    const defaults = await modeExecutionDefaults(input.skillScope === "project" ? projectId : undefined);
+    let execution: WorkerExecution | null = defaults.worker ?? null;
+    if ((!execution?.providerId || !execution?.model) && input.threadId) {
+      const current = await currentExecutionFor(input.threadId);
+      if (current?.providerId && current.model) execution = current;
+    }
+    const limits = { descriptionMax: 180, bodyMax: 8000 };
+    const prompt = buildSkillAiPrompt(input, limits);
+    const spawnArgs: Record<string, unknown> = {
+      projectId,
+      environment,
+      title: `AKS · ИИ-обновление навыка${input.name?.trim() ? ` ${input.name.trim()}` : ""}`,
+      visibility: "hidden",
+      prompt,
+      pluginMetadata: { aksMode: "off", aksAiHelper: true },
+      ...(input.threadId ? { parentThreadId: input.threadId, parentNotifications: "off" } : {}),
+    };
+    if (execution?.providerId) spawnArgs.providerId = execution.providerId;
+    if (execution?.model) spawnArgs.model = execution.model;
+    if (execution?.reasoningLevel) spawnArgs.reasoningLevel = execution.reasoningLevel;
+    if (execution?.serviceTier) spawnArgs.serviceTier = execution.serviceTier;
+
+    let helperThreadId = "";
+    try {
+      const spawned = asRecord(await bb.sdk.threads.spawn(spawnArgs as never));
+      helperThreadId = typeof spawned.id === "string"
+        ? spawned.id
+        : typeof spawned.threadId === "string"
+          ? spawned.threadId
+          : "";
+      if (!helperThreadId) throw new Error("BB не вернул идентификатор служебного диалога агента.");
+      try {
+        await bb.sdk.threads.wait({
+          threadId: helperThreadId,
+          status: "idle",
+          timeoutMs: 120_000,
+          ...(signal ? { signal } : {}),
+        } as never);
+      } catch (error) {
+        try {
+          const thread = asRecord(await bb.sdk.threads.get({ threadId: helperThreadId }) as unknown);
+          if (thread.status === "error") {
+            throw new Error("Агент завершил обновление навыка с ошибкой. Попробуйте ещё раз или проверьте настройки модели.");
+          }
+        } catch (inner) {
+          if (inner instanceof Error && inner.message.includes("Агент завершил")) throw inner;
+        }
+        throw new Error(`Агент не успел завершить обновление навыка: ${messageOf(error)}`);
+      }
+      const rawOutput = await bb.sdk.threads.output({ threadId: helperThreadId } as never) as unknown;
+      const output = typeof rawOutput === "string"
+        ? rawOutput
+        : (() => {
+          const record = asRecord(rawOutput);
+          return typeof record.output === "string"
+            ? record.output
+            : typeof record.text === "string"
+              ? record.text
+              : "";
+        })();
+      if (!output.trim()) throw new Error("Агент вернул пустой ответ.");
+      const parsed = parseSkillAiOutput(output, input.target, limits);
+      const modelLabel = execution?.providerId && execution?.model
+        ? ` (${execution.providerId} / ${execution.model})`
+        : "";
+      const verb = input.target === "description"
+        ? "Описание обновлено агентом"
+        : input.target === "body"
+          ? "Содержимое обновлено агентом"
+          : "Навык обновлён агентом";
+      return {
+        ok: true,
+        message: `${verb}${modelLabel}. Изменения не сохранены — проверьте и нажмите «Сохранить».`,
+        target: input.target,
+        ...(parsed.description !== undefined ? { description: parsed.description } : {}),
+        ...(parsed.body !== undefined ? { body: parsed.body } : {}),
+        ...(execution?.providerId ? { providerId: execution.providerId } : {}),
+        ...(execution?.model ? { model: execution.model } : {}),
+      };
+    } finally {
+      if (helperThreadId) {
+        try {
+          const threads = bb.sdk.threads as unknown as {
+            delete?: (args: { threadId: string }) => Promise<unknown>;
+          };
+          if (typeof threads.delete === "function") {
+            await threads.delete.call(bb.sdk.threads, { threadId: helperThreadId });
+          }
+        } catch (error) {
+          bb.log.warn(`AKS AI helper cleanup failed: ${messageOf(error)}`);
+        }
+      }
+    }
+  }
+
   bb.rpc.register(rpcContract, {
     activation_status: async () => publicStatus(await ensureActivation()),
     activation_refresh: async () => publicStatus(await ensureActivation({ force: true })),
@@ -3890,6 +4192,21 @@ export default async function plugin(bb: BbPluginApi) {
         return { ok: false, message: messageOf(error) };
       }
     },
+    memory_delete: async (input, context) => {
+      try {
+        await knowledge(
+          {
+            operation: "memory_delete",
+            input: { id: input.id, expectedRevision: input.expectedRevision },
+          },
+          { projectId: input.projectId, signal: context?.experimental_signal },
+        );
+        safeRealtimePublish("dashboard-changed", { at: Date.now() });
+        return { ok: true, message: "Запись памяти удалена" };
+      } catch (error) {
+        return { ok: false, message: messageOf(error) };
+      }
+    },
     skills_sync: async (input, context) => {
       try {
         const report = await globalKnowledge(
@@ -3954,6 +4271,13 @@ export default async function plugin(bb: BbPluginApi) {
         };
       } catch (error) {
         return { ok: false, message: messageOf(error) };
+      }
+    },
+    skills_ai_update: async (input, context) => {
+      try {
+        return await generateSkillAiUpdate(input, context?.experimental_signal);
+      } catch (error) {
+        return { ok: false, message: messageOf(error), target: input.target };
       }
     },
     skills_get: async (input, context) => {
@@ -4021,28 +4345,50 @@ export default async function plugin(bb: BbPluginApi) {
       }
     },
     skills_search_online: async (input, context) => {
+      const query = input.query.trim();
+      const searchUrl = skillsShSearchUrl(query);
       try {
         const result = await globalKnowledge(
-          { operation: "skills_search", input: { query: input.query, online: true } },
+          { operation: "skills_search", input: { query, online: true } },
           context?.experimental_signal,
         ) as {
           local?: unknown[];
-          online?: { output?: string; error?: string } | null;
+          online?: { output?: string; error?: string; skipped?: boolean; reason?: string } | null;
         } | null;
         const online = result?.online ?? null;
         if (online?.error) {
-          return { ok: false, message: online.error, result };
+          return {
+            ok: false,
+            message: `Не удалось выполнить поиск на skills.sh: ${online.error}`,
+            query,
+            searchUrl,
+            items: [],
+            result,
+          };
         }
-        const hasOutput = typeof online?.output === "string" && online.output.trim().length > 0;
+        const output = typeof online?.output === "string" ? online.output : "";
+        const items: SkillsShSearchItem[] = parseSkillsShSearchOutput(output);
+        const message = items.length > 0
+          ? `Найдено на skills.sh: ${items.length}${online?.skipped ? ` (${online.reason ?? "поиск пропущен"})` : ""}`
+          : online?.skipped
+            ? `Поиск на skills.sh пропущен: ${online.reason ?? "offline"}`
+            : "На skills.sh ничего не найдено";
         return {
           ok: true,
-          message: hasOutput
-            ? "Предложения skills.sh (установка не выполняется автоматически)"
-            : "На skills.sh ничего не найдено",
+          message,
+          query,
+          searchUrl,
+          items,
           result,
         };
       } catch (error) {
-        return { ok: false, message: messageOf(error) };
+        return {
+          ok: false,
+          message: `Не удалось выполнить поиск на skills.sh: ${messageOf(error)}`,
+          query,
+          searchUrl,
+          items: [],
+        };
       }
     },
     aks_thread_state: async (input, context) => buildThreadState(input.threadId, context?.experimental_signal),
@@ -6285,7 +6631,11 @@ export default async function plugin(bb: BbPluginApi) {
 
   // --- Dynamic per-thread tools and instructions by AKS mode/role. ---
   bb.agents.configure((context) => {
-    const state = parseThreadMetadata((context.pluginMetadata ?? {}) as Record<string, unknown>);
+    const rawMetadata = (context.pluginMetadata ?? {}) as Record<string, unknown>;
+    if (rawMetadata.aksAiHelper === true) {
+      return { tools: [], skills: [] };
+    }
+    const state = parseThreadMetadata(rawMetadata);
     let dataDir: string | null = null;
     try {
       dataDir = bb.server.experimental_dataDir || null;

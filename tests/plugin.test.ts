@@ -5014,5 +5014,157 @@ describe("AKS memory editing from UI", () => {
       body: "Обновлённое содержание записи.",
       revision: 2,
     });
+    const deleted = await ctx.harness.behavior.callRpc("memory_delete", {
+      id: memory.id,
+      expectedRevision: 2,
+      projectId: "proj_edit",
+    }) as Record<string, any>;
+    expect(deleted).toEqual({ ok: true, message: "Запись памяти удалена" });
+    const staleDelete = await ctx.harness.behavior.callRpc("memory_delete", {
+      id: memory.id,
+      expectedRevision: 2,
+      projectId: "proj_edit",
+    }) as Record<string, any>;
+    expect(staleDelete.ok).toBe(false);
+    expect(staleDelete.message).toMatch(/revision/i);
+    const afterDelete = await ctx.harness.behavior.callRpc("dashboard", null) as Record<string, any>;
+    expect(afterDelete.memories.find((item: { id: number }) => item.id === memory.id)).toMatchObject({
+      status: "archived",
+      revision: 3,
+    });
+  });
+});
+
+describe("AKS skill AI updates", () => {
+  it("generates description and body through a hidden agent using dialog mode defaults without saving", async () => {
+    let spawnArgs: Record<string, any> | null = null;
+    let prompt = "";
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_ai", name: "AI Project", sources: [{ path: "/tmp/ai" }] }],
+      threadProjectId: "proj_ai",
+      threadEnvironmentId: "env_ai",
+      environmentPaths: { env_ai: "/tmp/ai" },
+      threads: {
+        spawn: (args: any) => {
+          spawnArgs = args;
+          prompt = String(args.prompt ?? "");
+          return { id: "thr_ai_helper", status: "running", title: args.title };
+        },
+        output: () => ({
+          output: [
+            "<<<AKS_DESCRIPTION>>>",
+            "Use when checking release readiness with the AI helper.",
+            "<<<AKS_BODY>>>",
+            "## Порядок действий",
+            "1. Проверьте список изменений.",
+            "2. Запустите тесты и зафиксируйте результат.",
+            "<<<AKS_END>>>",
+          ].join("\n"),
+        }),
+      },
+    });
+    await ctx.harness.behavior.callRpc("aks_mode_defaults_update", {
+      defaults: { worker: { providerId: "claude", model: "sonnet-ai", reasoningLevel: "high" } },
+    });
+    const result = await ctx.harness.behavior.callRpc("skills_ai_update", {
+      target: "skill",
+      name: "release-check",
+      description: "Use when checking release.",
+      body: "1. Старый шаг.",
+      projectId: "proj_ai",
+      threadId: "thr_parent",
+    }) as Record<string, any>;
+    expect(result).toMatchObject({
+      ok: true,
+      target: "skill",
+      description: "Use when checking release readiness with the AI helper.",
+      body: expect.stringContaining("## Порядок действий"),
+      providerId: "claude",
+      model: "sonnet-ai",
+    });
+    expect(spawnArgs).toMatchObject({
+      projectId: "proj_ai",
+      providerId: "claude",
+      model: "sonnet-ai",
+      reasoningLevel: "high",
+      visibility: "hidden",
+      environment: { type: "reuse", environmentId: "env_ai" },
+    });
+    expect(prompt).toContain("release-check");
+    expect(prompt).toContain("1. Старый шаг.");
+    expect(prompt).toContain("<<<AKS_BODY>>>");
+    expect(ctx.hostCalls.some((call) => (
+      (call.input as { request?: { operation?: string } } | null)?.request?.operation === "skills_draft"
+    ))).toBe(false);
+  });
+
+  it("updates only the requested body and reports malformed agent output", async () => {
+    let reply = "<<<AKS_BODY>>>\n## Только содержимое\n1. Обновите шаг и проверьте результат.\n<<<AKS_END>>>";
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_ai", name: "AI Project", sources: [{ path: "/tmp/ai" }] }],
+      threads: {
+        spawn: (args: any) => ({ id: "thr_ai_body", status: "running", title: args.title }),
+        output: () => ({ output: reply }),
+      },
+    });
+    const result = await ctx.harness.behavior.callRpc("skills_ai_update", {
+      target: "body",
+      name: "release-check",
+      description: "Use when checking release.",
+      body: "Старое содержимое",
+      projectId: "proj_ai",
+    }) as Record<string, any>;
+    expect(result).toMatchObject({
+      ok: true,
+      target: "body",
+      body: "## Только содержимое\n1. Обновите шаг и проверьте результат.",
+    });
+    expect(result.description).toBeUndefined();
+
+    reply = "Ответ без нужных маркеров";
+    const malformed = await ctx.harness.behavior.callRpc("skills_ai_update", {
+      target: "skill",
+      name: "release-check",
+      description: "Use when checking release.",
+      body: "Старое содержимое",
+      projectId: "proj_ai",
+    }) as Record<string, any>;
+    expect(malformed.ok).toBe(false);
+    expect(malformed.message).toMatch(/формат|маркер|описание/i);
+  });
+
+  it("enforces the 180-char description and 40..8000 body limits for project skills", async () => {
+    let reply = `<<<AKS_DESCRIPTION>>>\n${"a".repeat(181)}\n<<<AKS_END>>>`;
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_ai", name: "AI Project", sources: [{ path: "/tmp/ai" }] }],
+      threads: {
+        spawn: (args: any) => ({ id: "thr_ai_limit", status: "running", title: args.title }),
+        output: () => ({ output: reply }),
+      },
+    });
+    const baseInput = {
+      target: "description",
+      name: "project-check",
+      description: "Use when checking a project skill.",
+      body: "1. Run the checks.\n2. Review the result and record it for the project.",
+      skillScope: "project",
+      projectId: "proj_ai",
+    };
+    const tooLongDescription = await ctx.harness.behavior.callRpc("skills_ai_update", baseInput) as Record<string, any>;
+    expect(tooLongDescription.ok).toBe(false);
+    expect(tooLongDescription.message).toMatch(/180/);
+
+    reply = "<<<AKS_DESCRIPTION>>>\nОписание без триггера\n<<<AKS_END>>>";
+    const missingTrigger = await ctx.harness.behavior.callRpc("skills_ai_update", baseInput) as Record<string, any>;
+    expect(missingTrigger.ok).toBe(false);
+    expect(missingTrigger.message).toMatch(/триггер/i);
+
+    reply = `<<<AKS_BODY>>>\n${"a".repeat(8001)}\n<<<AKS_END>>>`;
+    const tooLongBody = await ctx.harness.behavior.callRpc("skills_ai_update", {
+      ...baseInput,
+      target: "body",
+    }) as Record<string, any>;
+    expect(tooLongBody.ok).toBe(false);
+    expect(tooLongBody.message).toMatch(/8000/);
   });
 });

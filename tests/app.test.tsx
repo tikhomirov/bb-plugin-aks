@@ -1859,6 +1859,85 @@ describe("AKS Memory page", () => {
     }
   });
 
+  it("deletes memory from the details modal", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const remove = vi.fn(async () => ({ ok: true, message: "Запись памяти удалена" }));
+    const data = dashboard({
+      memories: [{
+        ...base.memories[0]!,
+        id: 2,
+        title: "Proposed rule",
+        body: "Proposed rule body",
+        status: "proposed",
+        type: "rule",
+        revision: 1,
+      }],
+    });
+    const slot = renderSlot(loaded.navPanels[0]!, { subPath: "", experimental_search: "?tab=memory" }, {
+      rpc: { dashboard: () => data, memory_delete: remove },
+      context: { projectId: null, threadId: null },
+      realtimeConnectionState: "connected",
+    });
+    try {
+      await slot.findByText("m_2 · Proposed rule");
+      fireEvent.click(slot.getByText("m_2 · Proposed rule"));
+      const dialog = await slot.findByRole("dialog", { name: "m_2" });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Удалить" }));
+      await vi.waitFor(() => expect(remove).toHaveBeenCalledWith({
+        id: 2,
+        expectedRevision: 1,
+        projectId: "proj_demo",
+      }));
+      await vi.waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("opens a compose dialog with the memory tidy prompt without running it", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const data = dashboard();
+    const overview = renderSlot(loaded.navPanels[0]!, { subPath: "", experimental_search: "?tab=overview" }, {
+      rpc: { dashboard: () => data },
+      context: { projectId: "proj_demo", threadId: null },
+      realtimeConnectionState: "connected",
+    });
+    try {
+      fireEvent.click(await overview.findByRole("button", { name: /Навести порядок агентом/ }));
+      expect(overview.navigateCalls).toContainEqual({
+        method: "toCompose",
+        options: expect.objectContaining({
+          projectId: "proj_demo",
+          initialPrompt: expect.stringContaining("ревизию памяти AKS"),
+          experimental_replacePrompt: true,
+          focusPrompt: true,
+        }),
+      });
+    } finally {
+      overview.lifecycle.unmount();
+    }
+    const memory = renderSlot(loaded.navPanels[0]!, { subPath: "", experimental_search: "?tab=memory" }, {
+      rpc: { dashboard: () => data },
+      context: { projectId: "proj_demo", threadId: null },
+      realtimeConnectionState: "connected",
+    });
+    try {
+      await memory.findByText("m_1 · Demo memory");
+      fireEvent.click(memory.getByRole("button", { name: /Навести порядок агентом/ }));
+      expect(memory.navigateCalls).toContainEqual({
+        method: "toCompose",
+        options: expect.objectContaining({
+          projectId: "proj_demo",
+          initialPrompt: expect.stringContaining("bb aks forget"),
+          focusPrompt: true,
+        }),
+      });
+    } finally {
+      memory.lifecycle.unmount();
+    }
+  });
+
   it("manages skills router, project sync, publishing and editing", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const base = dashboard();
@@ -1889,7 +1968,20 @@ describe("AKS Memory page", () => {
       content: "---\nname: global-check\n---\n1. Run tests",
     }));
     const saveDraft = vi.fn(async () => ({ ok: true, message: "Черновик сохранён" }));
-    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    const searchOnline = vi.fn(async ({ query }: { query: string }) => ({
+      ok: true,
+      message: "Найдено на skills.sh: 1",
+      query,
+      searchUrl: `https://skills.sh/?q=${encodeURIComponent(query)}`,
+      items: [{
+        package: "acme/skills@global-check",
+        name: "global-check",
+        repository: "acme/skills",
+        installs: "1.2K",
+        url: "https://skills.sh/acme/skills/global-check",
+        installCommand: "npx skills add acme/skills@global-check",
+      }],
+    }));
     const slot = renderSlot(loaded.navPanels[0]!, { subPath: "", experimental_search: "?tab=skills" }, {
       rpc: {
         dashboard: () => data,
@@ -1899,6 +1991,7 @@ describe("AKS Memory page", () => {
         project_skills_sync: syncProject,
         skills_get: getSkill,
         skills_draft: saveDraft,
+        skills_search_online: searchOnline,
       },
       context: { projectId: null, threadId: null },
       realtimeConnectionState: "connected",
@@ -1931,21 +2024,30 @@ describe("AKS Memory page", () => {
 
       fireEvent.change(slot.getByRole("searchbox", { name: "Поиск" }), { target: { value: "global-check" } });
       fireEvent.click(slot.getByRole("button", { name: "Искать на skills.sh" }));
-      expect(openSpy).toHaveBeenCalledWith("https://skills.sh/?q=global-check", "_blank", "noopener");
+      await vi.waitFor(() => expect(searchOnline).toHaveBeenCalledWith({ query: "global-check" }));
+      const searchDialog = await slot.findByRole("dialog", { name: "Поиск на skills.sh" });
+      await within(searchDialog).findByText("acme/skills@global-check");
+      expect(within(searchDialog).getByText("1.2K установок")).toBeTruthy();
+      const siteLink = within(searchDialog).getByRole("link", { name: /Открыть на skills.sh/ });
+      expect(siteLink.getAttribute("href")).toBe("https://skills.sh/?q=global-check");
+      expect(siteLink.getAttribute("target")).toBe("_blank");
+      expect(siteLink.getAttribute("rel")).toContain("noopener");
+      fireEvent.click(within(searchDialog).getByRole("button", { name: "Закрыть" }));
+      await vi.waitFor(() => expect(slot.queryByRole("dialog", { name: "Поиск на skills.sh" })).toBeNull());
       const editButton = slot.getAllByRole("button", { name: "Изменить" })[0] as HTMLButtonElement;
       await vi.waitFor(() => expect(editButton.disabled).toBe(false));
       fireEvent.click(editButton);
       await vi.waitFor(() => expect(getSkill).toHaveBeenCalledWith({ name: "global-check", includeDraft: true }));
       const dialog = await slot.findByRole("dialog", { name: /Редактор Skills/ });
-      fireEvent.change(within(dialog).getByLabelText("Процедура навыка"), { target: { value: "1. Run tests\n2. Ship" } });
+      const body = within(dialog).getByLabelText("Процедура навыка");
+      fireEvent.change(body, { target: { value: "1. Run tests\n2. Ship the release after the full test suite passes." } });
       fireEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
       await vi.waitFor(() => expect(saveDraft).toHaveBeenCalledWith({
         name: "global-check",
         description: "Use when checking changes.",
-        body: "1. Run tests\n2. Ship",
+        body: "1. Run tests\n2. Ship the release after the full test suite passes.",
       }));
     } finally {
-      openSpy.mockRestore();
       slot.lifecycle.unmount();
     }
   });
@@ -1979,6 +2081,8 @@ describe("AKS Memory page", () => {
       fireEvent.change(within(dialog).getByRole("combobox", { name: "Область навыка" }), {
         target: { value: "proj_demo" },
       });
+      expect((within(dialog).getByLabelText("Когда использовать") as HTMLInputElement).maxLength).toBe(180);
+      expect(within(dialog).getByText("0 / 180")).toBeTruthy();
       fireEvent.change(within(dialog).getByLabelText("Имя навыка"), {
         target: { value: "release-check" },
       });
@@ -2069,6 +2173,236 @@ describe("AKS Memory page", () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Закрыть" }));
       fireEvent.click(within(dialog).getByRole("button", { name: "Закрыть без сохранения" }));
       await vi.waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("searches skills.sh with validation, error recovery, results and command copy", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    let resolveSearch: ((value: unknown) => void) | null = null;
+    const searchOnline = vi.fn(() => new Promise<unknown>((resolve) => {
+      resolveSearch = resolve;
+    }));
+    const writeText = vi.fn(async () => {});
+    const previousClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    const slot = renderSlot(loaded.navPanels[0]!, { subPath: "", experimental_search: "?tab=skills" }, {
+      rpc: { dashboard: () => base, skills_search_online: searchOnline },
+      context: { projectId: null, threadId: null },
+      realtimeConnectionState: "connected",
+    });
+    try {
+      fireEvent.click(await slot.findByRole("button", { name: "Искать на skills.sh" }));
+      const dialog = await slot.findByRole("dialog", { name: "Поиск на skills.sh" });
+      const input = within(dialog).getByLabelText("Запрос для поиска на skills.sh") as HTMLInputElement;
+      expect(searchOnline).not.toHaveBeenCalled();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Найти" }));
+      expect(within(dialog).getByRole("alert").textContent).toContain("Введите запрос");
+      expect(document.activeElement).toBe(input);
+
+      fireEvent.change(input, { target: { value: "react" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Найти" }));
+      await vi.waitFor(() => expect(searchOnline).toHaveBeenCalledWith({ query: "react" }));
+      expect(within(dialog).getByText("Ищу на skills.sh…")).toBeTruthy();
+      resolveSearch?.({ ok: false, message: "Сеть недоступна" });
+      expect((await within(dialog).findByRole("alert")).textContent).toContain("Сеть недоступна");
+
+      fireEvent.click(within(dialog).getByRole("button", { name: "Повторить" }));
+      await vi.waitFor(() => expect(searchOnline).toHaveBeenCalledTimes(2));
+      resolveSearch?.({
+        ok: true,
+        message: "Найдено на skills.sh: 1",
+        searchUrl: "https://skills.sh/?q=react",
+        items: [{
+          package: "acme/react@hooks",
+          name: "hooks",
+          repository: "acme/react",
+          installs: "2.4K",
+          url: "https://skills.sh/acme/react/hooks",
+          installCommand: "npx skills add acme/react@hooks",
+        }],
+      });
+      const itemLink = await within(dialog).findByRole("link", { name: "acme/react@hooks" });
+      expect(itemLink.getAttribute("href")).toBe("https://skills.sh/acme/react/hooks");
+      expect(itemLink.getAttribute("target")).toBe("_blank");
+      expect(itemLink.getAttribute("rel")).toContain("noopener");
+      expect(within(dialog).getByText("2.4K установок")).toBeTruthy();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Копировать команду установки acme/react@hooks" }));
+      await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith("npx skills add acme/react@hooks"));
+      expect(await within(dialog).findByText("Скопировано")).toBeTruthy();
+
+      fireEvent.keyDown(window, { key: "Escape" });
+      await vi.waitFor(() => expect(slot.queryByRole("dialog", { name: "Поиск на skills.sh" })).toBeNull());
+    } finally {
+      if (previousClipboard) Object.defineProperty(navigator, "clipboard", previousClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("validates skill name, description trigger, 180-char description and body limits before saving", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const saveGlobal = vi.fn(async () => ({ ok: true, message: "Черновик сохранён" }));
+    const slot = renderSlot(loaded.navPanels[0]!, { subPath: "", experimental_search: "?tab=skills" }, {
+      rpc: { dashboard: () => base, skills_draft: saveGlobal },
+      context: { projectId: null, threadId: null },
+      realtimeConnectionState: "connected",
+    });
+    try {
+      fireEvent.click(await slot.findByRole("button", { name: "+ Новый Skill" }));
+      const dialog = await slot.findByRole("dialog", { name: "Новый Skill" });
+      const name = within(dialog).getByLabelText("Имя навыка") as HTMLInputElement;
+      const description = within(dialog).getByLabelText("Когда использовать") as HTMLInputElement;
+      const body = within(dialog).getByLabelText("Процедура навыка") as HTMLTextAreaElement;
+      const save = within(dialog).getByRole("button", { name: "Сохранить" }) as HTMLButtonElement;
+      expect(name.maxLength).toBe(60);
+      expect(description.maxLength).toBe(180);
+      expect(body.maxLength).toBe(8000);
+      expect(save.disabled).toBe(true);
+
+      fireEvent.change(name, { target: { value: "Bad Name" } });
+      fireEvent.change(description, { target: { value: "Описание без триггера" } });
+      fireEvent.change(body, { target: { value: "Слишком коротко" } });
+      expect(save.disabled).toBe(false);
+      fireEvent.click(save);
+      expect(saveGlobal).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(name);
+      expect(within(dialog).getByText(/Имя: 2–60 символов/)).toBeTruthy();
+      expect(within(dialog).getByText(/Начните описание с триггера/)).toBeTruthy();
+      expect(within(dialog).getByText(/не короче 40 символов/)).toBeTruthy();
+
+      fireEvent.change(name, { target: { value: "release-check" } });
+      fireEvent.change(description, { target: { value: "a".repeat(181) } });
+      fireEvent.click(save);
+      expect(saveGlobal).not.toHaveBeenCalled();
+      expect(within(dialog).getByText("Описание не должно быть длиннее 180 символов.")).toBeTruthy();
+
+      fireEvent.change(description, { target: { value: "Use when preparing a release." } });
+      fireEvent.change(body, { target: { value: "a".repeat(7990) } });
+      fireEvent.click(save);
+      expect(saveGlobal).not.toHaveBeenCalled();
+      expect(within(dialog).getByText("Описание и процедура вместе не должны превышать 8000 символов.")).toBeTruthy();
+
+      fireEvent.change(body, { target: { value: "1. Run tests.\n2. Check the changelog.\n3. Tag the release." } });
+      fireEvent.click(save);
+      await vi.waitFor(() => expect(saveGlobal).toHaveBeenCalledWith({
+        name: "release-check",
+        description: "Use when preparing a release.",
+        body: "1. Run tests.\n2. Check the changelog.\n3. Tag the release.",
+      }));
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("updates skill parts with the AI agent without autosave and rolls back body content", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const originalDescription = "Use when checking changes.";
+    const originalBody = "## Старая процедура\n1. Проверьте сборку.\n2. Запустите тесты и запишите результат.";
+    const data = {
+      ...base,
+      skills: [{
+        name: "global-check",
+        status: "active",
+        scope: "global",
+        origin: "agent",
+        description: originalDescription,
+        usageCount: 2,
+        successCount: 1,
+        failureCount: 0,
+        lastUsedAt: 2000,
+        updatedAt: 2000,
+      }],
+    };
+    const getSkill = vi.fn(async () => ({
+      ok: true,
+      skill: { description: originalDescription },
+      content: `---\nname: global-check\n---\n${originalBody}`,
+    }));
+    const saveDraft = vi.fn(async () => ({ ok: true, message: "Черновик сохранён" }));
+    const aiUpdate = vi.fn(async ({ target }: { target: "skill" | "description" | "body" }) => {
+      if (target === "body") {
+        return {
+          ok: true,
+          target: "body",
+          message: "Содержимое обновлено агентом",
+          body: "## Новая процедура\n1. Сделайте новое.\n2. Проверьте результат.",
+          providerId: "claude",
+          model: "sonnet-ai",
+        };
+      }
+      if (target === "description") {
+        return {
+          ok: true,
+          target: "description",
+          message: "Описание обновлено агентом",
+          description: "Use when updating a skill with an agent.",
+          providerId: "claude",
+          model: "sonnet-ai",
+        };
+      }
+      return {
+        ok: true,
+        target: "skill",
+        message: "Навык обновлён агентом",
+        description: "Use when updating the whole skill with an agent.",
+        body: "## Обновлённый навык\n1. Проверьте все шаги.\n2. Зафиксируйте результат.",
+        providerId: "claude",
+        model: "sonnet-ai",
+      };
+    });
+    const slot = renderSlot(loaded.navPanels[0]!, { subPath: "", experimental_search: "?tab=skills" }, {
+      rpc: {
+        dashboard: () => data,
+        skills_get: getSkill,
+        skills_draft: saveDraft,
+        skills_ai_update: aiUpdate,
+      },
+      context: { projectId: "proj_demo", threadId: "thr_ui" },
+      realtimeConnectionState: "connected",
+    });
+    try {
+      await slot.findByText("global-check");
+      fireEvent.click(slot.getByRole("button", { name: "Изменить" }));
+      const dialog = await slot.findByRole("dialog", { name: /Редактор Skills/ });
+      const body = within(dialog).getByLabelText("Процедура навыка") as HTMLTextAreaElement;
+      const description = within(dialog).getByLabelText("Когда использовать") as HTMLInputElement;
+
+      fireEvent.click(within(dialog).getByRole("button", { name: "Улучшить содержимое с агентом" }));
+      await vi.waitFor(() => expect(aiUpdate).toHaveBeenCalledWith(expect.objectContaining({
+        target: "body",
+        name: "global-check",
+        body: originalBody,
+        projectId: "proj_demo",
+        threadId: "thr_ui",
+      })));
+      await vi.waitFor(() => expect(body.value).toContain("## Новая процедура"));
+      expect(saveDraft).not.toHaveBeenCalled();
+      expect(within(dialog).getByRole("status").textContent).toContain("Содержимое обновлено агентом");
+
+      fireEvent.click(within(dialog).getByRole("button", { name: "Откатить содержимое к версии до ИИ" }));
+      expect(body.value).toBe(originalBody);
+      expect(saveDraft).not.toHaveBeenCalled();
+
+      fireEvent.click(within(dialog).getByRole("button", { name: "Улучшить описание с агентом" }));
+      await vi.waitFor(() => expect(description.value).toBe("Use when updating a skill with an agent."));
+      expect(saveDraft).not.toHaveBeenCalled();
+
+      fireEvent.click(within(dialog).getByRole("button", { name: "Улучшить весь навык с агентом" }));
+      await vi.waitFor(() => expect(body.value).toContain("## Обновлённый навык"));
+      expect(description.value).toBe("Use when updating the whole skill with an agent.");
+      expect(saveDraft).not.toHaveBeenCalled();
+
+      fireEvent.click(within(dialog).getByRole("button", { name: "Сохранить" }));
+      await vi.waitFor(() => expect(saveDraft).toHaveBeenCalledWith({
+        name: "global-check",
+        description: "Use when updating the whole skill with an agent.",
+        body: "## Обновлённый навык\n1. Проверьте все шаги.\n2. Зафиксируйте результат.",
+      }));
     } finally {
       slot.lifecycle.unmount();
     }

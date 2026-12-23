@@ -2635,6 +2635,34 @@ function requireModule(request, project) {
   }
 }
 
+function memoryEditContext(db, context, current) {
+  const editContext = {
+    ...context,
+    source: 'bb-ui',
+    role: 'human',
+    agentId: undefined,
+    taskId: undefined,
+  };
+  if (current.project_id) editContext.projectId = current.project_id;
+  if (current.scope === 'domain' && current.domain) {
+    const owner = db.prepare('SELECT id, domains FROM projects WHERE archived_at IS NULL').all()
+      .find((row) => {
+        try {
+          return JSON.parse(row.domains || '[]').includes(current.domain);
+        } catch {
+          return false;
+        }
+      });
+    if (!owner) throw new Error(`No project with domain ${current.domain}`);
+    editContext.projectId = owner.id;
+  }
+  if (current.scope === 'task' && current.task_id) editContext.taskId = current.task_id;
+  if ((current.scope === 'agent' || current.channel === 'private') && current.agent_id) {
+    editContext.agentId = current.agent_id;
+  }
+  return editContext;
+}
+
 try {
   const request = JSON.parse(await readStdin());
   assertRoleAllowsOperation(request.role, request.operation);
@@ -2824,31 +2852,7 @@ try {
         }
         const text = String(input.text ?? '').trim();
         if (!text) throw new Error('Memory text is empty');
-        const editContext = {
-          ...context,
-          source: 'bb-ui',
-          role: 'human',
-          agentId: undefined,
-          taskId: undefined,
-        };
-        if (current.project_id) editContext.projectId = current.project_id;
-        if (current.scope === 'domain' && current.domain) {
-          const owner = db.prepare('SELECT id, domains FROM projects WHERE archived_at IS NULL').all()
-            .find((row) => {
-              try {
-                return JSON.parse(row.domains || '[]').includes(current.domain);
-              } catch {
-                return false;
-              }
-            });
-          if (!owner) throw new Error(`No project with domain ${current.domain}`);
-          editContext.projectId = owner.id;
-        }
-        if (current.scope === 'task' && current.task_id) editContext.taskId = current.task_id;
-        if ((current.scope === 'agent' || current.channel === 'private') && current.agent_id) {
-          editContext.agentId = current.agent_id;
-        }
-        result = store.remember(editContext, {
+        result = store.remember(memoryEditContext(db, context, current), {
           text,
           key: current.key,
           scope: current.scope,
@@ -2859,6 +2863,20 @@ try {
           confidence: Number(current.confidence),
           channel: current.channel || 'shared',
           pinned: Number(current.pinned) === 1,
+        });
+        break;
+      }
+      case 'memory_delete': {
+        const id = Number(input.id);
+        if (!Number.isInteger(id) || id < 1) throw new Error('Memory ID is required');
+        const current = db.prepare('SELECT * FROM memories WHERE id = ?').get(id);
+        if (!current) throw new Error(`Memory m_${id} not found`);
+        if (Number(current.revision) !== Number(input.expectedRevision)) {
+          throw new Error(`Revision conflict: memory m_${id} is at revision ${current.revision} (expected ${input.expectedRevision})`);
+        }
+        result = store.forget(memoryEditContext(db, context, current), {
+          id: `m_${id}`,
+          expectedRevision: input.expectedRevision,
         });
         break;
       }
