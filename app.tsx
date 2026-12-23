@@ -8,6 +8,9 @@ import {
   definePluginApp,
   experimental_FileLink as FileLink,
   experimental_ProviderModelPicker as ProviderModelPicker,
+  experimental_ThreadTitleText as ThreadTitleText,
+  experimental_threadDisplayTitle as threadDisplayTitle,
+  experimental_useThread as useThread,
   useBbNavigate,
   useComposer,
   useRealtime,
@@ -5933,6 +5936,68 @@ function AksComposerChip({
   );
 }
 
+function useAksThreadState(threadId: string): ThreadState | null {
+  const rpc = useRpc<typeof rpcContract>();
+  const [state, setState] = useState<ThreadState | null>(null);
+  const load = useCallback(() => {
+    if (!threadId) {
+      setState(null);
+      return;
+    }
+    rpc.call("aks_thread_state", { threadId }).then((next) => {
+      setState(next);
+    }, () => {
+      setState(null);
+    });
+  }, [rpc, threadId]);
+  useEffect(() => {
+    load();
+  }, [load]);
+  useRealtime("aks-thread-state", () => {
+    load();
+  });
+  return state;
+}
+
+function AksThreadHeaderTitle({ threadId }: { threadId: string }) {
+  const state = useAksThreadState(threadId);
+  const threadState = useThread(threadId);
+  if (threadState.status !== "ready") return null;
+  const title = threadDisplayTitle(threadState.thread);
+  const mode = state?.mode ?? "off";
+  const active = mode !== "off";
+  const role = state?.role ?? DEFAULT_WORKER_ROLE;
+  const roleLabel = mode === "worker" ? role : mode;
+  const description = mode === "worker"
+    ? `Роль AKS: ${role}`
+    : `Режим AKS: ${mode}`;
+  const badgeClasses = mode === "worker"
+    ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+    : mode === "strategist"
+      ? "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300"
+      : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+  return (
+    <span className="flex min-w-0 items-center gap-1.5">
+      <ThreadTitleText title={title} />
+      {active ? (
+        <span
+          role="status"
+          aria-label={description}
+          title={state?.taskId ? `${description} · ${state.taskId}` : description}
+          data-aks-thread-role={mode}
+          data-aks-thread-role-value={mode === "worker" ? role : undefined}
+          className={cn(
+            "inline-flex shrink-0 items-center rounded-md border px-2 py-1 text-xs font-medium",
+            badgeClasses,
+          )}
+        >
+          {roleLabel}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
 function AksComposerAction() {
   const composer = useComposer();
   const { mode, role } = useAksComposerMode();
@@ -6655,6 +6720,10 @@ export default definePluginApp((app) => {
     title: "Режимы диалога",
     description: "Модели по умолчанию для режимов и справка.",
     component: ModeSettingsSection,
+  });
+  app.slots.experimental_threadHeaderTitle({
+    id: "aks-thread-title",
+    component: AksThreadHeaderTitle,
   });
   app.contentScripts.register({
     id: "native-project-settings",

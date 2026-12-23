@@ -3647,3 +3647,71 @@ describe("SearchableSelect", () => {
     }
   });
 });
+describe("AKS thread role in chat", () => {
+  const stateFor = (overrides: Record<string, unknown> = {}) => ({
+    threadId: "thr_worker",
+    mode: "worker",
+    role: "implementer",
+    taskId: "BAK-19",
+    readOnlyCode: false,
+    readOnlyMemory: false,
+    readOnlyMode: null,
+    project: null,
+    activeTasks: [],
+    workerThreads: [],
+    ...overrides,
+  });
+  const threadsFor = (id: string, title: string) => ({
+    [id]: {
+      status: "ready" as const,
+      thread: { id, title, titleFallback: null } as never,
+    },
+  });
+
+  it("shows the current worker role next to the thread title", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const registration = loaded.threadHeaderTitles.find((entry) => entry.id === "aks-thread-title");
+    expect(registration).toBeTruthy();
+    const threadState = vi.fn(async () => stateFor());
+    const slot = renderSlot(registration!, { threadId: "thr_worker", projectId: "proj_demo", environment: null }, {
+      rpc: { aks_thread_state: threadState },
+      threads: threadsFor("thr_worker", "Release worker"),
+    });
+    await slot.findByText("Release worker");
+    expect(slot.getByText("implementer")).toBeTruthy();
+    expect(slot.queryByText(/AKS:/)).toBeNull();
+    expect(slot.container.querySelector('[data-aks-thread-role="worker"]')?.getAttribute("data-aks-thread-role-value")).toBe("implementer");
+    expect(threadState).toHaveBeenCalledWith({ threadId: "thr_worker" });
+    slot.lifecycle.unmount();
+  });
+
+  it("shows orchestrator and strategist roles without the AKS prefix", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const registration = loaded.threadHeaderTitles.find((entry) => entry.id === "aks-thread-title")!;
+    for (const mode of ["orchestrator", "strategist"] as const) {
+      const slot = renderSlot(registration, { threadId: `thr_${mode}`, projectId: "proj_demo", environment: null }, {
+        rpc: { aks_thread_state: vi.fn(async () => stateFor({ threadId: `thr_${mode}`, mode, role: null, taskId: null })) },
+        threads: threadsFor(`thr_${mode}`, `Title ${mode}`),
+      });
+      await slot.findByText(mode);
+      expect(slot.queryByText(`AKS: ${mode}`)).toBeNull();
+      expect(slot.container.querySelector(`[data-aks-thread-role="${mode}"]`)).toBeTruthy();
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("keeps the plain title without a role badge for a thread without an AKS mode", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const registration = loaded.threadHeaderTitles.find((entry) => entry.id === "aks-thread-title")!;
+    const threadState = vi.fn(async () => stateFor({ mode: "off", role: null, taskId: null }));
+    const slot = renderSlot(registration, { threadId: "thr_off", projectId: "proj_demo", environment: null }, {
+      rpc: { aks_thread_state: threadState },
+      threads: threadsFor("thr_off", "Plain thread"),
+    });
+    await slot.findByText("Plain thread");
+    await vi.waitFor(() => expect(threadState).toHaveBeenCalledWith({ threadId: "thr_off" }));
+    expect(slot.queryByText(/AKS:/)).toBeNull();
+    expect(slot.container.querySelector("[data-aks-thread-role]")).toBeNull();
+    slot.lifecycle.unmount();
+  });
+});
