@@ -2503,6 +2503,70 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(ctx.threadMetadata.get("thr_fallback")?.aksReadOnlyMode).toBeUndefined();
   });
 
+  it("adopts CLI/SDK-spawned children of an AKS orchestrator as workers instead of leaving them AKS off", async () => {
+    const ctx = await setup();
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
+    expect(hook).toBeTruthy();
+    ctx.setThreadMode("thr_orch_adopt", "orchestrator");
+    ctx.setThreadMode("thr_strategist_adopt", "strategist");
+    ctx.setThreadMode("thr_plain_parent", "off");
+    const dispatch = (
+      threadId: string,
+      options: {
+        origin?: string;
+        parentThreadId?: string | null;
+        threadParentThreadId?: string | null;
+      } = {},
+    ) => hook!({
+      initiator: "user",
+      input: { text: "Ты — воркер реализации в BB. Работай в worktree.", blocks: [] },
+      project: { id: "proj_adopt", kind: "standard", name: "Adopt", gitRemoteUrl: null },
+      thread: {
+        id: threadId,
+        projectId: "proj_adopt",
+        providerId: "provider_default",
+        parentThreadId: options.threadParentThreadId ?? options.parentThreadId ?? null,
+      },
+      parentThreadId: options.parentThreadId ?? null,
+      origin: options.origin ?? "cli",
+      queuedMessages: [],
+    } as never);
+
+    // The CLI cannot pass plugin metadata, so a child of an AKS orchestrator
+    // must still start in worker mode (default role implementer) instead of off.
+    expect(await dispatch("thr_cli_worker", { parentThreadId: "thr_orch_adopt" })).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.get("thr_cli_worker")).toMatchObject({
+      aksMode: "worker",
+      aksRole: "implementer",
+    });
+    expect(ctx.threadMetadata.get("thr_cli_worker")?.aksReadOnlyMode).toBeUndefined();
+    // SDK spawns and strategist children are adopted the same way.
+    expect(await dispatch("thr_sdk_worker", { origin: "sdk", parentThreadId: "thr_strategist_adopt" }))
+      .toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.get("thr_sdk_worker")).toMatchObject({
+      aksMode: "worker",
+      aksRole: "implementer",
+    });
+    // Repeated dispatch is idempotent and keeps any later explicit role/mode.
+    ctx.setThreadMetadata("thr_cli_worker", { aksRole: "test-writer" });
+    const before = { ...ctx.threadMetadata.get("thr_cli_worker") };
+    expect(await dispatch("thr_cli_worker", { parentThreadId: "thr_orch_adopt" })).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.get("thr_cli_worker")).toEqual(before);
+    // App composer children keep their own pending mode flow; explicit off,
+    // non-AKS parents and unrelated threads are never adopted.
+    expect(await dispatch("thr_app_child", { origin: "app", parentThreadId: "thr_orch_adopt" }))
+      .toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.has("thr_app_child")).toBe(false);
+    ctx.setThreadMode("thr_explicit_off", "off");
+    expect(await dispatch("thr_explicit_off", { parentThreadId: "thr_orch_adopt" })).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.get("thr_explicit_off")?.aksMode).toBe("off");
+    expect(await dispatch("thr_plain_child", { parentThreadId: "thr_plain_parent" })).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.has("thr_plain_child")).toBe(false);
+    expect(await dispatch("thr_root_cli")).toEqual({ action: "proceed" });
+    expect(ctx.threadMetadata.has("thr_root_cli")).toBe(false);
+  });
+
   it("does not force plan mode metadata for orchestrator or strategist", async () => {
     const ctx = await setup({
       threads: {

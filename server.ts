@@ -6939,6 +6939,39 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
 
+      // `bb thread spawn` (CLI/SDK) cannot seed AKS plugin metadata, so a child
+      // launched directly from an AKS orchestrator or strategist used to start
+      // with AKS mode off. Adopt such children as default workers before the
+      // first turn runs; never override an explicit mode, a composer/plugin
+      // submission, or a non-CLI/SDK origin.
+      const hasExplicitMode = meta.aksMode !== undefined && meta.aksMode !== null && meta.aksMode !== "";
+      if (
+        !explicitAks
+        && !hasExplicitMode
+        && (context.origin === "cli" || context.origin === "sdk")
+      ) {
+        const parentThreadId = context.parentThreadId
+          ?? (typeof context.thread?.parentThreadId === "string" ? context.thread.parentThreadId : null);
+        if (parentThreadId && parentThreadId !== threadId) {
+          const parentMeta = await readThreadMetadataStrict(parentThreadId);
+          const parentMode = typeof parentMeta.aksMode === "string" ? parentMeta.aksMode : null;
+          if (parentMode === "orchestrator" || parentMode === "strategist") {
+            await updateThreadMetadata(threadId, {
+              set: { aksMode: "worker", aksRole: DEFAULT_WORKER_ROLE },
+              remove: ["aksReadOnlyMode"],
+            });
+            meta = await readThreadMetadataStrict(threadId);
+            state = parseThreadMetadata(meta);
+            safeRealtimePublish("aks-thread-state", {
+              threadId,
+              mode: "worker",
+              role: DEFAULT_WORKER_ROLE,
+              readOnlyMode: null,
+            });
+          }
+        }
+      }
+
       if (explicitAks) {
         if (state.mode !== "orchestrator") {
           const remove: string[] = [];

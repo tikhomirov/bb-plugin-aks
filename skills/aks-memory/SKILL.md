@@ -63,8 +63,13 @@ or creation time: `message.dispatch` applies an intent only from this plugin's
 trusted `experimental_submission` with the exact `intentId`, validates the
 project and plugin ownership, binds it to that specific thread and stays
 idempotent on repeats (another thread cannot claim it). The composer chip
-always shows the active mode/role. Workers are bound to `aksTaskId`; task-scope
-memory and operations always use that canonical task ID.
+always shows the active mode/role. A CLI/SDK child spawned directly under an
+`orchestrator` or `strategist` thread without explicit metadata is adopted on
+its first dispatch as `worker` mode with the default role `implementer`;
+app-composer/plugin spawns and an explicit `off` mode are never overwritten.
+Workers spawned with `aks_spawn_worker` are bound to `aksTaskId`; task-scope
+memory and operations always use that canonical task ID (an adopted CLI
+fallback worker starts unbound until a task is assigned).
 
 **Never start provider-native subagents, background processes or shell
 `bb thread spawn`.** In AKS mode, workers are BB threads created only with
