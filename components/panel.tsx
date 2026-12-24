@@ -1365,6 +1365,16 @@ function ModesTab({
 
   return (
     <div className="space-y-3">
+      <div role="note" className="space-y-2 rounded-md border border-border bg-muted/40 p-3 text-xs leading-relaxed text-muted-foreground">
+        <b className="block text-sm font-medium text-foreground">{t("assistants.info.title")}</b>
+        <p>{t("assistants.info.lead")}</p>
+        <ul className="list-disc space-y-1 pl-4">
+          <li>{t("assistants.info.off")}</li>
+          <li>{t("assistants.info.orchestrator")}</li>
+          <li>{t("assistants.info.worker")}</li>
+        </ul>
+        <p>{t("assistants.info.models")}</p>
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         {lockProjectScope && initialProjectScope ? (
           <span className="text-sm text-muted-foreground">

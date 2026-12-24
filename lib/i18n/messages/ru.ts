@@ -6,7 +6,7 @@ const coreRu: Partial<Record<CatalogKey, string>> = {
   "nav.projects": "Проекты",
   "nav.tasks": "Задачи",
   "nav.strategy": "Стратегия",
-  "nav.modes": "Режимы диалога",
+  "nav.modes": "Ассистенты",
   "nav.memory": "Память",
   "nav.skills": "Skills",
   "nav.graph": "Граф",
@@ -45,8 +45,20 @@ const coreRu: Partial<Record<CatalogKey, string>> = {
   "settings.autoDisable": "Автоматически отключать конфликтующие плагины памяти",
   "settings.autoHeal": "Автоматически исправлять конфликты проектов AKS",
   "settings.extraConflicts": "Дополнительные ID конфликтующих плагинов",
-  "settings.defaultModes": "Настроить модели по умолчанию для режимов диалога",
+  "settings.defaultModes": "Настроить модели по умолчанию для ассистентов",
   "settings.openInAks": "Открыть в AKS Memory",
+
+  "assistants.info.title": "Что такое ассистент AKS",
+  "assistants.info.lead":
+    "Ассистент AKS определяет, как этот диалог участвует в рабочем цикле AKS: какие инструкции и инструменты доступны, кто ведёт задачи и запускает дочерние диалоги, и какая модель используется по умолчанию.",
+  "assistants.info.off":
+    "off — обычный диалог BB: доступна только память AKS, задачи и гейты не создаются.",
+  "assistants.info.orchestrator":
+    "orchestrator — главный диалог: ведёт задачи, гейты качества и запускает worker-диалоги; вариант strategist — тот же главный, но с фокусом на стратегии и решениях.",
+  "assistants.info.worker":
+    "worker — дочерний исполнительный диалог со специализацией (planner, test-writer, implementer, verifier, researcher) и ограниченным набором инструментов под роль.",
+  "assistants.info.models":
+    "Модель по умолчанию ниже задаётся отдельно для каждого ассистента и применяется при выборе ассистента в новом диалоге и для дочерних worker-диалогов.",
 
   "common.found": "Найдено: {count}",
   "common.save": "Сохранить",

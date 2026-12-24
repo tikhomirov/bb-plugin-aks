@@ -9,7 +9,7 @@ const core = {
   "nav.projects": "Projects",
   "nav.tasks": "Tasks",
   "nav.strategy": "Strategy",
-  "nav.modes": "Chat modes",
+  "nav.modes": "Assistants",
   "nav.memory": "Memory",
   "nav.skills": "Skills",
   "nav.graph": "Graph",
@@ -48,8 +48,20 @@ const core = {
   "settings.autoDisable": "Automatically disable conflicting memory plugins",
   "settings.autoHeal": "Automatically repair AKS project conflicts",
   "settings.extraConflicts": "Additional conflicting plugin IDs",
-  "settings.defaultModes": "Configure default models for chat modes",
+  "settings.defaultModes": "Configure default models for assistants",
   "settings.openInAks": "Open in AKS Memory",
+
+  "assistants.info.title": "What an AKS assistant is",
+  "assistants.info.lead":
+    "An AKS assistant defines how this chat takes part in the AKS work cycle: which instructions and tools are available, who runs tasks and spawns child chats, and which model is used by default.",
+  "assistants.info.off":
+    "off — a regular BB chat: only AKS memory is available; tasks and gates are not created.",
+  "assistants.info.orchestrator":
+    "orchestrator — the lead chat: runs tasks, quality gates and worker chats; the strategist variant focuses on strategy and decisions.",
+  "assistants.info.worker":
+    "worker — a child execution chat with a specialization (planner, test-writer, implementer, verifier, researcher) and a tool set limited to that role.",
+  "assistants.info.models":
+    "The default model below is set separately for each assistant and applies when an assistant is selected in a new chat and for child worker chats.",
 
   "common.found": "Found: {count}",
   "common.save": "Save",

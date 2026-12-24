@@ -52,7 +52,7 @@ You should see the CSV decision in the second result. Repeat the recall with the
 
 - **Published v0.4.0:** local scoped memory, searchable history, project skills, tasks with reports and verification, and BB worker delegation. Start with memory; you don't need a worker or a tracker connection for it.
 - **Development checkout (`main`):** newer strategy and cycle flows, a planning worker role, and Jira configuration and queueing. A queued job is not proof of delivery. The Confluence account option is not a working Confluence integration in the current bundled runtime. Neither tracker is documented as part of v0.4.0. Standalone AKS and the plugin's bundled runtime can have different capabilities.
-- **Skills and dashboard on `main`:** the **Skills router** toggle at the top of the Skills tab hides the full catalog, exposes only the generated `skill-router` router and browses fixed categories through `aks_skills`; turning it off restores the links immediately. The dashboard also has Graph and Thread modes tabs, and background-worker tracker sync runs queued jobs on the same host with the result shown in the **Integrations** tab.
+- **Skills and dashboard on `main`:** the **Skills router** toggle at the top of the Skills tab hides the full catalog, exposes only the generated `skill-router` router and browses fixed categories through `aks_skills`; turning it off restores the links immediately. The dashboard also has Graph and Assistants tabs, and background-worker tracker sync runs queued jobs on the same host with the result shown in the **Integrations** tab.
 
 ## Version boundary
 
@@ -69,7 +69,7 @@ Read-only worker roles (`planner`, `verifier`, `researcher`) require provider-en
 
 ## Data and settings
 
-`memoryHostId` selects the connected host that owns SQLite; `aksHome` overrides the storage directory on that host. `aks.db` and `history.db` are local to it. Don't mount the same SQLite database on multiple servers. Semantic search is optional. The default provider and model for each thread mode are configured in **AKS Memory → Settings → Default models for thread modes**: the picker uses BB's shared provider/model catalog and applies when selecting the mode in a new thread and when spawning child worker threads. Memory data stays in local `aks.db` / `history.db`; tracker tokens are write-only in `secrets.env` (mode `0600`) on the memory host. Local storage does not prevent an external model or integration from receiving whatever context you choose to send it.
+`memoryHostId` selects the connected host that owns SQLite; `aksHome` overrides the storage directory on that host. `aks.db` and `history.db` are local to it. Don't mount the same SQLite database on multiple servers. Semantic search is optional. The default provider and model for each assistant are configured in **AKS Memory → Settings → Configure default models for assistants**: the picker uses BB's shared provider/model catalog and applies when selecting the assistant in a new thread and when spawning child worker threads. Memory data stays in local `aks.db` / `history.db`; tracker tokens are write-only in `secrets.env` (mode `0600`) on the memory host. Local storage does not prevent an external model or integration from receiving whatever context you choose to send it.
 
 See [plugin overview](PLUGIN_OVERVIEW.md), the [agent protocol](skills/aks-memory/SKILL.md) and `bb aks --help`.
 
