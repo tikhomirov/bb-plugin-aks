@@ -268,6 +268,7 @@ export const generatedEn = {
   "no-savings-expected-for-this-catalog": "no savings expected for this catalog",
   "no-strategies-or-plans-yet": "No strategies or plans yet.",
   "no-tasks": "No tasks",
+  "not-accepted-on-first-check": "Not accepted on the first check",
   "not-adopted": "Not adopted",
   "not-bound": "not bound",
   "not-done": "Not done",

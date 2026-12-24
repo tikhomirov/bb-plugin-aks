@@ -423,6 +423,7 @@ export const fr: Partial<Record<CatalogKey, string>> = {
   "no-savings-expected-for-this-catalog": "aucune économie attendue pour ce catalogue",
   "no-strategies-or-plans-yet": "Aucune stratégie ni aucun plan pour l'instant.",
   "no-tasks": "Aucune tâche",
+  "not-accepted-on-first-check": "Non accepté au premier chèque",
   "not-adopted": "Non adopté",
   "not-bound": "pas lié",
   "not-done": "Pas fait",

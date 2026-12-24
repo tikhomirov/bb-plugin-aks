@@ -423,6 +423,7 @@ export const zh: Partial<Record<CatalogKey, string>> = {
   "no-savings-expected-for-this-catalog": "该目录预计不会节省成本",
   "no-strategies-or-plans-yet": "还没有策略或计划。",
   "no-tasks": "没有任务",
+  "not-accepted-on-first-check": "\u9996\u6b21\u68c0\u67e5\u672a\u901a\u8fc7",
   "not-adopted": "未采纳",
   "not-bound": "未绑定",
   "not-done": "未完成",

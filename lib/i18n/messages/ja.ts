@@ -423,6 +423,7 @@ export const ja: Partial<Record<CatalogKey, string>> = {
   "no-savings-expected-for-this-catalog": "このカタログでは節約は期待できません",
   "no-strategies-or-plans-yet": "まだ戦略や計画はありません。",
   "no-tasks": "タスクがありません",
+  "not-accepted-on-first-check": "\u6700\u521d\u306e\u30c1\u30a7\u30c3\u30af\u3067\u627f\u8a8d\u3055\u308c\u307e\u305b\u3093\u3067\u3057\u305f",
   "not-adopted": "不採用",
   "not-bound": "束縛されていない",
   "not-done": "未完了",

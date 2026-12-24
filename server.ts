@@ -25,6 +25,7 @@ import {
   OFF_TOOLS,
   ORCHESTRATION_TOOLS,
   ORCHESTRATOR_TOOLS,
+  WORKER_PERMISSION_MODES,
   WORKER_POLICIES,
   WORKER_ROLES,
   WORKER_TOOL_SETS,
@@ -689,6 +690,7 @@ export const threadStateSchema = z.object({
     role: z.string().nullable(),
     taskId: z.string().nullable(),
     mode: z.string().nullable().optional(),
+    hasPendingInteraction: z.boolean().optional(),
   })),
   executionDefaults: workerExecutionSchema.nullable(),
   currentExecution: workerExecutionSchema.nullable(),
@@ -3602,6 +3604,7 @@ export default async function plugin(bb: BbPluginApi) {
     role: string | null;
     taskId: string | null;
     mode: string | null;
+    hasPendingInteraction: boolean;
   }>> {
     try {
       const rows = await bb.sdk.threads.list({
@@ -3650,6 +3653,7 @@ export default async function plugin(bb: BbPluginApi) {
           role: typeof meta.aksRole === "string" ? meta.aksRole : null,
           taskId: typeof meta.aksTaskId === "string" ? meta.aksTaskId : null,
           mode: typeof meta.aksMode === "string" ? meta.aksMode : null,
+          hasPendingInteraction: row.hasPendingInteraction === true,
         };
       }).filter((row) => row.threadId);
     } catch {
@@ -6202,6 +6206,162 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  function isOpenInteraction(raw: unknown): boolean {
+    const status = asRecord(raw).status;
+    return status === "pending" || status === "resolving";
+  }
+
+  function compactWorkerInteraction(raw: unknown): Record<string, unknown> {
+    const entry = asRecord(raw);
+    const payload = asRecord(entry.payload);
+    const subject = asRecord(payload.subject);
+    const kind = typeof payload.kind === "string" ? payload.kind : "unknown";
+    const compact: Record<string, unknown> = {
+      id: typeof entry.id === "string" ? entry.id : null,
+      kind,
+      status: typeof entry.status === "string" ? entry.status : null,
+    };
+    if (typeof entry.createdAt === "number") compact.createdAt = entry.createdAt;
+    if (entry.origin && typeof entry.origin === "object") compact.origin = entry.origin;
+    if (kind === "approval") {
+      compact.reason = typeof payload.reason === "string" ? payload.reason : null;
+      compact.availableDecisions = Array.isArray(payload.availableDecisions)
+        ? payload.availableDecisions.map(String)
+        : [];
+      compact.subjectKind = typeof subject.kind === "string" ? subject.kind : null;
+      compact.subject = subject;
+      compact.summary = typeof payload.reason === "string" && payload.reason
+        ? payload.reason
+        : typeof subject.command === "string" && subject.command
+          ? subject.command
+          : typeof subject.toolName === "string" && subject.toolName
+            ? subject.toolName
+            : typeof subject.kind === "string"
+              ? subject.kind
+              : "Approval requested";
+      return compact;
+    }
+    if (kind === "user_question") {
+      const questions = Array.isArray(payload.questions) ? payload.questions : [];
+      compact.questions = questions;
+      const first = asRecord(questions[0]);
+      compact.summary = typeof first.prompt === "string" ? first.prompt : "User answer requested";
+      return compact;
+    }
+    if (typeof payload.title === "string") compact.title = payload.title;
+    if (payload.data !== undefined) compact.data = payload.data;
+    compact.summary = typeof payload.title === "string" ? payload.title : kind;
+    return compact;
+  }
+
+  async function pendingWorkerInteractions(
+    threadId: string,
+    signal?: AbortSignal,
+  ): Promise<Array<Record<string, unknown>>> {
+    const rawResult = await bb.sdk.threads.interactions.list({
+      threadId,
+      ...(signal ? { signal } : {}),
+    } as never) as unknown;
+    const list = Array.isArray(rawResult)
+      ? rawResult
+      : Array.isArray(asRecord(rawResult).interactions)
+        ? asRecord(rawResult).interactions as unknown[]
+        : [];
+    return list.filter(isOpenInteraction).map(compactWorkerInteraction);
+  }
+
+  function buildApprovalInteractionResolution(
+    raw: unknown,
+    action: "approve" | "grant" | "deny",
+    scope?: "turn" | "session",
+  ): Record<string, unknown> {
+    const entry = asRecord(raw);
+    const payload = asRecord(entry.payload);
+    if (payload.kind !== "approval") {
+      throw new Error(`Interaction ${String(entry.id ?? "")} has kind ${String(payload.kind ?? "unknown")}; expected an approval or permission request.`);
+    }
+    const subject = asRecord(payload.subject);
+    const available = Array.isArray(payload.availableDecisions)
+      ? payload.availableDecisions.map(String)
+      : [];
+    let decision: "allow_once" | "allow_for_session" | "deny";
+    if (action === "deny") {
+      if (!available.includes("deny")) throw new Error(`Interaction ${String(entry.id ?? "")} does not offer deny.`);
+      decision = "deny";
+    } else if (action === "grant") {
+      if (subject.kind !== "permission_grant") {
+        throw new Error(`Interaction ${String(entry.id ?? "")} is not a permission grant; use approve or deny.`);
+      }
+      decision = scope === "session" ? "allow_for_session" : "allow_once";
+    } else if (available.includes("allow_once")) {
+      decision = "allow_once";
+    } else if (available.includes("allow_for_session")) {
+      decision = "allow_for_session";
+    } else {
+      throw new Error(`Interaction ${String(entry.id ?? "")} does not offer an approval decision.`);
+    }
+    if (decision === "deny") return { decision: "deny" };
+    let grantedPermissions: unknown = null;
+    if (subject.kind === "permission_grant") {
+      grantedPermissions = subject.permissions ?? null;
+    } else if (decision === "allow_for_session" && (subject.kind === "command" || subject.kind === "file_change")) {
+      grantedPermissions = subject.sessionGrant ?? null;
+    }
+    return { decision, grantedPermissions };
+  }
+
+  function buildUserAnswerInteractionResolution(
+    raw: unknown,
+    answersInput: unknown,
+  ): Record<string, unknown> {
+    const entry = asRecord(raw);
+    const payload = asRecord(entry.payload);
+    if (payload.kind !== "user_question") {
+      throw new Error(`Interaction ${String(entry.id ?? "")} has kind ${String(payload.kind ?? "unknown")}; expected a user question.`);
+    }
+    const questions = Array.isArray(payload.questions) ? payload.questions.map(asRecord) : [];
+    const questionById = new Map(questions.map((question) => [String(question.id ?? ""), question]));
+    const provided = asRecord(answersInput ?? {});
+    for (const key of Object.keys(provided)) {
+      if (!questionById.has(key)) throw new Error(`Answer references unknown question '${key}'.`);
+    }
+    const answers: Record<string, { selected: string[]; freeText?: string }> = {};
+    for (const [questionId, rawAnswer] of Object.entries(provided)) {
+      const question = questionById.get(questionId)!;
+      const answer = asRecord(rawAnswer);
+      const selected = Array.isArray(answer.selected) ? answer.selected.map(String) : [];
+      if (new Set(selected).size !== selected.length) {
+        throw new Error(`Question '${questionId}' includes duplicate choices.`);
+      }
+      const options = Array.isArray(question.options) ? question.options.map(asRecord) : [];
+      const optionValues = new Set(options.map((option) => String(option.value ?? "")));
+      for (const value of selected) {
+        if (!optionValues.has(value)) {
+          throw new Error(`Question '${questionId}' does not offer choice '${value}'.`);
+        }
+      }
+      if (!question.multiSelect && selected.length > 1) {
+        throw new Error(`Question '${questionId}' accepts only one choice.`);
+      }
+      const entryAnswer: { selected: string[]; freeText?: string } = { selected };
+      if (answer.freeText !== undefined) {
+        const freeText = String(answer.freeText).trim();
+        if (!question.allowFreeText) throw new Error(`Question '${questionId}' does not accept free text.`);
+        if (!freeText) throw new Error(`Question '${questionId}' free text cannot be empty.`);
+        entryAnswer.freeText = freeText;
+      }
+      answers[questionId] = entryAnswer;
+    }
+    for (const question of questions) {
+      const questionId = String(question.id ?? "");
+      const answer = answers[questionId];
+      if (question.required && (!answer || (answer.selected.length === 0 && answer.freeText === undefined))) {
+        throw new Error(`Missing answer for question '${questionId}'.`);
+      }
+    }
+    return { kind: "user_answer", answers };
+  }
+
   function planCommandInput(promptText: string): Array<Record<string, unknown>> {
     return [{
       type: "text",
@@ -6341,10 +6501,16 @@ export default async function plugin(bb: BbPluginApi) {
       const modes = providerInfo && Array.isArray(asRecord(providerInfo.capabilities).permissionModes)
         ? (asRecord(providerInfo.capabilities).permissionModes as unknown[]).map(String)
         : null;
-      // Host policy chooses the permission mode; agent-supplied values are ignored.
-      const spawnPermissionMode = modes === null || modes.includes(policy.permissionMode)
+      // Host policy prefers Full access and falls back to the most autonomous
+      // mode the provider supports; agent-supplied values are ignored.
+      const spawnPermissionMode = modes === null
         ? policy.permissionMode
-        : undefined;
+        : WORKER_PERMISSION_MODES.find((mode) => modes.includes(mode));
+      if (spawnPermissionMode && spawnPermissionMode !== policy.permissionMode) {
+        bb.log.warn(
+          `AKS worker role ${input.role}: provider ${resolvedProviderId ?? "unknown"} does not support ${policy.permissionMode}; using ${spawnPermissionMode}`,
+        );
+      }
       let readOnlyMode: ReadOnlyMode | null = null;
       if (policy.readOnlyCode) {
         readOnlyMode = readOnlyModeForProvider(resolvedProviderId, providerInfo);
@@ -6618,8 +6784,71 @@ export default async function plugin(bb: BbPluginApi) {
       await ensureToolAllowed("aks_worker_wait", ctx);
       await assertWorkerSpawnAttemptReady(input.threadId);
       const timeoutMs = input.timeoutMs ?? 120_000;
+      const pendingResult = (threadStatus: string | null, interactions: Array<Record<string, unknown>>) => bounded(JSON.stringify({
+        threadId: input.threadId,
+        matched: true,
+        status: "waiting_for_interaction",
+        threadStatus,
+        hasPendingInteraction: true,
+        count: interactions.length,
+        interactions,
+        nextAction: "Resolve the pending interactions with aks_worker_interactions (action=list, then approve/grant/deny/answer/respond/cancel), then call aks_worker_wait again.",
+      }, null, 2));
+      const readThread = async (): Promise<Record<string, unknown>> => asRecord(
+        await bb.sdk.threads.get({
+          threadId: input.threadId,
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+        }).catch(() => ({})) as unknown,
+      );
+
+      const initialThread = await readThread();
+      if (initialThread.hasPendingInteraction === true) {
+        const interactions = await pendingWorkerInteractions(input.threadId, ctx.signal).catch(() => []);
+        if (interactions.length) {
+          return pendingResult(typeof initialThread.status === "string" ? initialThread.status : null, interactions);
+        }
+      }
+
+      const controller = new AbortController();
+      let detected: { threadStatus: string | null; interactions: Array<Record<string, unknown>> } | null = null;
+      const readDetected = () => detected;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let stopped = false;
+      const poll = async (): Promise<void> => {
+        if (stopped) return;
+        try {
+          const thread = await readThread();
+          if (thread.hasPendingInteraction === true) {
+            const interactions = await pendingWorkerInteractions(input.threadId, ctx.signal);
+            if (interactions.length) {
+              detected = {
+                threadStatus: typeof thread.status === "string" ? thread.status : null,
+                interactions,
+              };
+              controller.abort();
+              return;
+            }
+          }
+        } catch { /* interaction polling is best effort */ }
+        if (!stopped && !controller.signal.aborted) {
+          timer = setTimeout(() => { void poll(); }, 2000);
+          timer.unref?.();
+        }
+      };
+      if (timeoutMs >= 2000) {
+        timer = setTimeout(() => { void poll(); }, 2000);
+        timer.unref?.();
+      }
       try {
-        const result = asRecord(await bb.sdk.threads.wait({ threadId: input.threadId, timeoutMs }) as unknown);
+        const result = asRecord(await bb.sdk.threads.wait({
+          threadId: input.threadId,
+          timeoutMs,
+          signal: controller.signal,
+        } as never) as unknown);
+        stopped = true;
+        if (timer) clearTimeout(timer);
+        const activeDetection = readDetected();
+        if (activeDetection) return pendingResult(activeDetection.threadStatus, activeDetection.interactions);
         const thread = asRecord(result.thread);
         return bounded(JSON.stringify({
           threadId: input.threadId,
@@ -6633,12 +6862,104 @@ export default async function plugin(bb: BbPluginApi) {
           } : null,
         }, null, 2));
       } catch (error) {
+        stopped = true;
+        if (timer) clearTimeout(timer);
+        const activeDetection = readDetected();
+        if (activeDetection) return pendingResult(activeDetection.threadStatus, activeDetection.interactions);
         const message = messageOf(error);
         if (/timed?\s*out|timeout/i.test(message)) {
+          const thread = await readThread();
+          const interactions = await pendingWorkerInteractions(input.threadId, ctx.signal).catch(() => []);
+          if (interactions.length) {
+            return pendingResult(typeof thread.status === "string" ? thread.status : null, interactions);
+          }
           throw new Error(`Worker ${input.threadId} did not finish within ${timeoutMs} ms: ${message}. Read progress with aks_worker_output or inspect the thread.`);
         }
         throw error;
+      } finally {
+        stopped = true;
+        if (timer) clearTimeout(timer);
       }
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_worker_interactions",
+    description: "Inspect and resolve pending interactions of an AKS worker thread: action=list shows approvals, permission grants, user questions and plugin/request forms; action=approve|grant|deny|answer|respond|cancel resolves the interaction through BB threads.interactions. Orchestrator/strategist modes only.",
+    presentation: {
+      label: { pending: "Handling AKS worker interactions", completed: "Handled AKS worker interactions" },
+    },
+    parameters: z.object({
+      threadId: z.string().trim().min(1).max(512),
+      action: z.enum(["list", "approve", "grant", "deny", "answer", "respond", "cancel"]),
+      interactionId: z.string().trim().min(1).max(512).optional(),
+      scope: z.enum(["turn", "session"]).optional(),
+      answers: z.record(z.string(), z.object({
+        selected: z.array(z.string()).optional(),
+        freeText: z.string().optional(),
+      })).optional(),
+      value: z.unknown().optional(),
+    }),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_worker_interactions", ctx);
+      await assertWorkerSpawnAttemptReady(input.threadId);
+      if (input.action === "list") {
+        const interactions = await pendingWorkerInteractions(input.threadId, ctx.signal);
+        return bounded(JSON.stringify({
+          threadId: input.threadId,
+          count: interactions.length,
+          interactions,
+          ...(interactions.length ? {} : { message: `No pending interactions for worker ${input.threadId}.` }),
+        }, null, 2));
+      }
+      const interactionId = input.interactionId?.trim();
+      if (!interactionId) throw new Error(`interactionId is required for action ${input.action}.`);
+      if (input.action === "respond") {
+        if (input.value === undefined) throw new Error("value is required for action respond.");
+        const updated = await bb.sdk.threads.interactions.respond({
+          threadId: input.threadId,
+          interactionId,
+          value: input.value,
+        } as never) as unknown;
+        return bounded(JSON.stringify({
+          ok: true,
+          action: input.action,
+          threadId: input.threadId,
+          interaction: compactWorkerInteraction(updated),
+        }, null, 2));
+      }
+      if (input.action === "cancel") {
+        const updated = await bb.sdk.threads.interactions.cancel({
+          threadId: input.threadId,
+          interactionId,
+        } as never) as unknown;
+        return bounded(JSON.stringify({
+          ok: true,
+          action: input.action,
+          threadId: input.threadId,
+          interaction: compactWorkerInteraction(updated),
+        }, null, 2));
+      }
+      const raw = await bb.sdk.threads.interactions.get({
+        threadId: input.threadId,
+        interactionId,
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      } as never) as unknown;
+      const resolution = input.action === "answer"
+        ? buildUserAnswerInteractionResolution(raw, input.answers)
+        : buildApprovalInteractionResolution(raw, input.action, input.scope);
+      const updated = await bb.sdk.threads.interactions.resolve({
+        threadId: input.threadId,
+        interactionId,
+        resolution,
+      } as never) as unknown;
+      return bounded(JSON.stringify({
+        ok: true,
+        action: input.action,
+        threadId: input.threadId,
+        resolution,
+        interaction: compactWorkerInteraction(updated),
+      }, null, 2));
     },
   });
 
@@ -6708,7 +7029,7 @@ export default async function plugin(bb: BbPluginApi) {
       const extra = descendants !== null ? Math.max(0, descendants - workers.length) : 0;
       if (!workers.length && !extra) return "No worker threads for this thread.";
       const lines = workers.map((worker) =>
-        `${worker.threadId} [${worker.status ?? "?"}]${worker.mode ? ` mode=${worker.mode}` : ""}${worker.role ? ` role=${worker.role}` : ""}${worker.taskId ? ` task=${worker.taskId}` : ""}${worker.title ? ` — ${worker.title}` : ""}`);
+        `${worker.threadId} [${worker.status ?? "?"}]${worker.hasPendingInteraction ? " interaction=pending" : ""}${worker.mode ? ` mode=${worker.mode}` : ""}${worker.role ? ` role=${worker.role}` : ""}${worker.taskId ? ` task=${worker.taskId}` : ""}${worker.title ? ` — ${worker.title}` : ""}`);
       if (extra > 0) {
         lines.push(`… and ${extra} more unlisted child threads (list limit 50, total ${descendants})`);
       }

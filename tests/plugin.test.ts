@@ -43,6 +43,13 @@ async function setup(options: {
     spawn?: (args: any) => unknown;
     defaultExecutionOptions?: (args: any) => unknown;
     childSummary?: (args: any) => unknown;
+    interactions?: {
+      list?: (args: any) => unknown;
+      get?: (args: any) => unknown;
+      resolve?: (args: any) => unknown;
+      respond?: (args: any) => unknown;
+      cancel?: (args: any) => unknown;
+    };
   };
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "bb-aks-plugin-"));
@@ -226,6 +233,35 @@ async function setup(options: {
         send: async (args: any) => {
           if (options.threads?.send) return options.threads.send(args);
           return { delivery: "sent" };
+        },
+        interactions: {
+          list: async (args: any) => {
+            if (options.threads?.interactions?.list) return options.threads.interactions.list(args);
+            return [];
+          },
+          get: async (args: any) => {
+            if (options.threads?.interactions?.get) return options.threads.interactions.get(args);
+            const listed = options.threads?.interactions?.list
+              ? await options.threads.interactions.list({ threadId: args.threadId })
+              : [];
+            const found = Array.isArray(listed)
+              ? listed.find((item: any) => item?.id === args.interactionId)
+              : undefined;
+            if (!found) throw new Error(`Interaction ${args.interactionId} not found`);
+            return found;
+          },
+          resolve: async (args: any) => {
+            if (options.threads?.interactions?.resolve) return options.threads.interactions.resolve(args);
+            return { id: args.interactionId, status: "resolved", resolution: args.resolution };
+          },
+          respond: async (args: any) => {
+            if (options.threads?.interactions?.respond) return options.threads.interactions.respond(args);
+            return { id: args.interactionId, status: "resolved" };
+          },
+          cancel: async (args: any) => {
+            if (options.threads?.interactions?.cancel) return options.threads.interactions.cancel(args);
+            return { id: args.interactionId, status: "interrupted" };
+          },
         },
         search: async ({ query }: { query: string }) => ({
           active: {
@@ -2280,7 +2316,8 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(orchestrationTools).toEqual(expect.arrayContaining([
       "aks_task_start", "aks_task_done", "aks_task_assign",
       "aks_project_skills_sync", "aks_spawn_worker", "aks_worker_wait",
-      "aks_worker_output", "aks_worker_send", "aks_worker_list", "aks_retro",
+      "aks_worker_output", "aks_worker_send", "aks_worker_list",
+      "aks_worker_interactions", "aks_retro",
     ]));
     expect(orchestrationTools).not.toContain("aks_mode_enter");
     expect(orchestrationTools).not.toContain("aks_task_verify");
@@ -2298,6 +2335,9 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(orchestrator.instructions).toMatch(/aks_spawn_worker/);
     expect(orchestrator.instructions).toMatch(/ready information/i);
     expect(orchestrator.instructions).toMatch(/delegation remains the preferred/i);
+    expect(orchestrator.instructions).toMatch(/aks_worker_interactions/);
+    expect(orchestrator.instructions).toMatch(/supervis|monitor/i);
+    expect(orchestrator.instructions).toMatch(/interactions?|pending/i);
     expect(orchestrator.instructions).not.toMatch(/write the production code/i);
 
     const testWriter = await ctx.harness.behavior.resolveAgentConfiguration(
@@ -2312,6 +2352,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(writerTools).not.toContain("aks_task_done");
     expect(writerTools).not.toContain("aks_task_metrics");
     expect(writerTools).not.toContain("aks_spawn_worker");
+    expect(writerTools).not.toContain("aks_worker_interactions");
     expect(testWriter.instructions).toContain("MOD-1");
     expect(testWriter.instructions).toMatch(/NOT the AKS orchestrator/);
     expect(testWriter.instructions).not.toMatch(/grill-me|Launch them ONLY with aks_spawn_worker/);
@@ -2359,8 +2400,9 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(strategistTools).toEqual(expect.arrayContaining([
       "aks_recall", "aks_remember", "aks_project_status", "aks_strategy", "aks_plan",
       "aks_cycle", "aks_decision", "aks_task_start", "aks_task_done",
-      "aks_spawn_worker", "aks_worker_wait", "aks_worker_list",
+      "aks_spawn_worker", "aks_worker_wait", "aks_worker_list", "aks_worker_interactions",
     ]));
+    expect(strategist.instructions).toMatch(/aks_worker_interactions/);
     expect(strategist.instructions).toMatch(/strategist|стратег/i);
     expect(strategist.instructions).toMatch(/cycle|цикл/i);
     expect(strategist.instructions).toMatch(/does not force Plan mode/i);
@@ -2992,6 +3034,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       ["aks_worker_send", { threadId: "thr_meta_worker", message: "hello" }, "threads.send"],
       ["aks_worker_wait", { threadId: "thr_meta_worker", timeoutMs: 10 }, "threads.wait"],
       ["aks_worker_output", { threadId: "thr_meta_worker" }, "threads.output"],
+      ["aks_worker_interactions", { threadId: "thr_meta_worker", action: "list" }, "threads.interactions.list"],
     ] as const) {
       await expect(ctx.harness.behavior.callAgentTool(toolName, input, context))
         .rejects.toThrow(/plugin metadata backend unavailable/i);
@@ -4168,7 +4211,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       providerId: "claude",
       model: "sonnet",
       reasoningLevel: "high",
-      permissionMode: "accept-edits",
+      permissionMode: "full",
       readOnlyCode: false,
       readOnlyMemory: false,
       executionSource: "host",
@@ -4183,7 +4226,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       providerId: "claude",
       model: "sonnet",
       reasoningLevel: "high",
-      permissionMode: "accept-edits",
+      permissionMode: "full",
       title: "Implement ORC-1",
       parentNotifications: "auto",
       pluginMetadata: { aksMode: "worker", aksRole: "implementer", aksTaskId: "ORC-1" },
@@ -4223,7 +4266,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       providerId: "claude",
       model: "sonnet",
       reasoningLevel: "high",
-      permissionMode: "accept-edits",
+      permissionMode: "full",
     });
     expect(verifierSpawnArgs.prompt).toBeUndefined();
     expect(Array.isArray(verifierSpawnArgs.input)).toBe(true);
@@ -4832,6 +4875,309 @@ describe("AKS task scope metadata regression", () => {
     expect(spawnArgs.providerId).toBe("acp-omp");
     expect(spawnArgs.sessionOptions).toBeUndefined();
     expect(spawnArgs.input).toBeUndefined();
+  });
+
+  it("spawns workers with Full access and falls back by provider permission mode capability", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-full-access-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "full-access");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_pmd", name: "Permission Modes BB", sources: [{ path: workspace }] }],
+      threadEnvironmentId: "env_pmd",
+      providers: [
+        {
+          id: "full-provider",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+          composerActions: [{ kind: "plan", command: { trigger: "/", name: "plan", trailingText: " " } }],
+        },
+        {
+          id: "auto-provider",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto"] },
+          composerActions: [],
+        },
+        {
+          id: "edits-provider",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits"] },
+          composerActions: [],
+        },
+        {
+          id: "unreported-provider",
+          available: true,
+          capabilities: {},
+          composerActions: [],
+        },
+      ],
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => ({
+          id: threadId,
+          projectId: "proj_pmd",
+          environmentId: "env_pmd",
+          providerId: "full-provider",
+          title: `Thread ${threadId}`,
+          status: "idle",
+          parentThreadId: null,
+        }),
+      },
+    });
+    ctx.setThreadMode("thr_pmd", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_pmd", name: "Permission Modes", path: workspace, code: "PMD" });
+    const context = { projectId: "proj_pmd", threadId: "thr_pmd" };
+    const started = await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Permission mode fallback", kind: "docs", role: "orchestrator", operationId: "pmd-start" },
+      context,
+    );
+    expect(String(started)).toContain("PMD-1");
+
+    const cases = [
+      { providerId: "full-provider", expected: "full" },
+      { providerId: "auto-provider", expected: "auto" },
+      { providerId: "edits-provider", expected: "accept-edits" },
+      { providerId: "unreported-provider", expected: "full" },
+    ] as const;
+    for (const entry of cases) {
+      await ctx.harness.behavior.callRpc("aks_worker_execution", {
+        threadId: "thr_pmd",
+        providerId: entry.providerId,
+        model: null,
+        reasoningLevel: null,
+        serviceTier: null,
+      });
+      const spawned = JSON.parse(String(await ctx.harness.behavior.callAgentTool(
+        "aks_spawn_worker",
+        { taskId: "PMD-1", role: "implementer", attemptId: `pmd-${entry.providerId}` },
+        context,
+      ))) as Record<string, any>;
+      expect(spawned.permissionMode).toBe(entry.expected);
+      const spawnArgs = ctx.harness.inspection.sdk.callsTo("threads.spawn").at(-1)?.[0] as Record<string, any>;
+      expect(spawnArgs.permissionMode).toBe(entry.expected);
+    }
+  });
+
+  it("lists and resolves pending worker interactions through AKS tools", async () => {
+    const approval = {
+      id: "int_approval",
+      status: "pending",
+      createdAt: 10,
+      payload: {
+        kind: "approval",
+        reason: "Run the test suite",
+        availableDecisions: ["allow_once", "allow_for_session", "deny"],
+        subject: {
+          kind: "command",
+          itemId: "item_1",
+          command: "npm test",
+          cwd: "/workspace",
+          actions: [],
+          sessionGrant: { fileSystem: null, network: { enabled: true } },
+        },
+      },
+    };
+    const permission = {
+      id: "int_permission",
+      status: "pending",
+      createdAt: 11,
+      payload: {
+        kind: "approval",
+        reason: "Need workspace write access",
+        availableDecisions: ["allow_once", "allow_for_session", "deny"],
+        subject: {
+          kind: "permission_grant",
+          itemId: "item_2",
+          toolName: "bash",
+          permissions: { fileSystem: { read: ["/workspace"], write: ["/workspace"] }, network: { enabled: true } },
+        },
+      },
+    };
+    const question = {
+      id: "int_question",
+      status: "pending",
+      createdAt: 12,
+      payload: {
+        kind: "user_question",
+        questions: [{
+          id: "q1",
+          prompt: "Which suite should run?",
+          shortLabel: "Suite",
+          allowFreeText: true,
+          multiSelect: false,
+          required: true,
+          options: [
+            { label: "Unit", value: "unit" },
+            { label: "Full", value: "full" },
+          ],
+        }],
+      },
+    };
+    const plugin = {
+      id: "int_plugin",
+      status: "pending",
+      createdAt: 13,
+      payload: { kind: "plugin", title: "Confirm deployment", data: { env: "staging" } },
+      origin: { kind: "plugin", pluginId: "deploy", rendererId: "confirm" },
+    };
+    const interactions = [approval, permission, question, plugin];
+    const list = vi.fn(async () => interactions);
+    const get = vi.fn(async ({ interactionId }: { interactionId: string }) => {
+      const found = interactions.find((entry) => entry.id === interactionId);
+      if (!found) throw new Error(`Interaction ${interactionId} not found`);
+      return found;
+    });
+    const resolve = vi.fn(async (args: any) => ({ id: args.interactionId, status: "resolved", resolution: args.resolution }));
+    const respond = vi.fn(async (args: any) => ({ id: args.interactionId, status: "resolved" }));
+    const cancel = vi.fn(async (args: any) => ({ id: args.interactionId, status: "interrupted" }));
+    const ctx = await setup({
+      threadMetadata: { thr_int_orch: { aksMode: "orchestrator" } },
+      threads: { interactions: { list, get, resolve, respond, cancel } },
+    });
+    const context = { projectId: "proj_default", threadId: "thr_int_orch" };
+
+    const listed = JSON.parse(String(await ctx.harness.behavior.callAgentTool(
+      "aks_worker_interactions",
+      { threadId: "thr_worker_int", action: "list" },
+      context,
+    ))) as Record<string, any>;
+    expect(listed.count).toBe(4);
+    expect(listed.interactions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "int_approval", kind: "approval", status: "pending" }),
+      expect.objectContaining({ id: "int_question", kind: "user_question", status: "pending" }),
+    ]));
+    expect(listed.interactions.find((entry: any) => entry.id === "int_approval")?.subject?.command).toBe("npm test");
+    expect(listed.interactions.find((entry: any) => entry.id === "int_question")?.questions?.[0]?.prompt)
+      .toBe("Which suite should run?");
+
+    await ctx.harness.behavior.callAgentTool(
+      "aks_worker_interactions",
+      { threadId: "thr_worker_int", action: "approve", interactionId: "int_approval" },
+      context,
+    );
+    expect(resolve).toHaveBeenLastCalledWith(expect.objectContaining({
+      threadId: "thr_worker_int",
+      interactionId: "int_approval",
+      resolution: { decision: "allow_once", grantedPermissions: null },
+    }));
+
+    await ctx.harness.behavior.callAgentTool(
+      "aks_worker_interactions",
+      { threadId: "thr_worker_int", action: "grant", interactionId: "int_permission", scope: "session" },
+      context,
+    );
+    expect(resolve).toHaveBeenLastCalledWith(expect.objectContaining({
+      threadId: "thr_worker_int",
+      interactionId: "int_permission",
+      resolution: { decision: "allow_for_session", grantedPermissions: permission.payload.subject.permissions },
+    }));
+
+    await ctx.harness.behavior.callAgentTool(
+      "aks_worker_interactions",
+      { threadId: "thr_worker_int", action: "deny", interactionId: "int_approval" },
+      context,
+    );
+    expect(resolve).toHaveBeenLastCalledWith(expect.objectContaining({
+      resolution: { decision: "deny" },
+    }));
+
+    await ctx.harness.behavior.callAgentTool(
+      "aks_worker_interactions",
+      {
+        threadId: "thr_worker_int",
+        action: "answer",
+        interactionId: "int_question",
+        answers: { q1: { selected: ["unit"], freeText: "Keep it fast" } },
+      },
+      context,
+    );
+    expect(resolve).toHaveBeenLastCalledWith(expect.objectContaining({
+      interactionId: "int_question",
+      resolution: { kind: "user_answer", answers: { q1: { selected: ["unit"], freeText: "Keep it fast" } } },
+    }));
+
+    await ctx.harness.behavior.callAgentTool(
+      "aks_worker_interactions",
+      { threadId: "thr_worker_int", action: "respond", interactionId: "int_plugin", value: { approve: true } },
+      context,
+    );
+    expect(respond).toHaveBeenLastCalledWith(expect.objectContaining({
+      threadId: "thr_worker_int",
+      interactionId: "int_plugin",
+      value: { approve: true },
+    }));
+
+    await ctx.harness.behavior.callAgentTool(
+      "aks_worker_interactions",
+      { threadId: "thr_worker_int", action: "cancel", interactionId: "int_plugin" },
+      context,
+    );
+    expect(cancel).toHaveBeenLastCalledWith(expect.objectContaining({
+      threadId: "thr_worker_int",
+      interactionId: "int_plugin",
+    }));
+
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_worker_interactions",
+      { threadId: "thr_worker_int", action: "list" },
+      { projectId: "proj_default", threadId: "thr_int_worker" },
+    )).rejects.toThrow(/not available|mode is off/i);
+  });
+
+  it("returns pending worker interactions from aks_worker_wait instead of waiting for a timeout", async () => {
+    const pending = [{
+      id: "int_wait",
+      status: "pending",
+      createdAt: 20,
+      payload: {
+        kind: "approval",
+        reason: "Allow shell command",
+        availableDecisions: ["allow_once", "deny"],
+        subject: {
+          kind: "command",
+          itemId: "item_wait",
+          command: "npm test",
+          cwd: "/workspace",
+          actions: [],
+          sessionGrant: null,
+        },
+      },
+    }];
+    const wait = vi.fn(async () => await new Promise(() => {}));
+    const ctx = await setup({
+      threadMetadata: { thr_wait_orch: { aksMode: "orchestrator" } },
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => ({
+          id: threadId,
+          projectId: "proj_default",
+          environmentId: null,
+          providerId: "provider_default",
+          title: `Thread ${threadId}`,
+          status: "active",
+          hasPendingInteraction: threadId === "thr_wait_busy",
+          parentThreadId: null,
+        }),
+        wait,
+        interactions: { list: vi.fn(async () => pending) },
+      },
+    });
+    const started = Date.now();
+    const result = JSON.parse(String(await ctx.harness.behavior.callAgentTool(
+      "aks_worker_wait",
+      { threadId: "thr_wait_busy", timeoutMs: 30_000 },
+      { projectId: "proj_default", threadId: "thr_wait_orch" },
+    ))) as Record<string, any>;
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(result).toMatchObject({
+      threadId: "thr_wait_busy",
+      status: "waiting_for_interaction",
+      hasPendingInteraction: true,
+    });
+    expect(result.interactions).toEqual([
+      expect.objectContaining({ id: "int_wait", kind: "approval", status: "pending" }),
+    ]);
+    expect(result.nextAction).toMatch(/aks_worker_interactions/);
+    expect(wait).not.toHaveBeenCalled();
   });
 });
 

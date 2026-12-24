@@ -299,6 +299,8 @@ function OverviewTab({
   const maxDay = Math.max(1, ...days);
   const scored = data.tasks.filter((task) => task.status === "done" && task.score !== null);
   const accepted = scored.filter((task) => (task.score ?? 0) >= 8).length;
+  const notAccepted = scored.length - accepted;
+  const qualityMax = Math.max(1, scored.length);
   const pending = data.counts.memoriesProposed + data.counts.memoriesDisputed;
   const nodeStatus = data.activation.ready
     ? t("ready")
@@ -342,8 +344,18 @@ function OverviewTab({
       </Card>
 
       <h2 className="mb-2 mt-5 text-[15px] font-semibold">{t("work-quality")}</h2>
-      <Row left={t("accepted-on-the-first-check")} right={t("p0-of-p1", { p0: accepted, p1: scored.length })} />
-      <progress className="w-full accent-primary" value={accepted} max={Math.max(1, scored.length)} />
+      <div className="my-3 flex h-2.5 w-full overflow-hidden rounded-full bg-muted">
+        <div className="h-full bg-primary" style={{ width: `${(accepted / qualityMax) * 100}%` }} />
+        <div className="h-full bg-primary" style={{ width: `${(notAccepted / qualityMax) * 100}%` }} />
+      </div>
+      <Row
+        left={t("accepted-on-the-first-check")}
+        right={`${t("p0-of-p1", { p0: accepted, p1: scored.length })} · ${Math.round((accepted / qualityMax) * 100)}%`}
+      />
+      <Row
+        left={t("not-accepted-on-first-check")}
+        right={`${t("p0-of-p1", { p0: notAccepted, p1: scored.length })} · ${Math.round((notAccepted / qualityMax) * 100)}%`}
+      />
       <Row
         left={t("need-a-decision")}
         right={(

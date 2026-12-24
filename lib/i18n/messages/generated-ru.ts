@@ -270,6 +270,7 @@ export const generatedRu: Partial<Record<CatalogKey, string>> = {
   "no-savings-expected-for-this-catalog": "для этого каталога экономия не ожидается",
   "no-strategies-or-plans-yet": "Стратегий и планов пока нет.",
   "no-tasks": "Нет задач",
+  "not-accepted-on-first-check": "Не принято на первый срез",
   "not-adopted": "Не внедрён",
   "not-bound": "не привязан",
   "not-done": "не выполнено",
