@@ -2614,11 +2614,17 @@ function ContextTab({ data }: { data: DashboardData }) {
         </small>
       </Card>
       <h2 className="mb-2 mt-2 text-[15px] font-semibold">{t("context-composition-estimate-per-request")}</h2>
+      <div className="my-3 flex h-2.5 w-full overflow-hidden rounded-full bg-muted">
+        {items.map((item) => (
+          <div key={item.label} className="h-full bg-primary" style={{ width: `${(item.value / max) * 100}%` }} />
+        ))}
+      </div>
       {items.map((item) => (
-        <div key={item.label}>
-          <Row left={item.label} right={t("p0-tokens-2", { p0: formatNumber(item.value) })} />
-          <progress className="w-full accent-primary" value={item.value} max={max} />
-        </div>
+        <Row
+          key={item.label}
+          left={item.label}
+          right={`${t("p0-tokens-2", { p0: formatNumber(item.value) })} · ${Math.round((item.value / max) * 100)}%`}
+        />
       ))}
       <small className="mt-2 block text-xs text-muted-foreground">
         {t("skill")} {context.skillName} ≈ {formatNumber(context.skillTokens)} {t("tokens-are-loaded-per-request")}
