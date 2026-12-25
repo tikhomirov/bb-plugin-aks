@@ -56,7 +56,7 @@ bb aks recall "preview exports CSV" --scope project --project "$project_id"
 
 ## Граница версий
 
-Вендоренное ядро AKS в этом плагине — `tikhomirov/aks@3bc05bb48e793eb391fe0a65dbcb13d144594d43` (см. `source` в `vendor/aks-core.json`); BB предоставляет только синхронизацию трекера Jira. GitHub Issues и Confluence — только в standalone AKS CLI, в BB-плагин они не включаются.
+Вендоренное ядро AKS в этом плагине — `tikhomirov/aks@cfe902c4d1d63c5d4c46694465989588a81caec0` (см. `source` в `vendor/aks-core.json`); BB предоставляет только синхронизацию трекера Jira. GitHub Issues и Confluence — только в standalone AKS CLI, в BB-плагин они не включаются.
 
 | Режим | Назначение |
 | --- | --- |
