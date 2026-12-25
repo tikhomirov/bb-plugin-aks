@@ -1223,6 +1223,8 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     });
     const deployNeed = result.skillAnalysis.needs.find((need: { id: string }) => need.id === "deploy");
     expect(deployNeed?.coveredBy).toContain("deploy-check");
+    const frontendNeed = result.skillAnalysis.needs.find((need: { id: string }) => need.id === "frontend");
+    expect(frontendNeed?.coveredBy).not.toContain("design-direction");
     expect(result.skillAnalysis.draftsCreated).toContain("project-frontend-ui");
     expect(result.skillAnalysis.draftsCreated).not.toContain("project-deploy");
     const draft = await readFile(

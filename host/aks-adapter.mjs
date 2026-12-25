@@ -1105,10 +1105,14 @@ function analyzeProjectSkillNeeds(store, context, project, prompts) {
   for (const topic of PROJECT_SKILL_TOPICS) {
     const hits = analysisTexts.filter((text) => topic.pattern.test(text)).length;
     if (hits < 2) continue;
+    // Coverage is a skill identity match (topic name/id in the skill name),
+    // not a keyword scan over arbitrary descriptions: global design/style
+    // skills such as design-direction mention "UI" but do not replace a
+    // project-specific frontend implementation procedure.
     const coveredBy = [...new Set(existing
       .filter((row) => row.name === topic.name
-        || topic.pattern.test(`${row.name} ${row.description ?? ''}`)
-        || String(row.name).includes(topic.id))
+        || String(row.name).includes(topic.id)
+        || topic.pattern.test(String(row.name)))
       .map((row) => row.name))];
     const need = { id: topic.id, title: topic.title, hits, coveredBy, draft: null };
     if (!coveredBy.length) {
