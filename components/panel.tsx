@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { LOCALES, LOCALE_LABELS, t, type MessageKey } from "@/lib/i18n";
+import { LOCALES, LOCALE_LABELS, applyLocale, normalizeLocale, t, type MessageKey } from "@/lib/i18n";
 import { createPortal } from "react-dom";
 import {
   experimental_ProviderModelPicker as ProviderModelPicker,
@@ -2788,10 +2788,35 @@ function SettingsTab({
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const settingsKey = JSON.stringify(data.settings);
+  const previewLocaleRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!dirty) setForm(data.settings);
   }, [settingsKey, dirty, data.settings]);
+
+  useEffect(() => {
+    return () => {
+      if (previewLocaleRef.current !== null) {
+        applyLocale(normalizeLocale(previewLocaleRef.current));
+      }
+    };
+  }, []);
+
+  const applyPreviewLocale = (locale: string) => {
+    if (previewLocaleRef.current === null) previewLocaleRef.current = data.settings.uiLanguage;
+    applyLocale(normalizeLocale(locale));
+  };
+
+  const resetForm = () => {
+    setDirty(false);
+    setForm(data.settings);
+    setError(null);
+    setMessage(null);
+    if (previewLocaleRef.current !== null) {
+      applyLocale(normalizeLocale(data.settings.uiLanguage));
+      previewLocaleRef.current = null;
+    }
+  };
 
   const save = () => {
     setSaving(true);
@@ -2806,6 +2831,7 @@ function SettingsTab({
       autoHealProjects: form.autoHealProjects,
     }).then(() => {
       setDirty(false);
+      previewLocaleRef.current = null;
       setMessage(t("settings-saved-activation-rechecked"));
       onSaved();
     }, (cause: unknown) => {
@@ -2824,8 +2850,10 @@ function SettingsTab({
             aria-label={t("settings.language")}
             value={form.uiLanguage}
             onChange={(event) => {
+              const nextLocale = event.target.value;
               setDirty(true);
-              setForm({ ...form, uiLanguage: event.target.value });
+              setForm({ ...form, uiLanguage: nextLocale });
+              applyPreviewLocale(nextLocale);
             }}
             className={cn(inputClass, "cursor-pointer")}
           >
@@ -2870,12 +2898,7 @@ function SettingsTab({
         </Btn>
         <Btn
           disabled={saving || !dirty}
-          onClick={() => {
-            setDirty(false);
-            setForm(data.settings);
-            setError(null);
-            setMessage(null);
-          }}
+          onClick={resetForm}
         >
           {t("reset")}
         </Btn>

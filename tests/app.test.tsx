@@ -1292,6 +1292,43 @@ describe("AKS Memory page", () => {
     }
   });
 
+  it("applies interface language immediately when changed in settings without saving", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const settingsUpdate = vi.fn(async () => ({ settings: base.settings, activation: base.activation }));
+    const slot = renderSlot(loaded.navPanels[0]!, { subPath: "", experimental_search: "?tab=settings" }, {
+      rpc: {
+        dashboard: () => base,
+        settings_update: settingsUpdate,
+        activation_refresh: () => base.activation,
+        semantic_status: vi.fn(async () => ({
+          enabled: false, provider: "command", cmd: "", model: "", dimensions: 0, minScore: 0.25, embeddings: 0,
+        })),
+      },
+      context: { projectId: null, threadId: null },
+      realtimeConnectionState: "connected",
+    });
+    try {
+      await slot.findByText("AKS Memory");
+      const language = (await slot.findByRole("combobox", { name: "Язык интерфейса" })) as HTMLSelectElement;
+      expect(language.value).toBe("ru");
+
+      fireEvent.change(language, { target: { value: "en" } });
+
+      // Language must switch immediately, before Save and check.
+      await slot.findByRole("button", { name: "Save and check" });
+      expect(settingsUpdate).not.toHaveBeenCalled();
+
+      // Reset should restore the saved language.
+      fireEvent.click(slot.getByRole("button", { name: "Reset" }));
+      await slot.findByRole("combobox", { name: "Язык интерфейса" });
+      await slot.findByRole("button", { name: "Сохранить и проверить" });
+    } finally {
+      setLocale("ru");
+      slot.lifecycle.unmount();
+    }
+  });
+
   it("filters projects, opens project details and fixes a duplicate", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const base = dashboard();
