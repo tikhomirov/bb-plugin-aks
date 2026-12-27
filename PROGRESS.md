@@ -2,6 +2,30 @@
 
 ## 2026-12-28
 
+### Этап 4: разделение политики и сборки промптов — done
+
+- `lib/prompts.ts`: сборка системных промптов (`coreInstructionBlock`,
+  `modeInstructionBlock`, `instructionsForState`), описаний инструментов
+  (`renderToolInstructions`), AI-helper (`renderSkillAiPrompt`),
+  spawn-промпта воркера (`renderWorkerSpawnPrompt`) и контекста проекта
+  (`renderProjectContext`) через `renderPrompt` из `lib/prompt-templates.ts`.
+- `lib/role-policy.ts`: очищена от всех текстов инструкций; хранит только
+  таблицу ролей/режимов, политики доступа, `modeInstructionBlockId` и без
+  зависимости от `node:fs` (безопасно для браузерного бандла `app.tsx`).
+- `lib/thread-context.ts`: совместимые реэкспорты из `role-policy.ts` и
+  `prompts.ts`.
+- `server.ts`: `TOOL_INSTRUCTIONS`, `buildSkillAiPrompt`, inline-сборка
+  промпта воркера и `projectContribution` переведены на `lib/prompts.ts`.
+- `lib/prompt-templates.ts`: порядок подстановки исправлен так, чтобы пустые
+  строки параметров обрезались `trim()`, а пользовательские переносы строк в
+  значениях не искажались.
+- `tests/role-policy.test.ts`: добавлено 5 тестов (разделение `role-policy.ts`
+  без `node:fs`, права доступа по таблице ролей, дедупликация блоков,
+  отключённые модули и пустые опциональные блоки).
+
+Проверено: `npm run typecheck` и `npm test` (12 файлов, 203 теста) зелёные,
+все 20 baseline-снимков байт-идентичны.
+
 ### Этап 3: Markdown-шаблоны `prompts/**/*.md` — done
 
 - Созданы 23 файла шаблонов в `prompts/`:

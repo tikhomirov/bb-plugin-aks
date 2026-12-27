@@ -8,7 +8,7 @@
 
 Slug навыка: {{skillName}}
 
-Область: {{skillScope}}
+Область: {{skillScope}} навык
 
 Текущее описание:
 """

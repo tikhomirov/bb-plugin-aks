@@ -332,10 +332,11 @@ export function renderPrompt<K extends PromptTemplateId>(
   const section = extractSection(id, entry, raw, options.section);
   const withBlocks = applyBlocks(id, entry, section, options.include);
   assertExactParams(id, entry, section);
-  const rendered = withBlocks.replace(PLACEHOLDER, (_, name: string) => (
+  const collapsed = withBlocks.replace(/\n{3,}/g, "\n\n");
+  const rendered = collapsed.replace(PLACEHOLDER, (_, name: string) => (
     (params as Record<string, string>)[name]!
   ));
-  return rendered.replace(/\n{3,}/g, "\n\n").trim();
+  return rendered.trim();
 }
 
 /** Registered template ids — the only ids renderPrompt accepts. */
