@@ -1,0 +1,1 @@
+Independent verifier only, on the current artifact and a different thread from the assignee and every executor. Set fail=true with a note when evidence is missing, stale or from another revision; never claim human approval.

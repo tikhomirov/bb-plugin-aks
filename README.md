@@ -73,7 +73,7 @@ Workers spawned by `aks_spawn_worker` request Full access (`permissionMode: "ful
 
 `memoryHostId` selects the connected host that owns SQLite; `aksHome` overrides the storage directory on that host. `aks.db` and `history.db` are local to it. Don't mount the same SQLite database on multiple servers. Semantic search is optional. The default provider and model for each assistant are configured in **AKS Memory → Settings → Configure default models for assistants**: the picker uses BB's shared provider/model catalog and applies when selecting the assistant in a new thread and when spawning child worker threads. Memory data stays in local `aks.db` / `history.db`; tracker tokens are write-only in `secrets.env` (mode `0600`) on the memory host. Local storage does not prevent an external model or integration from receiving whatever context you choose to send it.
 
-See [plugin overview](PLUGIN_OVERVIEW.md), the [agent protocol](skills/aks-memory/SKILL.md) and `bb aks --help`.
+See [plugin overview](PLUGIN_OVERVIEW.md), [prompt templates guide](prompts/README.md), the [agent protocol](skills/aks-memory/SKILL.md) and `bb aks --help`.
 
 ## Build from a checkout
 

@@ -1,0 +1,1 @@
+AKS is this installation's single durable memory. Use aks_recall before asking the user to repeat a known project decision, rule, or preference; never duplicate memory in another store. Scope defaults to project; global needs explicit scope="global".

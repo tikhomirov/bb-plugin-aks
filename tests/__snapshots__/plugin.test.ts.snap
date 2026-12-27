@@ -1,0 +1,155 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`system prompt snapshots via the harness (before refactor) > keeps AI-helper prompts byte-identical for every target > skill-ai-prompts 1`] = `
+[
+  "Ты — аккуратный редактор навыков AKS для AI-агентов.
+
+Обнови только поле «Когда использовать» (description): одно-два точных предложения-триггера, объясняющих, когда агенту открывать навык. Сохрани язык оригинала.
+
+Не вызывай инструменты, не читай и не изменяй файлы, не запускай команды: это чисто текстовая редакция. Не выдумывай факты о проекте и не добавляй YAML frontmatter.
+
+Ограничения: описание не длиннее 180 символов и обязательно с триггером «Use when…» или «Используй…»; процедура не короче 40 и не длиннее 8000 символов; описание и процедура вместе не длиннее 8000 символов.
+
+Slug навыка: release-check
+
+Область: проектный навык
+
+Текущее описание:
+"""
+Use when checking release.
+"""
+
+Текущая процедура (Markdown):
+"""
+1. Старый шаг.
+"""
+
+Верни строго:
+<<<AKS_DESCRIPTION>>>
+итоговое описание
+<<<AKS_END>>>
+
+Верни только итоговый результат в указанном формате, без пояснений вокруг.",
+  "Ты — аккуратный редактор навыков AKS для AI-агентов.
+
+Обнови только процедуру навыка (Markdown): сделай шаги конкретными, проверяемыми и практичными, сохрани полезные детали и язык оригинала.
+
+Не вызывай инструменты, не читай и не изменяй файлы, не запускай команды: это чисто текстовая редакция. Не выдумывай факты о проекте и не добавляй YAML frontmatter.
+
+Ограничения: описание не длиннее 180 символов и обязательно с триггером «Use when…» или «Используй…»; процедура не короче 40 и не длиннее 8000 символов; описание и процедура вместе не длиннее 8000 символов.
+
+Slug навыка: release-check
+
+Область: проектный навык
+
+Текущее описание:
+"""
+Use when checking release.
+"""
+
+Текущая процедура (Markdown):
+"""
+1. Старый шаг.
+"""
+
+Верни строго:
+<<<AKS_BODY>>>
+итоговая процедура в Markdown
+<<<AKS_END>>>
+
+Верни только итоговый результат в указанном формате, без пояснений вокруг.",
+  "Ты — аккуратный редактор навыков AKS для AI-агентов.
+
+Обнови навык целиком: согласуй описание «Когда использовать» и процедуру между собой, сохрани смысл и язык оригинала, сделай шаги конкретными и проверяемыми.
+
+Не вызывай инструменты, не читай и не изменяй файлы, не запускай команды: это чисто текстовая редакция. Не выдумывай факты о проекте и не добавляй YAML frontmatter.
+
+Ограничения: описание не длиннее 180 символов и обязательно с триггером «Use when…» или «Используй…»; процедура не короче 40 и не длиннее 8000 символов; описание и процедура вместе не длиннее 8000 символов.
+
+Slug навыка: release-check
+
+Область: проектный навык
+
+Текущее описание:
+"""
+Use when checking release.
+"""
+
+Текущая процедура (Markdown):
+"""
+1. Старый шаг.
+"""
+
+Верни строго:
+<<<AKS_DESCRIPTION>>>
+итоговое описание
+<<<AKS_BODY>>>
+итоговая процедура в Markdown
+<<<AKS_END>>>
+
+Верни только итоговый результат в указанном формате, без пояснений вокруг.",
+]
+`;
+
+exports[`system prompt snapshots via the harness (before refactor) > keeps per-tool instruction texts byte-identical > tool-instruction-names 1`] = `
+[
+  "aks_history",
+  "aks_project_status",
+  "aks_recall",
+  "aks_remember",
+  "aks_skills",
+  "aks_strategy",
+  "aks_task_done",
+  "aks_task_verify",
+  "aks_tracker_status",
+]
+`;
+
+exports[`system prompt snapshots via the harness (before refactor) > keeps per-tool instruction texts byte-identical > tool-instructions 1`] = `
+{
+  "aks_history": "Search past discussions outside current context; BB results are filtered to the current project and the response notes partial pages.",
+  "aks_project_status": "Inspect the current project binding: path, code, quality.yml, gates and duplicates. Fix a pathless or duplicate binding before gated task operations.",
+  "aks_recall": "AKS is this installation's single durable memory. Use aks_recall before asking the user to repeat a known project decision, rule, or preference; never duplicate memory in another store. Scope defaults to project; global needs explicit scope="global".",
+  "aks_remember": "Store only confirmed durable knowledge; keep one fact per memory with a stable key. For replacement call aks_get first and pass the current expectedRevision with replace: true.",
+  "aks_skills": "Inspect active skills before inventing a procedure. When the skills router is on, browse fixed categories first (action=categories, then list category=..., then get name=...); the full catalog is intentionally hidden. Drafts stay inactive until a person promotes them; global skills are managed by the human. Online results are suggestions only — ask the user before installing anything.",
+  "aks_strategy": "Product direction and planning: aks_strategy (vision, value, goals, metrics, guardrails), aks_plan, aks_cycle and aks_decision. Check aks_cycle action=status before another cycle and stop when it recommends stop or guardrails regress; blocking decisions block task start/unblock.",
+  "aks_task_done": "Evidence must come from real aks_task_run runs (RED expect=fail with reason, GREEN expect=pass on the current artifact); claims without runs do not satisfy gates. aks_task_done requires all TDD, DoD, report, verifier and required human review gates; it is idempotent with operationId and expectedRevision.",
+  "aks_task_verify": "Independent verifier only, on the current artifact and a different thread from the assignee and every executor. Set fail=true with a note when evidence is missing, stale or from another revision; never claim human approval.",
+  "aks_tracker_status": "Use aks_tracker_status to inspect accounts (no secrets), bindings, counters, conflicts, recent sync jobs and external links. aks_tracker_sync only enqueues a job: queued does not mean synced; check aks_tracker_status for the outcome. Resolve conflicts only after the human chooses local/remote/merge and confirms with confirm=true; gated tasks cannot be closed from the tracker.",
+}
+`;
+
+exports[`system prompt snapshots via the harness (before refactor) > keeps the contributed project context byte-identical > project-context 1`] = `
+"### AKS project context
+Project: Context (code CTX), path <workspace>
+Active AKS tasks: none
+Quality gates: tdd, dor, dod"
+`;
+
+exports[`system prompt snapshots via the harness (before refactor) > keeps the worker spawn prompt byte-identical > worker-spawn-prompt 1`] = `
+"You are an AKS worker with role implementer for task SNP-1 in BB.
+
+Project: Snapshot (SNP); path: <workspace>.
+
+Quality gates: TDD=true DoR=true DoD=true; quality.yml: <workspace>/.ai/quality.yml.
+
+Task: SNP-1 [in_progress] Snapshot spawn prompt
+
+DoR: not filled
+
+TDD: failing_test_exists=false tests_pass=false artifact=6ffcc825b3e68e8cd7305e422575974df5af90d9001e3200a0c156be9d5e9ff7 verifier=none
+
+Your role and duties: Implement the minimal change in the working copy that makes the RED test GREEN. Record the real GREEN run with aks_task_run kind=test expect=pass command=<test command>, metrics with aks_task_metrics, checks with aks_task_run kind=check and the report with aks_task_report. Fill .ai/reports/<ID>.md with RED/GREEN evidence. Do not call aks_task_verify or aks_task_done.
+
+Evidence is accepted only from real aks_task_run runs on the current revision; legacy aks_task_record_test/aks_task_check claims do not close gates.
+
+Available AKS tools: aks_recall, aks_get, aks_history, aks_remember, aks_skills, aks_tracker_status, aks_project_status, aks_task_get, aks_tdd_status, aks_task_run, aks_task_record_test, aks_task_metrics, aks_task_check, aks_task_report. Call them as native BB tools, not through the shell.
+
+Project skills: inspect them through aks_skills action=list/search/get (project skills take priority; global skills are read-only and managed by the human).
+
+Forbidden: starting provider subagents, background processes or shell \`bb thread spawn\`; calling tools outside your role; changing global skills.
+
+Additional instruction from the orchestrator: Keep RED/GREEN evidence.
+
+Finish with a concise report: what was done, which checks were run and the result plus the report path when applicable. Task ID: SNP-1."
+`;
