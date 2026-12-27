@@ -5763,3 +5763,94 @@ describe("AKS skill AI updates", () => {
     expect(tooLongBody.message).toMatch(/8000/);
   });
 });
+
+describe("system prompt snapshots via the harness (before refactor)", () => {
+  it("keeps per-tool instruction texts byte-identical", async () => {
+    const ctx = await setup();
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    const instructions = Object.fromEntries(
+      ctx.harness.inspection.registrations.agentTools
+        .filter((tool) => Boolean(tool.instructions))
+        .map((tool) => [tool.name, String(tool.instructions)]),
+    );
+    expect(Object.keys(instructions).sort()).toMatchSnapshot("tool-instruction-names");
+    expect(instructions).toMatchSnapshot("tool-instructions");
+  });
+
+  it("keeps the worker spawn prompt byte-identical", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-snap-spawn-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot);
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_snap_spawn", name: "Snapshot BB", sources: [{ path: workspace }] }],
+      threadEnvironmentId: "env_snap",
+    });
+    ctx.setThreadMode("thr_orch", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_snap", name: "Snapshot", path: workspace, code: "SNP" });
+    const context = { projectId: "proj_snap_spawn", threadId: "thr_orch" };
+    await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Snapshot spawn prompt", kind: "docs", role: "orchestrator", operationId: "snap-spawn-start" },
+      context,
+    );
+    await ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "SNP-1", role: "implementer", prompt: "Keep RED/GREEN evidence." },
+      context,
+    );
+    const spawnArgs = ctx.harness.inspection.sdk.callsTo("threads.spawn")[0]![0] as Record<string, any>;
+    expect(String(spawnArgs.prompt).split(workspace).join("<workspace>"))
+      .toMatchSnapshot("worker-spawn-prompt");
+  });
+
+  it("keeps AI-helper prompts byte-identical for every target", async () => {
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_ai", name: "AI Project", sources: [{ path: "/tmp/ai" }] }],
+      threadProjectId: "proj_ai",
+      threads: {
+        spawn: (args: any) => ({ id: `thr_ai_${String(args.title)}`, status: "running", title: args.title }),
+        output: () => ({ output: "<<<AKS_END>>>" }),
+      },
+    });
+    for (const target of ["description", "body", "skill"] as const) {
+      await ctx.harness.behavior.callRpc("skills_ai_update", {
+        target,
+        name: "release-check",
+        description: "Use when checking release.",
+        body: "1. Старый шаг.",
+        skillScope: "project",
+        projectId: "proj_ai",
+      });
+    }
+    const prompts = ctx.harness.inspection.sdk.callsTo("threads.spawn")
+      .map((call) => String((call[0] as Record<string, any>).prompt ?? ""));
+    expect(prompts).toHaveLength(3);
+    expect(prompts).toMatchSnapshot("skill-ai-prompts");
+  });
+
+  it("keeps the contributed project context byte-identical", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-snap-context-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "ctx");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_snap_ctx", name: "Context BB", sources: [{ path: workspace }] }],
+    });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_ctx", name: "Context", code: "CTX", path: workspace });
+    await ctx.harness.behavior.callRpc("projects_binding", {
+      action: "bind",
+      projectId: "proj_snap_ctx",
+      aksProjectId: "p_ctx",
+    });
+    const provider = ctx.harness.inspection.registrations.instructionProvider as
+      ((context: { threadId: string; projectId: string }) => string | null) | null;
+    expect(provider).toBeTypeOf("function");
+    provider!({ threadId: "thr_ctx", projectId: "proj_snap_ctx" });
+    await vi.waitFor(() => {
+      expect(provider!({ threadId: "thr_ctx", projectId: "proj_snap_ctx" })).toContain("code CTX");
+    }, { timeout: 5000 });
+    const contributed = String(provider!({ threadId: "thr_ctx", projectId: "proj_snap_ctx" }));
+    expect(contributed.split(workspace).join("<workspace>")).toMatchSnapshot("project-context");
+  });
+});
