@@ -2,6 +2,13 @@
 
 ## 2026-12-28
 
+### Этап 7: финальный regression, reload и PR — done
+
+- `npm test`: 12 тестовых файлов, 203/203 passed (включая 20 byte-identical снимков).
+- `npm run typecheck`: зелёный (`tsc --noEmit`).
+- `bb plugin build "$PWD" && bb plugin reload aks`: чистая сборка и reload успешны.
+- Ветка `refactor/prompts-markdown` готова к push и открытию PR в `main`.
+
 ### Этап 6: документация — done
 
 - `prompts/README.md`: раскладка `prompts/`, синтаксис `{{param}}` и маркеров
