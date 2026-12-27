@@ -2,6 +2,42 @@
 
 ## 2026-12-28
 
+### Этап 3: Markdown-шаблоны `prompts/**/*.md` — done
+
+- Созданы 23 файла шаблонов в `prompts/`:
+  - `common/`: `memory.md`, `delegation.md`, `supervision.md`, `worker.md`;
+  - `roles/`: `off.md`, `strategist.md`, `orchestrator.md`, `planner.md`,
+    `test-writer.md`, `implementer.md`, `verifier.md`, `researcher.md`
+    (у каждой worker-роли секции `mode` и `spawn` в одном файле);
+  - `helpers/`: `skill-ai.md`, `skill-description.md`, `skill-body.md`,
+    `skill-full.md`;
+  - `workflows/`: `worker-start.md`, `project-context.md`;
+  - `tools/`: `recall.md`, `remember.md`, `history.md`, `skills.md`, `tdd.md`,
+    `verify.md`, `project.md`, `strategy.md`, `tracker.md`.
+- Имя блока `readOnly` приведено к kebab-case `read-only` (по контракту
+  регулярки загрузчика `[a-z0-9-]+`).
+- Тест в `tests/prompt-templates.test.ts` проверяет наличие на диске и
+  валидный рендер каждого из 23 зарегистрированных шаблонов.
+
+### Этап 2: загрузчик и реестр шаблонов — done
+
+- `lib/prompt-templates.ts`: явный реестр `PROMPT_TEMPLATES` (23 id: common,
+  core, mode, role, helper, workflow, tool) с литеральными путями `prompts/`,
+  декларацией параметров и опциональных секций/блоков; `renderPrompt(id,
+  params, options)` — синхронная загрузка с кэшем, проверками (неизвестный id,
+  отсутствие файла, лишние/пропущенные/не-строковые параметры, дрейф
+  плейсхолдеров, дубликаты секций/блоков), без eval и двойной подстановки
+  значений; `PromptTemplateError` — отдельный тип ошибки.
+- `tests/prompt-templates.test.ts`: 8 тестов на контракт реестра и загрузчика
+  (реестр, отсутствие файла, подстановка, пустые/пропущенные/лишние
+  параметры, дрейф плейсхолдеров, секции, блоки, детерминизм).
+- Тест нашёл баг: при включённом блоке маркеры комментариев оставались в
+  выводе — исправлено (маркеры вырезаются всегда).
+
+Проверено: typecheck зелёный; baseline-снимки не затронуты (этап 3 впереди).
+
+## 2026-12-28
+
 ### Этап 1: baseline snapshot-тесты — done
 
 Зафиксированы снимки ДО рефакторинга. Любой последующий расхождение снимка =

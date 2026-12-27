@@ -6,9 +6,9 @@
 | # | Этап | Статус |
 |---|---|---|
 | 1 | Baseline snapshot-тесты всех системных промптов (до рефакторинга) | done |
-| 2 | Загрузчик и реестр шаблонов (`lib/prompt-templates.ts`) + тесты | in progress |
-| 3 | Перенос текста в `prompts/**/*.md` без изменения снимков | todo |
-| 4 | `role-policy.ts` / `server.ts` выбирают ID шаблона и передают данные | todo |
+| 2 | Загрузчик и реестр шаблонов (`lib/prompt-templates.ts`) + тесты | done |
+| 3 | Перенос текста в `prompts/**/*.md` без изменения снимков | done |
+| 4 | `role-policy.ts` / `server.ts` выбирают ID шаблона и передают данные | in progress |
 | 5 | Упаковка: `prompts/` в распространяемых пакетах, чистая сборка, vendor:core | todo |
 | 6 | Документация: где редактировать, как добавлять, как проверять | todo |
 | 7 | Полный regression suite, reload плагина в BB, PR | todo |

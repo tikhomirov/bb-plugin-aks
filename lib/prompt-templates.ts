@@ -65,7 +65,7 @@ export const PROMPT_TEMPLATES = {
       "duties", "tools", "extra",
       "finishReport", "finishTask",
     ],
-    blocks: ["task-bound", "task-unbound", "dor", "tdd", "skills", "readOnly", "extra"],
+    blocks: ["task-bound", "task-unbound", "dor", "tdd", "skills", "read-only", "extra"],
   },
   "workflow/project-context": {
     file: "workflows/project-context.md",

@@ -1,0 +1,1 @@
+Evidence must come from real aks_task_run runs (RED expect=fail with reason, GREEN expect=pass on the current artifact); claims without runs do not satisfy gates. aks_task_done requires all TDD, DoD, report, verifier and required human review gates; it is idempotent with operationId and expectedRevision.

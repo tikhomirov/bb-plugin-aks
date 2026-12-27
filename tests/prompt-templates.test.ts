@@ -1,5 +1,5 @@
 // Registry/loader contract for Markdown prompt templates.
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -189,5 +189,19 @@ describe("renderPrompt validation and safety", () => {
     });
     expect(() => renderPrompt("workflow/project-context", baseParams, { root: duplicateBlock }))
       .toThrowError(/duplicate block gates/);
+  });
+
+  it("ships every registered prompts/*.md file and validates its placeholders and markers", async () => {
+    for (const id of PROMPT_TEMPLATE_IDS) {
+      const entry = PROMPT_TEMPLATES[id];
+      const filePath = join(process.cwd(), "prompts", entry.file);
+      await access(filePath);
+      const params = Object.fromEntries(entry.params.map((name) => [name, `[${name}]`]));
+      const sections = "sections" in entry ? entry.sections : [undefined];
+      for (const section of sections) {
+        const rendered = renderPrompt(id, params as never, section ? { section } : {});
+        expect(rendered.length).toBeGreaterThan(0);
+      }
+    }
   });
 });

@@ -1,0 +1,1 @@
+Product direction and planning: aks_strategy (vision, value, goals, metrics, guardrails), aks_plan, aks_cycle and aks_decision. Check aks_cycle action=status before another cycle and stop when it recommends stop or guardrails regress; blocking decisions block task start/unblock.

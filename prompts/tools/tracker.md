@@ -1,0 +1,1 @@
+Use aks_tracker_status to inspect accounts (no secrets), bindings, counters, conflicts, recent sync jobs and external links. aks_tracker_sync only enqueues a job: queued does not mean synced; check aks_tracker_status for the outcome. Resolve conflicts only after the human chooses local/remote/merge and confirms with confirm=true; gated tasks cannot be closed from the tracker.
