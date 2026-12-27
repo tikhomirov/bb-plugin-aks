@@ -2,6 +2,24 @@
 
 ## 2026-12-28
 
+### Этап 5: упаковка и чистая сборка — done
+
+- `npm pack --dry-run`: в tarball входят все 23 файла `prompts/**/*.md` и
+  `skills/`; `dist/` собирается при установке (`bb plugin build`).
+- Чистая сборка в checkout (`rm -rf dist && bb plugin build "$PWD"`) прошла;
+  `dist/app.js` не содержит `node:fs`/`readFileSync`/`prompt-templates` —
+  фронтенд-бандл чист, `lib/role-policy.ts` больше не тянет `node:fs`.
+- `bb plugin reload aks` прошёл, плагин запущен.
+- `npm run vendor:core -- /home/alex/Projects/aks`: runtime не изменился,
+  обновился только sha источника в `vendor/aks-core.json` — откатил
+  метаданные, чтобы не тащить unrelated vendor-обновление в PR.
+- Изоляционная установка вне checkout: распакован tarball в
+  `/tmp/opencode/pkg-check/package`, `npm install --omit=dev`, затем
+  `bb plugin build` — сборка успешна; в собранном `dist/server.js` присутствуют
+  оба кандидата путей (`../prompts/`, `./prompts/`), первичный резолвится в
+  `prompts/` пакета.
+- `bb plugin doctor "$PWD"`: "No SDK packaging problems found."
+
 ### Этап 4: разделение политики и сборки промптов — done
 
 - `lib/prompts.ts`: сборка системных промптов (`coreInstructionBlock`,
