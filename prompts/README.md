@@ -4,13 +4,19 @@ All model-facing instruction texts live as standalone Markdown files under `prom
 
 ## Layout
 
-- `prompts/common/` — shared building blocks (`memory.md`, `delegation.md`, `supervision.md`, `worker.md`).
+- `prompts/common/` — shared building blocks (`memory.md`, `strategy.md`, `delegation.md`, `supervision.md`, `worker.md`).
 - `prompts/roles/` — mode instructions (`off.md`, `strategist.md`, `orchestrator.md`) and worker role duties (`planner.md`, `test-writer.md`, `implementer.md`, `verifier.md`, `researcher.md`). Worker role files contain two sections (`mode` and `spawn`) in one file so mode instructions and spawn instructions stay aligned.
 - `prompts/helpers/` — skill AI-editor templates (`skill-ai.md`, `skill-description.md`, `skill-body.md`, `skill-full.md`).
 - `prompts/workflows/` — dynamic workflow templates (`worker-start.md`, `project-context.md`).
 - `prompts/tools/` — tool-level `instructions:` strings (`recall.md`, `remember.md`, `history.md`, `skills.md`, `tdd.md`, `verify.md`, `project.md`, `strategy.md`, `tracker.md`).
 
 Tool schema `description` fields remain in `server.ts` alongside their Zod input schemas. Role tool sets, `readOnlyCode` / `readOnlyMemory` flags, and permission modes remain in `lib/role-policy.ts` (no `node:fs` imports, so the frontend bundle `app.tsx` stays browser-safe).
+
+## Strategy and responsibility
+
+The [Astra prompt](roles/strategist.md) contains the five-section template for the project root `STRATEGY.md`. This is the strategist's only permitted edit. The role ends with a directive to the planner. Delegation and supervision fragments belong only to the orchestrator. These are instructions for the model. The plugin does not enforce a filesystem allowlist.
+
+The [shared hierarchy](common/strategy.md) is interpolated into the strategist and orchestrator modes, the worker mode and the initial worker message. It stays independent of the optional memory block and contains no module-specific tool names, so module filtering cannot remove the rules. Ordinary `off` threads keep their existing behavior.
 
 ## How templates are loaded and assembled
 

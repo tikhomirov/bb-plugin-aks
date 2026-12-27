@@ -78,14 +78,14 @@ export function coreInstructionBlock(options?: RenderOptions): InstructionBlock 
 
 function instructionsBodyForState(state: ThreadModeState, options?: RenderOptions): string {
   if (state.mode === "off") return renderPrompt("mode/off", {}, options);
+  // Keep the hierarchy in the role itself. BB can omit the memory block.
+  const hierarchy = renderPrompt("common/strategy", {}, options);
   if (state.mode === "strategist") {
-    return renderPrompt("mode/strategist", {
-      delegation: renderPrompt("common/delegation", {}, options),
-      supervision: renderPrompt("common/supervision", {}, options),
-    }, options);
+    return renderPrompt("mode/strategist", { hierarchy }, options);
   }
   if (state.mode === "orchestrator") {
     return renderPrompt("mode/orchestrator", {
+      hierarchy,
       delegation: renderPrompt("common/delegation", {}, options),
       supervision: renderPrompt("common/supervision", {}, options),
     }, options);
@@ -93,7 +93,7 @@ function instructionsBodyForState(state: ThreadModeState, options?: RenderOption
   const role: WorkerRole = isWorkerRole(state.role) ? state.role : DEFAULT_WORKER_ROLE;
   const taskLine = state.taskId ? ` Current AKS task: ${JSON.stringify(state.taskId)}.` : "";
   const duties = renderPrompt(`role/${role}`, {}, { ...options, section: "mode" });
-  return renderPrompt("common/worker", { role, taskLine, duties }, options);
+  return renderPrompt("common/worker", { role, taskLine, hierarchy, duties }, options);
 }
 
 export function modeInstructionBlock(state: ThreadModeState, options?: RenderOptions): InstructionBlock {
@@ -173,6 +173,7 @@ export function renderWorkerSpawnPrompt(input: WorkerSpawnPromptInput, options?:
     tddPass: input.task?.tddPass ?? "",
     tddArtifact: input.task?.tddArtifact ?? "",
     tddVerifier: input.task?.tddVerifier ?? "",
+    hierarchy: renderPrompt("common/strategy", {}, options),
     duties: renderPrompt(`role/${input.role}`, {}, { ...options, section: "spawn" }),
     tools: input.tools.length ? input.tools.join(", ") : "none",
     extra: input.extra ?? "",

@@ -2204,7 +2204,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     );
     const text = String(noFiles.instructions ?? "");
     expect(text.match(/<!-- aks:block:core:v1:start -->/g)).toHaveLength(1);
-    expect(text.match(/<!-- aks:block:mode:orchestrator:v2:start -->/g)).toHaveLength(1);
+    expect(text.match(/<!-- aks:block:mode:orchestrator:v3:start -->/g)).toHaveLength(1);
 
     const again = await ctx.harness.behavior.resolveAgentConfiguration(
       agentConfigContext({ aksMode: "orchestrator" }, { providerId: "provider_default" }),
@@ -2220,7 +2220,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       agentConfigContext({ aksMode: "orchestrator" }, { providerId: "provider_default" }),
     );
     expect(bbRules.instructions).not.toContain("<!-- aks:block:core:v1:start -->");
-    expect(bbRules.instructions).toContain("<!-- aks:block:mode:orchestrator:v2:start -->");
+    expect(bbRules.instructions).toContain("<!-- aks:block:mode:orchestrator:v3:start -->");
     await rm(join(ctx.bbHome, ".bb", "AGENTS.md"));
 
     await mkdir(join(ctx.bbHome, ".claude"), { recursive: true });
@@ -2232,7 +2232,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       agentConfigContext({ aksMode: "orchestrator" }, { providerId: "claude" }),
     );
     expect(claude.instructions).not.toContain("<!-- aks:block:core:v1:start -->");
-    expect(claude.instructions).toContain("<!-- aks:block:mode:orchestrator:v2:start -->");
+    expect(claude.instructions).toContain("<!-- aks:block:mode:orchestrator:v3:start -->");
 
     const manifestRules = join(ctx.bbHome, "custom-agent-rules.md");
     await mkdir(join(ctx.bbHome, ".config", "aks", "agents"), { recursive: true });
@@ -2245,7 +2245,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       agentConfigContext({ aksMode: "strategist" }, { providerId: "custom-agent" }),
     );
     expect(customProvider.instructions).not.toContain("<!-- aks:block:core:v1:start -->");
-    expect(customProvider.instructions).toContain("<!-- aks:block:mode:strategist:v2:start -->");
+    expect(customProvider.instructions).toContain("<!-- aks:block:mode:strategist:v3:start -->");
 
     // A substring match must not steal "pi" from an unrelated provider id.
     await mkdir(join(ctx.bbHome, ".pi"), { recursive: true });
@@ -2268,8 +2268,8 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       }),
     );
     expect(workspaceCore.instructions).not.toContain("<!-- aks:block:core:v1:start -->");
-    expect(workspaceCore.instructions).toContain("<!-- aks:block:mode:worker:verifier:v1:start -->");
-    expect(workspaceCore.instructions).not.toContain("<!-- aks:block:mode:orchestrator:v2:start -->");
+    expect(workspaceCore.instructions).toContain("<!-- aks:block:mode:worker:verifier:v2:start -->");
+    expect(workspaceCore.instructions).not.toContain("<!-- aks:block:mode:orchestrator:v3:start -->");
   });
 
   it("keeps per-tool instructions unique and reports their actual volume", async () => {
@@ -2404,13 +2404,11 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       "aks_cycle", "aks_decision", "aks_task_start", "aks_task_done",
       "aks_spawn_worker", "aks_worker_wait", "aks_worker_list", "aks_worker_interactions",
     ]));
-    expect(strategist.instructions).toMatch(/aks_worker_interactions/);
-    expect(strategist.instructions).toMatch(/strategist|стратег/i);
-    expect(strategist.instructions).toMatch(/cycle|цикл/i);
-    expect(strategist.instructions).toMatch(/does not force Plan mode/i);
-    expect(strategist.instructions).not.toMatch(/NEVER ask the user to leave Plan mode/i);
-    expect(strategist.instructions).toMatch(/aks_spawn_worker/);
-    expect(strategist.instructions).toMatch(/stop-rule|stop/i);
+    expect(strategist.instructions).toContain("Главный Стратег проекта (Astra)");
+    expect(strategist.instructions).toContain("STRATEGY.md");
+    expect(strategist.instructions).toContain("Plan");
+    expect(strategist.instructions).toContain("Директива Планировщику");
+    expect(strategist.instructions).not.toMatch(/aks_spawn_worker|aks_worker_interactions|aks_task_start|aks_cycle/);
 
     const defaultWorker = await ctx.harness.behavior.resolveAgentConfiguration(
       agentConfigContext({ aksMode: "worker" }),
@@ -5481,6 +5479,10 @@ it("removes module tools and instructions from agent configuration when a module
   const noMemory = await api.resolveAgentConfiguration(mode);
   expect(noMemory.tools.map(tool => tool.name)).not.toContain("aks_recall");
   expect(noMemory.tools.map(tool => tool.name)).not.toContain("aks_spawn_worker");
+  expect(noMemory.instructions).toContain("STRATEGY.md");
+  const astra = await api.resolveAgentConfiguration(agentConfigContext({ aksMode: "strategist" }));
+  expect(astra.instructions).toContain("## Иерархия и соблюдение стратегии");
+  expect(astra.instructions).toContain("Единственный артефакт");
 
   await api.callRpc("modules", { args: ["reset"], preview: false });
   const restored = await api.resolveAgentConfiguration(mode);

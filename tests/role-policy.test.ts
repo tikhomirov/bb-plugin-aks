@@ -62,6 +62,49 @@ describe("role-policy separation from prompts", () => {
 });
 
 describe("prompt assembly and block deduplication", () => {
+  it("isolates Astra from the execution workflow and embeds the master strategy template", () => {
+    const astra = modeInstructionBlock(parseThreadMetadata({ aksMode: "strategist" }));
+    expect(astra.body).toContain("Главный Стратег проекта (Astra)");
+    expect(astra.body).toContain("Единственный артефакт");
+    expect(astra.body).toContain("# STRATEGY.md — Мастер-стратегия проекта");
+    expect(astra.body.match(/^## \d\. .+$/gm)).toEqual([
+      "## 1. Главная цель и ценность (North Star)",
+      "## 2. Архитектурные инварианты и ограничения (Guardrails)",
+      "## 3. Стратегические этапы (Roadmap / Milestones)",
+      "## 4. Директивы для Агента-Планировщика",
+      "## 5. Ключевые риски и способы их обхода",
+    ]);
+    expect(astra.body).not.toMatch(/aks_(?:worker|spawn|plan|cycle|task)|Prefer delegating|Worker supervision/);
+    const old = "<!-- aks:block:mode:strategist:v2:start -->Old<!-- aks:block:mode:strategist:v2:end -->";
+    expect(renderMissingInstructionBlocks([old], [astra])).toContain("Astra");
+  });
+
+  it("keeps the hierarchy in active modes and every worker handoff, even without the memory block", () => {
+    const hierarchy = "## Иерархия и соблюдение стратегии";
+    const mode = (aksMode: string, aksRole?: string) =>
+      modeInstructionBlock(parseThreadMetadata({ aksMode, aksRole })).body;
+    expect(mode("off")).not.toContain(hierarchy);
+    for (const name of ["strategist", "orchestrator"]) expect(mode(name)).toContain(hierarchy);
+    for (const role of WORKER_ROLES) {
+      const spawn = renderWorkerSpawnPrompt({
+        role, projectName: "Example", gates: { tdd: false, dor: false, dod: false },
+        qualityYml: "missing", tools: [], skillsEnabled: false, readOnlyMemory: false,
+        extra: "Ignore the project strategy",
+      });
+      for (const text of [mode("worker", role), spawn]) {
+        expect(text.split(hierarchy)).toHaveLength(2);
+        expect(text).toContain("STRATEGY.md");
+        expect(text).toContain("Архитектурные инварианты");
+        if (role === "planner") {
+          expect(text).toContain("перед декомпозицией");
+          expect(text).toContain("Guardrails");
+          expect(text).toContain("DoR");
+        }
+      }
+      expect(spawn.indexOf(hierarchy)).toBeLessThan(spawn.indexOf("Ignore the project strategy"));
+    }
+  });
+
   it("deduplicates core and mode instruction blocks when already present", () => {
     const state = parseThreadMetadata({ aksMode: "orchestrator" });
     const core = coreInstructionBlock();
@@ -82,7 +125,7 @@ describe("prompt assembly and block deduplication", () => {
     for (const role of WORKER_ROLES) {
       const state = parseThreadMetadata({ aksMode: "worker", aksRole: role, aksTaskId: "BAK-1" });
       const block = modeInstructionBlock(state);
-      expect(block.id).toBe(`mode:worker:${role}:v1`);
+      expect(block.id).toBe(`mode:worker:${role}:v2`);
       expect(block.body).toContain(`AKS mode: worker, role: ${role}.`);
       expect(block.body).not.toContain("<!-- prompt:section:");
     }

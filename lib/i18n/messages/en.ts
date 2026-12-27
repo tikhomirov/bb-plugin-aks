@@ -57,7 +57,7 @@ const core = {
   "assistants.info.off":
     "off — a regular BB chat: only AKS memory is available; tasks and gates are not created.",
   "assistants.info.orchestrator":
-    "orchestrator — the lead chat: runs tasks, quality gates and worker chats; the strategist variant focuses on strategy and decisions.",
+    "The orchestrator manages tasks, quality gates and workers. Astra (strategist) edits only STRATEGY.md in the project root and gives the planner guidance.",
   "assistants.info.worker":
     "worker — a child execution chat with a specialization (planner, test-writer, implementer, verifier, researcher) and a tool set limited to that role.",
   "assistants.info.models":

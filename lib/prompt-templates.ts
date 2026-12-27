@@ -24,14 +24,15 @@ interface PromptTemplateEntry {
 export const PROMPT_TEMPLATES = {
   // Shared fragments (owned by role-policy instructions).
   "core/memory": { file: "common/memory.md", params: [] },
+  "common/strategy": { file: "common/strategy.md", params: [] },
   "common/delegation": { file: "common/delegation.md", params: [] },
   "common/supervision": { file: "common/supervision.md", params: [] },
-  "common/worker": { file: "common/worker.md", params: ["role", "taskLine", "duties"] },
+  "common/worker": { file: "common/worker.md", params: ["role", "taskLine", "hierarchy", "duties"] },
 
   // Mode and role instructions.
   "mode/off": { file: "roles/off.md", params: [] },
-  "mode/strategist": { file: "roles/strategist.md", params: ["delegation", "supervision"] },
-  "mode/orchestrator": { file: "roles/orchestrator.md", params: ["delegation", "supervision"] },
+  "mode/strategist": { file: "roles/strategist.md", params: ["hierarchy"] },
+  "mode/orchestrator": { file: "roles/orchestrator.md", params: ["hierarchy", "delegation", "supervision"] },
   "role/planner": { file: "roles/planner.md", params: [], sections: ["mode", "spawn"] },
   "role/test-writer": { file: "roles/test-writer.md", params: [], sections: ["mode", "spawn"] },
   "role/implementer": { file: "roles/implementer.md", params: [], sections: ["mode", "spawn"] },
@@ -62,7 +63,7 @@ export const PROMPT_TEMPLATES = {
       "taskId", "taskStatus", "taskDescription",
       "dor",
       "tddFailing", "tddPass", "tddArtifact", "tddVerifier",
-      "duties", "tools", "extra",
+      "hierarchy", "duties", "tools", "extra",
       "finishReport", "finishTask",
     ],
     blocks: ["task-bound", "task-unbound", "dor", "tdd", "skills", "read-only", "extra"],

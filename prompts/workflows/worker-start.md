@@ -2,6 +2,10 @@ You are an AKS worker with role {{role}}{{taskSuffix}} in BB.
 
 Project: {{projectName}}{{projectCode}}; path: {{projectPath}}.
 
+{{hierarchy}}
+
+## Условия работы
+
 Quality gates: TDD={{gateTdd}} DoR={{gateDor}} DoD={{gateDod}}; quality.yml: {{qualityYml}}.
 
 <!-- prompt:block:task-bound:start -->Task: {{taskId}} [{{taskStatus}}] {{taskDescription}}<!-- prompt:block:task-bound:end -->

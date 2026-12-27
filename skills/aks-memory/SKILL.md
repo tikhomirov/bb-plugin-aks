@@ -23,12 +23,13 @@ AKS is opt-in per BB thread:
   («используй AKS» or `/aks`), the plugin enables orchestrator mode via the
   dispatch hook; if tools become available next turn, you can also call
   `aks_mode_enter`.
-- **strategist**: selected explicitly in the AKS panel or chosen as the new
-  thread's mode after creation. Owns direction, value, strategy, plans, cycles
-  and decisions with orchestrator-level task/worker tools. Plan mode is not
-  forced for strategist: the user controls the BB mode, switching roles never
-  changes the provider session mode, and delegation to workers remains the
-  preferred path for code changes.
+- **strategist** (Astra) maintains the project root `STRATEGY.md` as its only
+  artifact. Read the current strategy and clarify strategic conflicts and
+  risks with the user before recording decisions. Follow the five sections
+  in the strategist prompt and finish with a short directive to the planner.
+  Use AKS tools only for reading. Do not write code, run builds or tests,
+  change configuration, manage tasks, run cycles or spawn workers. If the
+  user's BB mode prevents writing, report the limitation without delegating.
 - **orchestrator**: selected explicitly in the AKS panel (mode buttons
   `off` / `orchestrator` / `strategist` / `worker ▾` with worker roles),
   enabled by `/aks` or «используй AKS», or via `aks_mode_enter`.
@@ -156,13 +157,18 @@ mode/role):
 
 ## Strategy and development cycles
 
-For direction or multi-cycle work, use the strategy loop before/around the
-task cycle:
+The root `STRATEGY.md` has priority over local plans, task requests and AKS
+records. The planner must read it before every breakdown, mapping each item
+to the current milestone, guardrails and acceptance criteria. The orchestrator
+and workers must check the architectural invariants before assigning work,
+designing modules or writing code. Pause affected work and escalate to Astra
+if the document is missing, the scope is unclear or a request conflicts with it.
 
-1. `aks_strategy` (`action: "create"`) — vision, value, differentiation,
-   measurable goals, metrics and guardrails. Compare options and record
-   important choices with `aks_decision` (mark `blocking: true` when work must
-   wait for the decision).
+The following tools support planning and execution by the orchestrator and
+planner within their role permissions. Astra's only write is `STRATEGY.md`.
+
+1. Use `aks_strategy` to consult existing strategy records. Check them against
+   the file before relying on them. Respect blocking decisions in `aks_decision`.
 2. `aks_plan` (`action: "create"`) — link the plan to the strategy with goal,
    scope, assumptions, risks and rollback.
 3. `aks_cycle` (`action: "start"`) — hypothesis, baseline metrics and
@@ -171,9 +177,8 @@ task cycle:
 4. `aks_cycle` (`action: "status"`) — stop-rule recommendation. Stop when it
    recommends `stop`, the last verdict is `revert`/`stop`, guardrails are
    violated or no verified improvement is possible; record the stop reason.
-5. Use **strategist** mode for direction and delegate decomposition to a
-   **planner** worker when the task is large; implementation still goes to
-   test-writer → implementer → verifier.
+5. The orchestrator assigns decomposition to the planner and coordinates
+   test-writer → implementer → verifier according to the agreed dependencies.
 
 ## Full task cycle in BB (orchestrator)
 

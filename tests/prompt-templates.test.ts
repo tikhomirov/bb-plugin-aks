@@ -74,30 +74,31 @@ describe("renderPrompt validation and safety", () => {
 
   it("substitutes placeholders deterministically and never double-interpolates values", async () => {
     const root = await fixtureRoot({
-      "common/worker.md": "Role={{role}}{{taskLine}}\n{{duties}}",
+      "common/worker.md": "Role={{role}}{{taskLine}}\n{{hierarchy}}\n{{duties}}",
     });
     const params = {
       role: "implementer",
       taskLine: "",
+      hierarchy: "Project rules.",
       duties: "Keep {{role}} literal in data.",
     };
     const first = renderPrompt("common/worker", params, { root });
     const second = renderPrompt("common/worker", params, { root });
-    expect(first).toBe("Role=implementer\nKeep {{role}} literal in data.");
+    expect(first).toBe("Role=implementer\nProject rules.\nKeep {{role}} literal in data.");
     expect(second).toBe(first);
   });
 
   it("accepts empty strings for declared params and rejects missing, extra, or non-string params", async () => {
     const root = await fixtureRoot({
-      "common/worker.md": "Role={{role}}{{taskLine}}\n{{duties}}",
+      "common/worker.md": "Role={{role}}{{taskLine}}\n{{hierarchy}}\n{{duties}}",
     });
-    expect(renderPrompt("common/worker", { role: "", taskLine: "", duties: "" }, { root }))
+    expect(renderPrompt("common/worker", { role: "", taskLine: "", hierarchy: "", duties: "" }, { root }))
       .toBe("Role=");
-    expect(() => renderPrompt("common/worker", { role: "x", taskLine: "" } as never, { root }))
+    expect(() => renderPrompt("common/worker", { role: "x", taskLine: "", hierarchy: "" } as never, { root }))
       .toThrowError(/requires param duties/);
-    expect(() => renderPrompt("common/worker", { role: "x", taskLine: "", duties: "d", extra: "1" } as never, { root }))
+    expect(() => renderPrompt("common/worker", { role: "x", taskLine: "", hierarchy: "", duties: "d", extra: "1" } as never, { root }))
       .toThrowError(/unknown param extra/);
-    expect(() => renderPrompt("common/worker", { role: 42, taskLine: "", duties: "d" } as never, { root }))
+    expect(() => renderPrompt("common/worker", { role: 42, taskLine: "", hierarchy: "", duties: "d" } as never, { root }))
       .toThrowError(/must be a string/);
   });
 
@@ -111,7 +112,7 @@ describe("renderPrompt validation and safety", () => {
     const unusedParam = await fixtureRoot({
       "common/worker.md": "Role={{role}} only",
     });
-    expect(() => renderPrompt("common/worker", { role: "a", taskLine: "", duties: "d" }, { root: unusedParam }))
+    expect(() => renderPrompt("common/worker", { role: "a", taskLine: "", hierarchy: "", duties: "d" }, { root: unusedParam }))
       .toThrowError(/unused param taskLine/);
   });
 

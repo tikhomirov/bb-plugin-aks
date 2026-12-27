@@ -112,7 +112,7 @@ exports[`system prompt snapshots via the harness (before refactor) > keeps per-t
   "aks_recall": "AKS is this installation's single durable memory. Use aks_recall before asking the user to repeat a known project decision, rule, or preference; never duplicate memory in another store. Scope defaults to project; global needs explicit scope="global".",
   "aks_remember": "Store only confirmed durable knowledge; keep one fact per memory with a stable key. For replacement call aks_get first and pass the current expectedRevision with replace: true.",
   "aks_skills": "Inspect active skills before inventing a procedure. When the skills router is on, browse fixed categories first (action=categories, then list category=..., then get name=...); the full catalog is intentionally hidden. Drafts stay inactive until a person promotes them; global skills are managed by the human. Online results are suggestions only — ask the user before installing anything.",
-  "aks_strategy": "Product direction and planning: aks_strategy (vision, value, goals, metrics, guardrails), aks_plan, aks_cycle and aks_decision. Check aks_cycle action=status before another cycle and stop when it recommends stop or guardrails regress; blocking decisions block task start/unblock.",
+  "aks_strategy": "Корневой \`STRATEGY.md\` определяет цели и ограничения проекта. В роли Astra используй инструменты AKS только для чтения. Записи стратегии, планы, решения и циклы AKS не меняют приоритет документа. Перед новым циклом проверь aks_cycle action=status. Остановись при рекомендации stop или нарушении Guardrails. Открытое блокирующее решение запрещает старт и разблокировку задачи.",
   "aks_task_done": "Evidence must come from real aks_task_run runs (RED expect=fail with reason, GREEN expect=pass on the current artifact); claims without runs do not satisfy gates. aks_task_done requires all TDD, DoD, report, verifier and required human review gates; it is idempotent with operationId and expectedRevision.",
   "aks_task_verify": "Independent verifier only, on the current artifact and a different thread from the assignee and every executor. Set fail=true with a note when evidence is missing, stale or from another revision; never claim human approval.",
   "aks_tracker_status": "Use aks_tracker_status to inspect accounts (no secrets), bindings, counters, conflicts, recent sync jobs and external links. aks_tracker_sync only enqueues a job: queued does not mean synced; check aks_tracker_status for the outcome. Resolve conflicts only after the human chooses local/remote/merge and confirms with confirm=true; gated tasks cannot be closed from the tracker.",
@@ -130,6 +130,15 @@ exports[`system prompt snapshots via the harness (before refactor) > keeps the w
 "You are an AKS worker with role implementer for task SNP-1 in BB.
 
 Project: Snapshot (SNP); path: <workspace>.
+
+## Иерархия и соблюдение стратегии
+
+1. \`STRATEGY.md\` в корне текущего проекта — источник истины верхнего уровня для целей, этапов и ограничений проекта. При конфликте с локальной задачей, планом, записью AKS или поручением Оркестратора приоритет у \`STRATEGY.md\`. Изменять стратегию вправе только Стратег (Astra).
+2. **Планировщик**, перед декомпозицией любой задачи прочитай актуальный \`STRATEGY.md\`. Для каждого пункта плана укажи текущий этап (Milestone), применимые ограничения (Guardrails) и проверяемый результат. Запрос вне текущего этапа не планируй. Передай вопрос Стратегу.
+3. **Оркестратор, агенты высшего звена и воркеры**, до постановки задачи, проектирования модуля или написания кода сверьтесь с разделом «Архитектурные инварианты и ограничения» и границами текущего этапа. При расхождении остановите затронутую работу. Укажите спорное требование, пункт стратегии и решение, которое нужно от Стратега. Воркеры передают вопрос через Оркестратора.
+4. Если файл отсутствует, недоступен или текущий этап не определён, Планировщик, Оркестратор и воркеры приостанавливают зависимые работы и запрашивают у Стратега создание или уточнение стратегии. Не подменяйте документ догадками.
+
+## Условия работы
 
 Quality gates: TDD=true DoR=true DoD=true; quality.yml: <workspace>/.ai/quality.yml.
 

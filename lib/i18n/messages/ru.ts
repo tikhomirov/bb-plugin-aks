@@ -54,7 +54,7 @@ const coreRu: Partial<Record<CatalogKey, string>> = {
   "assistants.info.off":
     "off — обычный диалог BB: доступна только память AKS, задачи и гейты не создаются.",
   "assistants.info.orchestrator":
-    "orchestrator — главный диалог: ведёт задачи, гейты качества и запускает worker-диалоги; вариант strategist — тот же главный, но с фокусом на стратегии и решениях.",
+    "Роль orchestrator управляет задачами, проверками качества и воркерами. Стратег Astra (strategist) редактирует только STRATEGY.md в корне проекта и даёт директивы Планировщику.",
   "assistants.info.worker":
     "worker — дочерний исполнительный диалог со специализацией (planner, test-writer, implementer, verifier, researcher) и ограниченным набором инструментов под роль.",
   "assistants.info.models":
