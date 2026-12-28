@@ -2895,21 +2895,37 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  async function isProviderPlanMode(threadId: string): Promise<boolean> {
+  async function providerPlanState(threadId: string): Promise<"plan" | "unreported" | "not-plan" | "unknown"> {
     const threads = bb.sdk.threads as unknown as {
       experimental_headState?: (args: { threadId: string }) => Promise<unknown>;
     };
-    if (typeof threads.experimental_headState !== "function") return false;
+    if (typeof threads.experimental_headState !== "function") return "unknown";
     try {
       const head = asRecord(await threads.experimental_headState({ threadId }));
-      const options = Array.isArray(head.sessionOptions) ? head.sessionOptions : [];
-      const modeOption = options
-        .map((entry) => asRecord(entry))
-        .find((entry) => entry.id === "mode");
-      if (!modeOption) return false;
-      return modeOption.value === "plan" || modeOption.pendingValue === "plan";
+      if (head.sessionOptions === null || (Array.isArray(head.sessionOptions) && head.sessionOptions.length === 0)) {
+        return "unreported";
+      }
+      if (!Array.isArray(head.sessionOptions)) return "unknown";
+      const modeOption = head.sessionOptions.map((entry) => asRecord(entry)).find((entry) => entry.id === "mode");
+      if (!modeOption) return "not-plan";
+      return (modeOption.pendingValue ?? modeOption.value) === "plan" ? "plan" : "not-plan";
     } catch (error) {
       bb.log.warn(`AKS could not read provider plan mode for thread ${threadId}: ${messageOf(error)}`);
+      return "unknown";
+    }
+  }
+
+  async function stageColdOpenCodePlan(threadId: string): Promise<boolean> {
+    // The BB server only accepts this requirement before the first session,
+    // and its bridge confirms native Plan before sending the prompt. No
+    // observed live Build session can pass this branch.
+    const threads = bb.sdk.threads as unknown as { update?: (args: Record<string, unknown>) => Promise<unknown> };
+    if (typeof threads.update !== "function") return false;
+    try {
+      await threads.update({ threadId, initialOpenCodePlan: true });
+      return true;
+    } catch (error) {
+      bb.log.warn(`AKS could not stage initial OpenCode Plan for ${threadId}: ${messageOf(error)}`);
       return false;
     }
   }
@@ -7589,11 +7605,16 @@ export default async function plugin(bb: BbPluginApi) {
             message: `AKS ${roleLabel} is read-only. Start the message with /plan (the composer adds it automatically) or switch to a write-capable worker role or off.`,
           };
         }
-      } else if (!(await isProviderPlanMode(threadId))) {
-        return {
-          action: "reject",
-          message: `AKS ${roleLabel} is read-only. Plan mode is off in the current provider session — enable Plan in BB or switch to a write-capable worker role or off.`,
-        };
+      } else {
+        const planState = await providerPlanState(threadId);
+        const coldPlanRequired = planState === "unreported" && providerId === "acp-opencode"
+          && context.attempt === "start-turn" && await stageColdOpenCodePlan(threadId);
+        if (planState !== "plan" && !coldPlanRequired) {
+          return {
+            action: "reject",
+            message: `AKS ${roleLabel} is read-only. Plan mode is off in the current provider session — enable Plan in BB or switch to a write-capable worker role or off.`,
+          };
+        }
       }
       if (allowsStrategyWrite(state) && projectId && providerId && context.attempt === "start-turn") {
         const [latest] = await bb.sdk.threads.events.list({ threadId, order: "desc", limit: 1 });

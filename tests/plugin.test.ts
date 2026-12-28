@@ -3077,6 +3077,42 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(1);
   });
 
+  it("allows the first strategist OpenCode dispatch only when BB has staged its enforced initial Plan", async () => {
+    const updates: Array<Record<string, unknown>> = [];
+    let stageDenied = false;
+    const ctx = await setup({
+      providers: [{ id: "acp-opencode", available: true, capabilities: { permissionModes: ["accept-edits", "full"] }, composerActions: [] }],
+      threads: {
+        events: { list: async () => [] },
+        get: async ({ threadId }: { threadId: string }) => ({
+          id: threadId, projectId: "proj_cold_astra", environmentId: null, providerId: "acp-opencode",
+          title: threadId, status: "pending", parentThreadId: null,
+        }),
+        experimental_headState: async () => ({ sessionOptions: [] }),
+        update: async (args: any) => {
+          updates.push(args);
+          if (args.sessionOptions) throw new Error('This thread\'s agent has not reported any session options, so "mode" cannot be set.');
+          if (stageDenied) throw new Error("Initial Plan can only be changed before the first OpenCode session starts.");
+          return { ok: true };
+        },
+      },
+    });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"]!;
+    async function send(threadId: string, intentId: string) {
+      await ctx.harness.behavior.callRpc("aks_thread_pending_mode", { projectId: "proj_cold_astra", mode: "strategist", intentId });
+      return hook({ initiator: "user", attempt: "start-turn", input: { text: "hello", blocks: [{ type: "text", text: "hello", mentions: [] }] },
+        project: { id: "proj_cold_astra", kind: "standard", name: "Cold", gitRemoteUrl: null },
+        thread: { id: threadId, projectId: "proj_cold_astra", providerId: "acp-opencode" },
+        experimental_submission: { pluginId: "aks", data: { intentId } },
+      } as never);
+    }
+    expect(await send("thr_cold_ok", "cold-ok")).toEqual({ action: "proceed" });
+    expect(updates).toContainEqual({ threadId: "thr_cold_ok", initialOpenCodePlan: true });
+    stageDenied = true;
+    expect(await send("thr_cold_denied", "cold-denied")).toMatchObject({ action: "reject" });
+  });
+
   it("requires /plan for read-only worker roles on a plan-command provider without changing session options", async () => {
     const ctx = await setup({
       threads: {
