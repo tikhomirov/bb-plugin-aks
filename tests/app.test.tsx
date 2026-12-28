@@ -1868,6 +1868,88 @@ describe("AKS Memory page", () => {
     }
   });
 
+  it("renders the edit button only for agent/user skills, not for system/external origins", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const data = {
+      ...base,
+      counts: { ...base.counts, skills: 3, skillsActive: 3, skillsDraft: 0 },
+      skills: [
+        {
+          name: "agent-skill", status: "active", scope: "global", origin: "agent",
+          description: "Use when checking agent skills.", usageCount: 1, successCount: 1,
+          failureCount: 0, lastUsedAt: null, updatedAt: 2000,
+        },
+        {
+          name: "system-skill", status: "active", scope: "global", origin: "system",
+          description: "Use when checking system skills.", usageCount: 0, successCount: 0,
+          failureCount: 0, lastUsedAt: null, updatedAt: 2000,
+        },
+        {
+          name: "external-skill", status: "active", scope: "global", origin: "external",
+          description: "Use when checking external skills.", usageCount: 0, successCount: 0,
+          failureCount: 0, lastUsedAt: null, updatedAt: 2000,
+        },
+      ],
+    };
+    const slot = renderSlot(loaded.navPanels[0]!, { subPath: "", experimental_search: "?tab=skills" }, {
+      rpc: { dashboard: () => data },
+      context: { projectId: null, threadId: null },
+      realtimeConnectionState: "connected",
+    });
+    try {
+      await slot.findByText("system-skill");
+      expect(slot.getByText("external-skill")).toBeTruthy();
+      const editButtons = slot.getAllByRole("button", { name: "Изменить" });
+      expect(editButtons.length).toBe(1);
+      expect(slot.queryByRole("button", { name: "Изменить", description: /Управляется источником/ })).toBeNull();
+      expect(slot.getAllByText("Управляется источником", { selector: "small" }).length).toBe(2);
+      const statusTags = slot.getAllByText("Активен", { selector: "span" }).map((node) => node.className);
+      expect(statusTags.length).toBeGreaterThanOrEqual(3);
+      for (const className of statusTags) {
+        expect(className).toContain("emerald");
+      }
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
+  it("color-codes skill status tags: active emerald, draft amber", async () => {
+    const loaded = await loadPluginApp(() => import("../app"));
+    const base = dashboard();
+    const data = {
+      ...base,
+      counts: { ...base.counts, skills: 2, skillsActive: 1, skillsDraft: 1 },
+      skills: [
+        {
+          name: "agent-skill", status: "active", scope: "global", origin: "agent",
+          description: "Use when checking agent skills.", usageCount: 1, successCount: 1,
+          failureCount: 0, lastUsedAt: null, updatedAt: 2000,
+        },
+        {
+          name: "agent-draft", status: "draft", scope: "global", origin: "agent",
+          description: "Use when checking drafts.", usageCount: 0, successCount: 0,
+          failureCount: 0, lastUsedAt: null, updatedAt: 2000,
+        },
+      ],
+    };
+    const slot = renderSlot(loaded.navPanels[0]!, { subPath: "", experimental_search: "?tab=skills" }, {
+      rpc: { dashboard: () => data },
+      context: { projectId: null, threadId: null },
+      realtimeConnectionState: "connected",
+    });
+    try {
+      await slot.findByText("agent-skill");
+      const activeTag = slot.getByText("Активен", { selector: "span" }).className;
+      const draftTag = slot.getByText("Черновик", { selector: "span" }).className;
+      expect(activeTag).toContain("emerald");
+      expect(draftTag).toContain("amber");
+      expect(activeTag).not.toBe(draftTag);
+    } finally {
+      slot.lifecycle.unmount();
+    }
+  });
+
   it("opens a redesigned skill editor with templates, preview, scope and keyboard save", async () => {
     const loaded = await loadPluginApp(() => import("../app"));
     const base = dashboard();

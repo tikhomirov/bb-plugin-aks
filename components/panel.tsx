@@ -93,9 +93,15 @@ function formatDateTime(ms: number | null): string {
   return date.toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 }
 
-function Tag({ children }: { children: ReactNode }) {
+function Tag({ children, tone = "primary" }: { children: ReactNode; tone?: "primary" | "emerald" | "amber" | "muted" }) {
+  const tones = {
+    primary: "bg-primary/10 text-primary",
+    emerald: "border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+    amber: "border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    muted: "border border-border bg-muted/50 text-muted-foreground",
+  };
   return (
-    <span className="inline-block rounded-md bg-primary/10 px-1.5 py-0.5 text-xs text-primary">
+    <span className={cn("inline-block rounded-md px-1.5 py-0.5 text-xs", tones[tone])}>
       {children}
     </span>
   );
@@ -1209,10 +1215,10 @@ function StrategyTab({
 }
 
 type ModeDefaultValue = ExperimentalProviderModelPickerValue;
-type WorkerRoleOption = "planner" | "test-writer" | "implementer" | "verifier" | "researcher";
-const WORKER_ROLE_OPTIONS: readonly WorkerRoleOption[] = ["planner", "test-writer", "implementer", "verifier", "researcher"];
+type WorkerRoleOption = string;
+import { WORKER_ROLES as WORKER_ROLE_OPTIONS } from "../lib/role-policy";
 type ModeDefaultKey = "off" | "strategist" | "orchestrator" | "worker" | `worker:${WorkerRoleOption}`;
-type ModeDefaultsMap = Partial<Record<ModeDefaultKey, ModeDefaultValue>>;
+type ModeDefaultsMap = Record<string, ModeDefaultValue>;
 
 function parseModeDefaults(raw: unknown): ModeDefaultsMap {
   let source: unknown;
@@ -1230,7 +1236,7 @@ function parseModeDefaults(raw: unknown): ModeDefaultsMap {
   const record = source as Record<string, unknown>;
   const result: ModeDefaultsMap = {};
   const keys: ModeDefaultKey[] = ["off", "strategist", "orchestrator", "worker",
-    ...WORKER_ROLE_OPTIONS.map((role): ModeDefaultKey => `worker:${role}`)];
+    ...Object.keys(record).filter((key): key is `worker:${string}` => /^worker:[a-z][a-z0-9-]{0,39}$/.test(key))];
   for (const mode of keys) {
     const entry = record[mode];
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
@@ -1369,7 +1375,7 @@ function ModesTab({
   const rows: Array<{ key: ModeDefaultKey; label: string }> = [
     { key: "strategist", label: "Strategist" },
     { key: "orchestrator", label: "Orchestrator" },
-    ...WORKER_ROLE_OPTIONS.map((role) => ({
+    ...(data.assistantIds ?? WORKER_ROLE_OPTIONS).map((role) => ({
       key: `worker:${role}` as ModeDefaultKey,
       label: role.charAt(0).toUpperCase() + role.slice(1),
     })),
@@ -2034,8 +2040,12 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
     });
   };
 
+  const editableSkill = (skill: DashboardData["skills"][number]): boolean => (
+    skill.origin === "agent" || skill.origin === "user"
+  );
+
   const editHint = (skill: DashboardData["skills"][number]): string | null => (
-    skill.origin === "agent" || skill.origin === "user" ? null : t("managed-by-the-source")
+    editableSkill(skill) ? null : t("managed-by-the-source")
   );
 
   const openEdit = (skill: DashboardData["skills"][number]) => {
@@ -2215,7 +2225,9 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
               <div className="flex flex-wrap items-center gap-1.5">
                 <b className="break-all font-mono text-sm font-medium">{skill.name}</b>
                 <Tag>{scopeLabel}</Tag>
-                <Tag>{skill.status === "draft" ? t("common.draft") : skill.status === "active" ? t("active") : skill.status}</Tag>
+                <Tag tone={skill.status === "active" ? "emerald" : skill.status === "draft" ? "amber" : "muted"}>
+                  {skill.status === "draft" ? t("common.draft") : skill.status === "active" ? t("active") : skill.status}
+                </Tag>
               </div>
               <small className="mt-1 block text-xs text-muted-foreground">
                 {skill.description} · {skill.usageCount} {t("uses-in-30-days")}
@@ -2223,13 +2235,14 @@ function SkillsTab({ data, onChanged }: { data: DashboardData; onChanged: () => 
               {hint ? <small className="block text-xs text-muted-foreground">{hint}</small> : null}
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              <Btn
-                disabled={busy !== null || Boolean(hint)}
-                title={hint ?? undefined}
-                onClick={() => openEdit(skill)}
-              >
-                {busy === `edit:${skill.name}` ? t("loading") : t("edit")}
-              </Btn>
+              {editableSkill(skill) ? (
+                <Btn
+                  disabled={busy !== null}
+                  onClick={() => openEdit(skill)}
+                >
+                  {busy === `edit:${skill.name}` ? t("loading") : t("edit")}
+                </Btn>
+              ) : null}
               {skill.status === "draft" ? (
                 <Btn disabled={busy !== null} onClick={() => transition(skill, "promote")}>
                   {busy === `promote:${skill.name}` ? t("activating") : t("publish")}
