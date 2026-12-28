@@ -25,6 +25,7 @@ import {
   WORKER_PERMISSION_MODES,
   WORKER_ROLES,
   isWorkerRole, assistants, useAssistantDelivery, type Assistant,
+  allowsStrategyWrite,
   normalizeModeRole,
   parseThreadMetadata,
   policyForState,
@@ -3572,6 +3573,9 @@ export default async function plugin(bb: BbPluginApi) {
     const threadId = context.threadId ?? undefined;
     const workspacePath = await threadWorkspacePath(threadId);
     const state = threadId ? await currentThreadState(threadId) : null;
+    if (request.operation === "strategy_file_write" && (!allowsStrategyWrite(state) || context.taskId)) {
+      throw new Error("Strategy writes require a current strategist thread without a task binding.");
+    }
     const taskId = resolveCanonicalTaskId(state, context.taskId);
     const role = state?.mode === "strategist"
       ? "strategist"
@@ -7591,7 +7595,7 @@ export default async function plugin(bb: BbPluginApi) {
           message: `AKS ${roleLabel} is read-only. Plan mode is off in the current provider session — enable Plan in BB or switch to a write-capable worker role or off.`,
         };
       }
-      if (state.mode === "strategist" && !state.taskId && projectId && providerId && context.attempt === "start-turn") {
+      if (allowsStrategyWrite(state) && projectId && providerId && context.attempt === "start-turn") {
         const [latest] = await bb.sdk.threads.events.list({ threadId, order: "desc", limit: 1 });
         pendingStrategyDispatch.set(threadId, { projectId, providerId, blocks, afterSeq: latest?.seq ?? 0 });
       }

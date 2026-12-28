@@ -18,12 +18,21 @@ import {
   ORCHESTRATOR_TOOLS,
   STRATEGIST_TOOLS,
   WORKER_ROLES,
+  allowsStrategyWrite,
   parseThreadMetadata,
   policyForState,
   toolsForState,
 } from "../lib/role-policy";
 
 describe("role-policy separation from prompts", () => {
+  it("authorizes a strategy write only for a current strategist without a task", () => {
+    expect(allowsStrategyWrite(null)).toBe(false);
+    expect(allowsStrategyWrite(parseThreadMetadata({}))).toBe(false);
+    expect(allowsStrategyWrite(parseThreadMetadata({ aksMode: "orchestrator" }))).toBe(false);
+    expect(allowsStrategyWrite(parseThreadMetadata({ aksMode: "strategist", aksTaskId: "AST-1" }))).toBe(false);
+    expect(allowsStrategyWrite(parseThreadMetadata({ aksMode: "strategist" }))).toBe(true);
+  });
+
   it("keeps lib/role-policy.ts free of node:fs and prompt template rendering", async () => {
     const source = await readFile(join(process.cwd(), "lib", "role-policy.ts"), "utf8");
     expect(source).not.toMatch(/node:fs/);

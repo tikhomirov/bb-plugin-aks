@@ -36,6 +36,10 @@ export interface ThreadModeState {
   meta: Record<string, unknown>;
 }
 
+export function allowsStrategyWrite(state: ThreadModeState | null): boolean {
+  return state?.mode === "strategist" && state.taskId === null;
+}
+
 export function isWorkerRole(value: unknown): value is WorkerRole {
   return typeof value === "string" && (WORKER_ROLES as readonly string[]).includes(value);
 }
