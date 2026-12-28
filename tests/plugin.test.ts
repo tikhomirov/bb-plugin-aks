@@ -14,6 +14,17 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
+function completedPlanEvents(blocks: unknown[], reply: string, status = "completed") {
+  const scope = { kind: "turn", turnId: "turn-astra" };
+  return [
+    { seq: 1, type: "client/turn/requested", scope: { kind: "thread" },
+      data: { requestId: "req-astra", initiator: "user", input: blocks } },
+    { seq: 2, type: "turn/input/accepted", scope, data: { clientRequestId: "req-astra" } },
+    { seq: 3, type: "item/completed", scope, data: { item: { type: "agentMessage", text: reply } } },
+    { seq: 4, type: "turn/completed", scope, data: { status } },
+  ];
+}
+
 async function setup(options: {
   plugins?: Array<{ id: string; enabled: boolean }>;
   settings?: Record<string, unknown>;
@@ -2762,11 +2773,13 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-strategist-"));
     cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
     const workspace = await createWorkspace(tempRoot, "strategist-workspace");
+    let rows: Record<string, unknown>[] = [];
     const ctx = await setup({
       bbProjects: [{ id: "proj_astra", name: "Astra BB", sources: [{ path: workspace }] }],
       threadEnvironmentId: "env_astra",
       environmentPaths: { env_astra: workspace },
       threads: {
+        events: { list: async () => rows },
         get: async ({ threadId }: { threadId: string }) => ({
           id: threadId,
           projectId: "proj_astra",
@@ -2785,6 +2798,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(hook).toBeTruthy();
     const hookContext = (blocks: unknown[]) => ({
       initiator: "user",
+      attempt: "start-turn",
       input: { text: "обнови стратегию", blocks },
       project: { id: "proj_astra", kind: "standard", name: "Astra BB", gitRemoteUrl: null },
       thread: { id: "thr_astra", projectId: "proj_astra", providerId: "claude" },
@@ -2808,16 +2822,14 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(await hook!(hookContext(planBlocks))).toEqual({ action: "proceed" });
 
     const content = "# STRATEGY.md — Мастер-стратегия проекта\n\n**Текущий этап — 1.**\n";
+    const reply = ["<!-- aks:strategy-proposal:v1:start -->", content, "<!-- aks:strategy-proposal:v1:end -->"].join("\n");
+    rows = completedPlanEvents(planBlocks, reply);
     await ctx.harness.emitThreadEvent("thread.idle", {
       thread: {
         id: "thr_astra", projectId: "proj_astra", environmentId: "env_astra",
         providerId: "claude", status: "idle", createdAt: 1, statusChangedAt: 1, updatedAt: 1,
       },
-      lastAssistantText: [
-        "<!-- aks:strategy-proposal:v1:start -->",
-        content,
-        "<!-- aks:strategy-proposal:v1:end -->",
-      ].join("\n"),
+      lastAssistantText: reply,
     });
     expect(await readFile(join(workspace, "STRATEGY.md"), "utf8")).toBe(content);
 
@@ -6178,14 +6190,7 @@ describe("strategist structured proposal handoff", () => {
       expect(await dispatch({ initiator: "user", attempt: "start-turn", thread: astraThread(),
         project: { id: "proj_astra" }, input: { blocks, text: "/plan strategy" } } as never))
         .toEqual({ action: "proceed" });
-      const scope = { kind: "turn", turnId: "turn-astra" };
-      rows = [
-        { seq: 1, type: "client/turn/requested", scope: { kind: "thread" },
-          data: { requestId: "req-astra", initiator: "user", input: blocks } },
-        { seq: 2, type: "turn/input/accepted", scope, data: { clientRequestId: "req-astra" } },
-        { seq: 3, type: "item/completed", scope, data: { item: { type: "agentMessage", text: reply } } },
-        { seq: 4, type: "turn/completed", scope, data: { status } },
-      ];
+      rows = completedPlanEvents(blocks, reply, status);
     }
     return { ctx, tempRoot, workspace, approveTurn };
   }
