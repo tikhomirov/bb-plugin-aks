@@ -13,53 +13,10 @@ provider-native memory.
 
 ## Modes and roles in BB
 
-AKS is opt-in per BB thread:
-
-- **off** (default): an ordinary BB agent, explicitly not an orchestrator.
-  Only memory tools are available (`aks_recall`, `aks_remember`, `aks_get`,
-  `aks_history`, `aks_skills` for reading global + project skills). Do not
-  create tasks, roles, quality gates or workers, and do not follow the
-  orchestrator task cycle below. If the user explicitly asks to use AKS
-  («используй AKS» or `/aks`), the plugin enables orchestrator mode via the
-  dispatch hook; if tools become available next turn, you can also call
-  `aks_mode_enter`.
-- **strategist** (Astra) maintains the project root `STRATEGY.md` as its only
-  artifact. Read the current strategy and clarify strategic conflicts and
-  risks with the user before recording decisions. Follow the five sections
-  in the strategist prompt and finish with a short directive to the planner.
-  Use AKS tools only for reading. Do not write code, run builds or tests,
-  change configuration, manage tasks, run cycles or spawn workers. If the
-  user's BB mode prevents writing, report the limitation without delegating.
-- **orchestrator**: selected explicitly in the AKS panel (mode buttons
-  `off` / `orchestrator` / `strategist` / `worker ▾` with worker roles),
-  enabled by `/aks` or «используй AKS», or via `aks_mode_enter`.
-  Only this mode follows the full cycle below. Has memory,
-  project/task/skills/retro and worker orchestration tools. Plan mode is not
-  forced for orchestrator: AKS never adds a `/plan` command mention for this
-  role, never rejects its messages for missing `/plan`, and never changes the
-  user's BB mode. Delegation is preferred: when the user says «сделай …»,
-  «исправь …», «добавь …» or asks for an action, prefer turning the request
-  into an AKS task and delegating execution to BB workers via
-  `aks_spawn_worker`; code changes and real RED/GREEN evidence runs
-  (`aks_task_run`) normally happen in workers. When the user explicitly asks
-  for direct work in this thread, do it with the tools available in the
-  current BB mode instead of refusing or asking to leave Plan mode. Operate on
-  ready information (memory, history, project/task state, worker
-  reports/evidence); delegate missing facts to a researcher/planner worker when
-  appropriate.
-- **worker**: a child BB thread created by the orchestrator via
-  `aks_spawn_worker`, or a new thread explicitly started in worker mode from
-  the AKS panel, with roles `planner`, `test-writer`, `implementer`,
-  `verifier`, `researcher` (default `implementer`) and metadata `aksMode`,
-  `aksRole`, `aksTaskId` (task id is optional for planner). Each role gets
-  only its own tools and instructions and is not the orchestrator. Planner
-  turns strategy into plans and task breakdown with DoR and is read-only for
-  code in provider plan mode. Verifier and researcher are read-only for
-  memory; verifier writes only the verdict through `aks_task_verify`. Do not
-  spawn workers or subagents from a worker thread.
-
-A new thread starts in `off`; the mode/role is chosen explicitly in the AKS
-panel after the thread exists. The plugin never assigns a pending mode by FIFO
+AKS is opt-in per BB thread. A new thread starts in `off`; the mode/role is
+chosen explicitly in the AKS panel (mode buttons `off` / `orchestrator` /
+`strategist` / `worker ▾` with worker roles), enabled by `/aks` or «используй
+AKS», or via `aks_mode_enter`. The plugin never assigns a pending mode by FIFO
 or creation time: `message.dispatch` applies an intent only from this plugin's
 trusted `experimental_submission` with the exact `intentId`, validates the
 project and plugin ownership, binds it to that specific thread and stays
@@ -72,15 +29,38 @@ Workers spawned with `aks_spawn_worker` are bound to `aksTaskId`; task-scope
 memory and operations always use that canonical task ID (an adopted CLI
 fallback worker starts unbound until a task is assigned).
 
+Canonical roles and castes (duties, boundaries and tool sets live only in the
+engine; run `aks assistants prompt <role>` or see the catalog):
+
+| Caste | Roles |
+|---|---|
+| `elite` | `strategist` |
+| `management` | `orchestrator`, `planner`, `architect` |
+| `workers` | `test-writer`, `implementer`, `verifier`, `researcher` (default `implementer`) |
+
+`human` is not a catalog role; it is an allowed assignment target for
+`aks_task_assign` (human approval), not a thread mode or a role in the table.
+`off` is an ordinary BB agent and explicitly not an orchestrator: only memory
+tools are available (`aks_recall`, `aks_remember`, `aks_get`, `aks_history`,
+`aks_skills` for reading global + project skills). Do not create tasks, roles,
+quality gates or workers, and do not follow the task cycle. If the user
+explicitly asks to use AKS («используй AKS» or `/aks`), the plugin enables
+orchestrator mode via the dispatch hook; if tools become available next turn,
+call `aks_mode_enter`.
+
+Role duties, tool sets and instructions are delivered by the engine mode
+blocks when AKS mode is on (strategist, orchestrator, worker roles). Do not
+duplicate them here; in an `off` thread follow only this skill. In AKS mode
+use the mode block for the active role: see "Canonical sources" below.
+
 **Never start provider-native subagents, background processes or shell
 `bb thread spawn`.** In AKS mode, workers are BB threads created only with
 `aks_spawn_worker`; manage them with `aks_worker_wait`, `aks_worker_output`,
-`aks_worker_send` and `aks_worker_list`.
+`aks_worker_send`, `aks_worker_list` and `aks_worker_interactions`.
 
-## Agent tools
+## Memory, history and skills protocol
 
-Prefer the native tools in a BB thread (availability depends on the thread
-mode/role):
+These tools are available in every mode, including `off`:
 
 - `aks_recall` — search current project memory. Scope defaults to project;
   use `scope: "global"` only for durable user-wide preferences.
@@ -95,144 +75,45 @@ mode/role):
   project skill drafts, and promote/archive project skills. Drafts stay
   inactive until promoted. Global skills are managed by the human: an agent
   attempt returns `Global skills are managed by the human`.
-- `aks_project_status` — inspect the project binding: path, code, `quality.yml`,
-  enabled gates, duplicate warnings and counts. A pathless project must be
-  rebound to its BB source path before gated task operations succeed.
-- `aks_task_start` — create/start a task with description, `kind`
-  (`code`/`docs`/`non-code`), optional `role`/`assignee`. Applies DoR/TDD gates
-  from `.ai/quality.yml`; a blocked task returns its ID and missing fields.
-- `aks_task_assign` — set the task role and/or assignee thread (`test-writer`,
-  `implementer`, `verifier`, `orchestrator`, `human`).
-- `aks_task_set_dor` — fill DoR fields (`acceptance_criteria`, `test_plan`, …).
-- `aks_task_run` — execute a real test/check command in the working copy and
-  record evidence (exit code, artifact snapshot, output file). Use
-  `kind: "test"`, `expect: "fail"` with a matching `reason` for RED;
-  `expect: "pass"` for GREEN and checks. Only valid runs on the current
-  artifact satisfy gates. `aks_task_record_test` / `aks_task_check` are legacy
-  claims and do not satisfy gates.
-- `aks_task_metrics` — record `coveragePercent` and/or `mutationScore`.
-- `aks_task_report` — create/check `.ai/reports/<ID>.md`; fill it with RED/GREEN
-  evidence and results before closing.
-- `aks_task_verify` — independent verifier approval/rejection; agents always
-  act as `verifier`, never as `human`. A verifier must be a different thread
-  than the task assignee.
-- `aks_task_repair`, `aks_task_unblock`, `aks_task_reopen` — repair attempts,
-  explicit unblock/reopen with a note.
-- `aks_task_get`, `aks_task_list`, `aks_retro` — inspect tasks and quality
-  retrospective.
-- `aks_strategy` — create/list/read product strategies (vision, value,
-  differentiation, goals, metrics, guardrails).
-- `aks_plan` — create/list/read plans linked to a strategy (goal, scope,
-  assumptions, risks, rollback).
-- `aks_cycle` — start/close/list/get/status development cycles with
-  hypothesis, baseline, evaluation, verdict, metrics delta, guardrail
-  violations and the stop rule. Check `action: "status"` before another cycle
-  and stop when it recommends `stop` or guardrails regress.
-- `aks_decision` — create/list/resolve/reopen decisions with options and
-  rationale. Open **blocking** decisions block task start/unblock until
-  resolved, and the task error names the decision id and resolve command.
-- `aks_task_done` — close a task only after TDD/DoR/DoD gates pass. A failing
-  gate returns an error listing unmet checks; retries are idempotent with
-  `operationId` and guarded by `expectedRevision`. Only the orchestrator closes
-  the task; verifier must not call it.
-- `aks_project_skills_sync` — sync `<project>/.agents/skills` with the project
-  skill registry, removing old symlinks to global skills and registering real
-  project directories.
-- `aks_spawn_worker` — spawn a BB worker thread for a role (`planner`,
-  `test-writer`, `implementer`, `verifier`, `researcher`) with
-  parent link, environment reuse, host-configured provider/model/reasoning
-  defaults (`aks_worker_execution`) and AKS metadata (orchestrator only).
-  The spawn attempt is durable and keyed by project, parent thread, task, role
-  and `attemptId`: its first input is held in `message.dispatch` until
-  `task_assign` is confirmed, and retrying with the same `attemptId` recovers
-  an unknown spawn from BB metadata instead of creating a duplicate thread
-  (use a new `attemptId` only for a deliberate new launch). Agent-supplied
-  model/permission arguments are ignored. Planner, verifier and researcher
-  start read-only: on OpenCode the worker uses the provider Plan session
-  option, while other providers start their first message with `/plan` when
-  the provider exposes a composer plan action. Spawning fails explicitly if
-  the provider exposes no read-only Plan mode.
-- `aks_worker_wait`, `aks_worker_output`, `aks_worker_send`, `aks_worker_list` —
-  wait for, read, message and list child worker threads (orchestrator only).
+
+### Task, strategy and worker tools
+
+In AKS modes the role prompt lists the tools available to that role; tool
+schemas and per-tool instructions come from BB tool descriptions and
+`prompts/tools/*.md`, and role tool sets are enforced by the vendored AKS
+contract (`vendor/assistants.json`). Never call `aks_task_done` from a verifier
+or `aks_task_verify` from the task assignee; claims without real `aks_task_run`
+runs on the current artifact do not satisfy gates.
 
 ## Strategy and development cycles
 
-The root `STRATEGY.md` has priority over local plans, task requests and AKS
-records. The planner must read it before every breakdown, mapping each item
-to the current milestone, guardrails and acceptance criteria. The orchestrator
-and workers must check the architectural invariants before assigning work,
-designing modules or writing code. Pause affected work and escalate to Astra
-if the document is missing, the scope is unclear or a request conflicts with it.
-
-The following tools support planning and execution by the orchestrator and
-planner within their role permissions. Astra's only write is `STRATEGY.md`.
-
-1. Use `aks_strategy` to consult existing strategy records. Check them against
-   the file before relying on them. Respect blocking decisions in `aks_decision`.
-2. `aks_plan` (`action: "create"`) — link the plan to the strategy with goal,
-   scope, assumptions, risks and rollback.
-3. `aks_cycle` (`action: "start"`) — hypothesis, baseline metrics and
-   guardrails. Close with `action: "close"`, evaluation metrics and verdict
-   (`keep|iterate|revert|stop`).
-4. `aks_cycle` (`action: "status"`) — stop-rule recommendation. Stop when it
-   recommends `stop`, the last verdict is `revert`/`stop`, guardrails are
-   violated or no verified improvement is possible; record the stop reason.
-5. The orchestrator assigns decomposition to the planner and coordinates
-   test-writer → implementer → verifier according to the agreed dependencies.
+`STRATEGY.md` in the project root is the top-level source of truth; the engine
+prompt fragments (`common/strategy.md`, `roles/planner.md`,
+`prompts/tools/strategy.md`) define how the strategist, planner and
+orchestrator apply it. Use `aks_strategy`, `aks_plan`, `aks_cycle` and
+`aks_decision` only within your role permissions; check `aks_cycle
+action: "status"` before another cycle and stop when it recommends `stop` or
+guardrails regress. Open blocking decisions block task start/unblock until
+resolved.
 
 ## Full task cycle in BB (orchestrator)
 
-**Delegation rule:** an orchestrator prefers delegation over doing code
-changes itself and never starts provider-native subagents or shell
-`bb thread spawn`. A request like «сделай то-то» is preferably converted into
-a task and assigned to BB worker threads (`aks_spawn_worker`); the orchestrator
-consumes ready memory, project/task data and worker reports, decides next
-steps, verifies evidence and closes tasks. Missing facts are preferably
-delegated to a researcher or planner worker. Plan mode is user-controlled:
-never force it, never block the user from leaving it, and do not refuse a
-direct user request solely because of Plan mode.
-
-1. **Clarify with `grill-me`** (when the skill is available; otherwise ask the
-   same minimum yourself). Do not interrogate the user: a simple task needs at
-   most 3–5 questions, a medium task 5–8, a complex task is split into parts.
-   Every question comes with a recommended default; look up facts in the
-   project yourself instead of asking. Stop once you can state the goal in one
-   sentence and fill DoR (`acceptance_criteria`, `test_plan`, `dependencies`,
-   `constraints`), and have chosen `kind`/role.
-2. `aks_project_status` — confirm path, code and quality gates; fix a pathless
-   or duplicate binding first.
-3. `aks_task_start` — the task is blocked with its ID until DoR and RED exist.
-   Record `kind`, `role`, `assignee` when known.
-4. `aks_task_set_dor` for each missing DoR field.
-5. Spawn a **test-writer** worker with `aks_spawn_worker`; it writes the failing
-   test (never production code) and records the real RED command with
-   `aks_task_run` (`kind: "test"`, `expect: "fail"`, matching `reason`). Wait
-   with `aks_worker_wait` and read its report with `aks_worker_output`.
-6. `aks_task_start` again with `taskId` to enter `in_progress`.
-7. Spawn an **implementer** worker; it implements the minimal change, records
-   the real GREEN command with `aks_task_run` (`expect: "pass"`), static checks
-   with `aks_task_run` (`kind: "check"`), calls `aks_task_metrics` with
-   coverage and mutation score, creates the report with `aks_task_report` and
-   fills `.ai/reports/<ID>.md` with RED/GREEN evidence. It must not call verify or
-   done.
-8. Spawn a separate **verifier** worker; it independently reads
-   `aks_task_get`/`aks_tdd_status`, runs checks, and calls `aks_task_verify`
-   (pass or `fail: true` with a note when evidence is missing). Self-verify by
-   the assignee thread is rejected.
-9. Close the task with `aks_task_done` only after all gates pass, then check
-   `aks_tdd_status`, run `aks_retro` and report to the person.
-10. Use a **researcher** worker for read-only investigation when facts are
-    missing.
+The orchestrator task cycle is defined by the engine orchestrator mode block
+and the skills `ask-me`, `plan-gate`, `task-protocol` and `tdd-protocol`. In
+`off` mode do not start or follow the cycle. Only the orchestrator closes tasks
+with `aks_task_done` after all gates pass; verifier must not call it.
 
 ## Shared skills: global vs project
 
 AKS manages skills in two separate scopes:
 
-- **Global skills** live in `~/.config/aks/skills/{active,drafts,archive}`,
-  are synced from configured sources, and are linked into configured agents'
-  skill directories. They are **managed by the human**. Agents only list,
-  search and read them; they must never draft, promote, archive or otherwise
-  write global skills.
+- **Global skills** live under `~/.config/aks/skills/`: built-in AKS system
+  skills in `system/` (read-only for agents; never installed into `active/`),
+  installed/active skills in `active/`, drafts in `drafts/`, archived in
+  `archive/`. They are synced from configured sources and linked into
+  configured agents' skill directories. They are **managed by the human**.
+  Agents only list, search and read them; they must never draft, promote,
+  archive or otherwise write global skills.
 - **Project skills** live in `<project>/.agents/skills/<name>/SKILL.md` as real
   files (not symlinks to global skills) and in the per-project registry.
   Agents may create/update project drafts, and the orchestrator may
@@ -282,6 +163,8 @@ bb aks history [query] [--brief] [--json]
 bb aks get <id> [--json]
 bb aks forget <id> --expected-revision N [--json]
 bb aks tdd-status <ID> [--json]
+bb aks assistants list [--json]
+bb aks assistants prompt [role] [--json]
 bb aks task start "<description>" [--tags code] [--kind code] [--role R] [--assignee ID] [--json]
 bb aks task assign <ID> --role R [--assignee ID] [--json]
 bb aks task done <ID> [--score N] [--report] [--expected-revision N] [--operation-id ID] [--json]
@@ -306,6 +189,20 @@ bb aks skills project draft --name <slug> --description "Use when …" --body "<
 bb aks skills project promote|archive <name> [--json]
 bb aks skills project sync [--dry-run] [--json]
 ```
+
+## Canonical sources
+
+- Roles, castes, boundaries and prompts: AKS engine
+  `src/aks/modules/assistants/catalog.json` and
+  `src/aks/modules/assistants/prompts/{common,roles,workflows}/`; consumed by
+  the plugin as `vendor/assistants.json` and `vendor/aks-core.json`.
+- Role prompt lookup: `aks assistants list`, `aks assistants prompt [role]`,
+  `bb aks assistants list`, `bb aks assistants prompt [role]` (default
+  `orchestrator`).
+- Mode blocks and tool instructions in BB: `lib/prompts.ts`,
+  `prompts/roles/off.md`, `prompts/common/memory.md`, `prompts/tools/*.md`.
+- Workflow skills: `ask-me`, `plan-gate`, `task-protocol`, `tdd-protocol`,
+  `skills-protocol`.
 
 ## Rules
 
