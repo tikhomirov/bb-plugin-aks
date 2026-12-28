@@ -21,6 +21,7 @@ import {
   allowsStrategyWrite,
   parseThreadMetadata,
   policyForState,
+  requiresPlanMode,
   toolsForState,
 } from "../lib/role-policy";
 
@@ -49,6 +50,8 @@ describe("role-policy separation from prompts", () => {
     const strategist = policyForState(parseThreadMetadata({ aksMode: "strategist" }));
     expect(strategist.readOnlyCode).toBe(true);
     expect(strategist.readOnlyMemory).toBe(true);
+    expect(requiresPlanMode(parseThreadMetadata({ aksMode: "strategist" }))).toBe(false);
+    expect(requiresPlanMode(parseThreadMetadata({ aksMode: "worker", aksRole: "verifier" }))).toBe(true);
     expect(strategist.tools).not.toContain("aks_strategy_file");
     expect(strategist.tools).not.toContain("aks_strategy");
 
@@ -81,7 +84,8 @@ describe("prompt assembly and block deduplication", () => {
     const astra = modeInstructionBlock(parseThreadMetadata({ aksMode: "strategist" }));
     expect(astra.body).toContain("Главный Стратег проекта (Astra)");
     expect(astra.body).toContain("Единственный артефакт");
-    expect(astra.body).toContain("aks:strategy-proposal:v1:start");
+    expect(astra.body).toContain("Создавай и изменяй только `STRATEGY.md`");
+    expect(astra.body).not.toContain("aks:strategy-proposal:v1:start");
     expect(astra.body).toContain("# STRATEGY.md — Мастер-стратегия проекта");
     expect(astra.body.match(/^## \d\. .+$/gm)).toEqual([
       "## 1. Главная цель и ценность (North Star)",

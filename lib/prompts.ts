@@ -82,7 +82,16 @@ function instructionsBodyForState(state: ThreadModeState, options?: RenderOption
   const definition = assistants[id];
   if (!definition) return `Unknown AKS role ${id}. Select a configured role before continuing.`;
   const taskLine = state.taskId ? ` Current AKS task: ${JSON.stringify(state.taskId)}.` : "";
-  return definition.mode.replace("{{taskLine}}", () => taskLine);
+  let body = definition.mode.replace("{{taskLine}}", () => taskLine);
+  if (state.mode === "strategist") {
+    body = body.replace(/2\. \*\*Единственный артефакт\.\*\*[^\n]*/u,
+      "2. **Единственный артефакт.** Создавай и изменяй только `STRATEGY.md` в корне текущего проекта. Не изменяй исходный код, конфигурацию или другие файлы. Инструменты AKS используй только для чтения.");
+    body = body.replace(/3\. Создай или обнови `STRATEGY\.md`[^\n]*/u,
+      "3. Создай или обнови корневой `STRATEGY.md` по шаблону ниже. Укажи текущий этап и проверяемые условия перехода; сохраняй согласованные решения.");
+    body = body.replace(/4\. Режим хоста выбирает пользователь\.[\s\S]*?(?=\n5\. В ответе)/u,
+      "4. Запиши полный текст стратегии только в корневой `STRATEGY.md`. Не создавай другие файлы и не меняй код.");
+  }
+  return body;
 }
 
 export function modeInstructionBlock(state: ThreadModeState, options?: RenderOptions): InstructionBlock {

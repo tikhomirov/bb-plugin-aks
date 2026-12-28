@@ -110,7 +110,7 @@ export function policyForState(state: Pick<ThreadModeState, "mode" | "role">): R
 }
 
 export function requiresPlanMode(state: Pick<ThreadModeState, "mode" | "role">): boolean {
-  return policyForState(state).readOnlyCode;
+  return state.mode !== "strategist" && policyForState(state).readOnlyCode;
 }
 
 export function toolsForState(state: Pick<ThreadModeState, "mode" | "role">): string[] {
@@ -119,7 +119,7 @@ export function toolsForState(state: Pick<ThreadModeState, "mode" | "role">): st
 
 export function modeInstructionBlockId(state: ThreadModeState): string {
   if (state.mode === "off") return "mode:off:v1";
-  if (state.mode === "strategist") return "mode:strategist:v4";
+  if (state.mode === "strategist") return "mode:strategist:v5";
   if (state.mode === "orchestrator") return "mode:orchestrator:v3";
   const role = state.role ?? DEFAULT_WORKER_ROLE;
   return `mode:worker:${role}:v2`;

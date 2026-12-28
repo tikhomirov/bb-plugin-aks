@@ -30,6 +30,7 @@ import {
   parseThreadMetadata,
   policyForState,
   resolveCanonicalTaskId,
+  requiresPlanMode,
   toolsForState,
   type AksMode,
   type ThreadModeState,
@@ -4670,7 +4671,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (normalized.mode === "off") remove.push("aksTaskId");
       let readOnlyMode: ReadOnlyMode | null = null;
-      if (policyForState(normalized).readOnlyCode) {
+      if (requiresPlanMode(normalized)) {
         const roleLabel = normalized.mode === "worker" ? `worker role ${normalized.role}` : normalized.mode;
         const providerId = await threadProviderId(input.threadId);
         const providerInfo = await providerInfoFor(providerId);
@@ -7547,7 +7548,7 @@ export default async function plugin(bb: BbPluginApi) {
             if (!hasMode) {
               const next = normalizeModeRole(binding.intent.mode, binding.intent.role);
               let readOnlyMode: ReadOnlyMode | null = null;
-              if (policyForState(next).readOnlyCode) {
+              if (requiresPlanMode(next)) {
                 const roleLabel = next.mode === "worker" ? `worker role ${next.role}` : next.mode;
                 const providerId = await threadProviderId(threadId, context.thread?.providerId);
                 const providerInfo = await providerInfoFor(providerId);
@@ -7578,7 +7579,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
 
       const activePolicy = policyForState(state);
-      if (!activePolicy.readOnlyCode) {
+      if (!requiresPlanMode(state)) {
         if (meta.aksReadOnlyMode !== undefined) {
           await updateThreadMetadata(threadId, { remove: ["aksReadOnlyMode"] });
           meta = await readThreadMetadataStrict(threadId);
@@ -7615,6 +7616,10 @@ export default async function plugin(bb: BbPluginApi) {
             message: `AKS ${roleLabel} is read-only. Plan mode is off in the current provider session — enable Plan in BB or switch to a write-capable worker role or off.`,
           };
         }
+      }
+      if (allowsStrategyWrite(state) && projectId && providerId && context.attempt === "start-turn") {
+        const [latest] = await bb.sdk.threads.events.list({ threadId, order: "desc", limit: 1 });
+        pendingStrategyDispatch.set(threadId, { projectId, providerId, blocks, afterSeq: latest?.seq ?? 0 });
       }
       if (allowsStrategyWrite(state) && projectId && providerId && context.attempt === "start-turn") {
         const [latest] = await bb.sdk.threads.events.list({ threadId, order: "desc", limit: 1 });
