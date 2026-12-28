@@ -26,19 +26,10 @@ export const PROMPT_TEMPLATES = {
   // Shared fragments (owned by role-policy instructions).
   "core/memory": { file: "common/memory.md", params: [] },
   "common/strategy": { file: "common/strategy.md", params: [] },
-  "common/delegation": { file: "common/delegation.md", params: [] },
-  "common/supervision": { file: "common/supervision.md", params: [] },
-  "common/worker": { file: "common/worker.md", params: ["role", "taskLine", "hierarchy", "duties"] },
 
   // Mode and role instructions.
   "mode/off": { file: "roles/off.md", params: [] },
-  "mode/strategist": { file: "roles/strategist.md", params: ["hierarchy"] },
-  "mode/orchestrator": { file: "roles/orchestrator.md", params: ["hierarchy", "delegation", "supervision"] },
-  "role/planner": { file: "roles/planner.md", params: [], sections: ["mode", "spawn"] },
-  "role/test-writer": { file: "roles/test-writer.md", params: [], sections: ["mode", "spawn"] },
-  "role/implementer": { file: "roles/implementer.md", params: [], sections: ["mode", "spawn"] },
-  "role/verifier": { file: "roles/verifier.md", params: [], sections: ["mode", "spawn"] },
-  "role/researcher": { file: "roles/researcher.md", params: [], sections: ["mode", "spawn"] },
+  "role/architect": { file: "roles/architect.md", params: [], sections: ["mode", "spawn"] },
 
   // AI helper for skill updates.
   "helper/skill-ai": {
@@ -53,6 +44,10 @@ export const PROMPT_TEMPLATES = {
   },
   "helper/skill-body": { file: "helpers/skill-body.md", params: [], sections: ["task", "format"] },
   "helper/skill-full": { file: "helpers/skill-full.md", params: [], sections: ["task", "format"] },
+  "helper/skill-draft": {
+    file: "helpers/skill-draft.md",
+    params: ["projectName", "projectCode", "hits", "topicTitle", "steps"],
+  },
 
   // Worker spawn prompt and dynamic project context.
   "workflow/worker-start": {

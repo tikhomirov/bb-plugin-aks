@@ -6090,7 +6090,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   registerAgentTool({
     name: "aks_task_assign",
-    description: "Assign an AKS task to a role (orchestrator|strategist|planner|test-writer|implementer|verifier|human) and/or an assignee thread/agent id. Used by the orchestrator before spawning or when switching roles.",
+    description: "Assign an AKS task to a role (strategist|orchestrator|planner|architect|test-writer|implementer|verifier|researcher) or human, and/or an assignee thread/agent id. Used by the orchestrator before spawning or when switching roles.",
     presentation: {
       label: { pending: "Assigning AKS task", completed: "Assigned AKS task" },
     },

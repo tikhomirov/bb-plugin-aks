@@ -974,20 +974,23 @@ const PROJECT_SKILL_TOPICS = [
   },
 ];
 
+const SKILL_DRAFT_TEMPLATE = new URL('./prompts/helpers/skill-draft.md', import.meta.url);
+
+function fillTemplate(template, values) {
+  return template.replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (match, name) => (
+    Object.hasOwn(values, name) ? values[name] : match
+  ));
+}
+
 function topicDraftBody(project, topic, hits) {
-  return [
-    `Процедура для проекта ${project.name}${project.code ? ` (${project.code})` : ''}; тема найдена по истории чатов (${hits} упоминаний).`,
-    '',
-    '## Когда использовать',
-    `Перед задачами по теме «${topic.title}» в этом проекте.`,
-    '',
-    '## Шаги',
-    ...topic.steps.map((step, index) => `${index + 1}. ${step}`),
-    '',
-    '## Проверка',
-    '- Сверь изменения с AGENTS.md и .ai/quality.yml проекта.',
-    '- Запусти проверки проекта и зафиксируй результат в AKS.',
-  ].join('\n');
+  const template = fs.readFileSync(SKILL_DRAFT_TEMPLATE, 'utf8');
+  return fillTemplate(template, {
+    projectName: project.name,
+    projectCode: project.code ? ` (${project.code})` : '',
+    hits: String(hits),
+    topicTitle: topic.title,
+    steps: topic.steps.map((step, index) => `${index + 1}. ${step}`).join('\n'),
+  }).trim();
 }
 
 // Reads the per-project/section rules managed by the bb-project-folders

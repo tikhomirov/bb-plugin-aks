@@ -21,6 +21,10 @@ await collect(join(root, "skills"));
 for (const name of ["package.json", "LICENSE"]) files[name] = await readFile(join(root, name), "utf8");
 const adapter = fileURLToPath(new URL("../host/aks-adapter.mjs", import.meta.url));
 files["aks-adapter.mjs"] = await readFile(adapter, "utf8");
+// The adapter renders project skill drafts from a plugin prompt template, so
+// ship that template with the materialized runtime next to the adapter.
+const skillDraftTemplate = fileURLToPath(new URL("../prompts/helpers/skill-draft.md", import.meta.url));
+files["prompts/helpers/skill-draft.md"] = await readFile(skillDraftTemplate, "utf8");
 // AKS core imports yaml for skill frontmatter; vendor that pure-JS runtime dependency.
 async function collectYaml(dir) {
   for (const entry of (await readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
