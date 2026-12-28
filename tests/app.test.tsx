@@ -535,19 +535,11 @@ describe("AKS Memory page", () => {
         mode: "strategist",
       }));
       await vi.waitFor(() => expect(slot.getByRole("button", { name: /AKS: orchestrator · strategist/ })).toBeTruthy());
-      // Strategist is read-only (Plan session enforced by the server), so the
-      // composer must keep the /plan mention like other read-only roles.
-      await vi.waitFor(() => expect(slot.composer.draft.text).toBe("/plan Привет"));
-      expect(slot.composer.draft.mentions).toEqual([
-        expect.objectContaining({
-          from: 0,
-          to: 5,
-          kind: "command",
-          trigger: "/",
-          name: "plan",
-          label: "plan",
-        }),
-      ]);
+      // Astra edits the strategy directly and does not force /plan.
+      await vi.waitFor(() => expect(slot.composer.draft.text).toBe("Привет"));
+      expect(slot.composer.draft.mentions.some((mention: any) => (
+        mention.kind === "command" && mention.name === "plan"
+      ))).toBe(false);
     } finally {
       slot.lifecycle.unmount();
     }

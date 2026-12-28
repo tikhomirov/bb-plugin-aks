@@ -1,5 +1,6 @@
 // bb-plugin-aks — AKS as BB's single durable memory system.
 import { execFile } from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -24,10 +25,12 @@ import {
   WORKER_PERMISSION_MODES,
   WORKER_ROLES,
   isWorkerRole, assistants, useAssistantDelivery, type Assistant,
+  allowsStrategyWrite,
   normalizeModeRole,
   parseThreadMetadata,
   policyForState,
   resolveCanonicalTaskId,
+  requiresPlanMode,
   toolsForState,
   type AksMode,
   type ThreadModeState,
@@ -43,6 +46,7 @@ import {
   type ToolInstructionKey,
 } from "./lib/prompts";
 import { renderMissingInstructionBlocks } from "./lib/instruction-blocks";
+import { parseStrategyProposal, STRATEGY_PROPOSAL_SCHEMA } from "./lib/strategy-proposal";
 import { parseSkillsShSearchOutput, skillsShSearchUrl, type SkillsShSearchItem } from "./lib/skills-sh";
 
 export { WORKER_ROLES, parseThreadMetadata, resolveCanonicalTaskId };
@@ -3488,7 +3492,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   function toolEnabled(name: string, disabled: Set<string>) {
     const owner = catalog?.owners[name] ?? ({
-      aks_skills: "skills", aks_strategy: "strategy", aks_strategy_file: "strategy", aks_plan: "strategy", aks_decision: "strategy",
+      aks_skills: "skills", aks_strategy: "strategy", aks_plan: "strategy", aks_decision: "strategy",
       aks_cycle: "cycles", aks_task_metrics: "quality", aks_tracker_resolve_conflict: "integrations",
       aks_project_status: "tasks", aks_project_adopt: "tasks", aks_project_reconcile: "tasks",
       aks_mode_enter: "orchestrator",
@@ -3570,6 +3574,9 @@ export default async function plugin(bb: BbPluginApi) {
     const threadId = context.threadId ?? undefined;
     const workspacePath = await threadWorkspacePath(threadId);
     const state = threadId ? await currentThreadState(threadId) : null;
+    if (request.operation === "strategy_file_write" && (!allowsStrategyWrite(state) || context.taskId)) {
+      throw new Error("Strategy writes require a current strategist thread without a task binding.");
+    }
     const taskId = resolveCanonicalTaskId(state, context.taskId);
     const role = state?.mode === "strategist"
       ? "strategist"
@@ -3604,6 +3611,189 @@ export default async function plugin(bb: BbPluginApi) {
       },
     );
     return response.result;
+  }
+
+  const strategyProposalLocks = new Map<string, Promise<void>>();
+
+  function serializeStrategyProposal(threadId: string, run: () => Promise<void>): Promise<void> {
+    const previous = strategyProposalLocks.get(threadId) ?? Promise.resolve();
+    const next = previous.catch(() => {}).then(run).finally(() => {
+      if (strategyProposalLocks.get(threadId) === next) strategyProposalLocks.delete(threadId);
+    });
+    strategyProposalLocks.set(threadId, next);
+    return next;
+  }
+
+  // A grant belongs to one dispatch in this host process. A restart loses
+  // pending grants, so an old idle notification cannot authorize a write.
+  type PlanDispatch = { projectId: string; providerId: string; afterSeq: number; blocks: unknown };
+  const pendingStrategyDispatch = new Map<string, PlanDispatch>();
+
+  async function completedStrategyTurn(threadId: string, grant: PlanDispatch, reply: string) {
+    let afterSeq = grant.afterSeq;
+    let requestId: string | null = null;
+    let turnId: string | null = null;
+    let assistantText: string | null = null;
+    let completed = false;
+    for (;;) {
+      const rows = await bb.sdk.threads.events.list({ threadId, afterSeq, order: "asc", limit: 100,
+        types: ["client/turn/requested", "turn/input/accepted", "item/completed", "turn/completed"] });
+      for (const row of rows) {
+        if (row.seq <= afterSeq || completed) return null;
+        afterSeq = row.seq;
+        if (row.type === "client/turn/requested") {
+          if (requestId || row.data.initiator !== "user" || !isDeepStrictEqual(row.data.input, grant.blocks)) return null;
+          requestId = row.data.requestId;
+        } else if (row.type === "turn/input/accepted") {
+          if (!requestId || turnId || row.data.clientRequestId !== requestId || row.scope.kind !== "turn") return null;
+          turnId = row.scope.turnId;
+        } else {
+          if (!turnId || row.scope.kind !== "turn" || row.scope.turnId !== turnId) return null;
+          if (row.type === "item/completed" && row.data.item.type === "agentMessage") assistantText = row.data.item.text;
+          if (row.type === "turn/completed") completed = row.data.status === "completed";
+          if (row.type === "turn/completed" && !completed) return null;
+        }
+      }
+      if (rows.length < 100) return completed && assistantText === reply ? turnId : null;
+    }
+  }
+
+  async function recordStrategyProposalState(threadId: string, record: Record<string, unknown>): Promise<void> {
+    try {
+      await updateThreadMetadata(threadId, { set: { aksStrategyProposalLast: record } });
+    } catch (error) {
+      bb.log.warn(`AKS could not record strategy proposal state for thread ${threadId}: ${messageOf(error)}`);
+    }
+  }
+
+  // The strategist runs in a provider-enforced read-only Plan session. The
+  // model cannot write files through tools there, so it returns the complete
+  // STRATEGY.md text in one explicit versioned proposal block. This trusted
+  // host handler is the separate narrow write step: it verifies the thread is
+  // still the strategist of its own project, then lets AKS runtime re-check
+  // the role and write only <project root>/STRATEGY.md.
+  async function applyStrategyProposal(
+    thread: Record<string, unknown>,
+    lastAssistantText: string | null,
+    grant: PlanDispatch | undefined,
+  ): Promise<void> {
+    const threadId = typeof thread.id === "string" ? thread.id.trim() : "";
+    if (!threadId) return;
+    const meta = await readThreadMetadataStrict(threadId);
+    const state = parseThreadMetadata(meta);
+    if (state.mode !== "strategist") return;
+    if (state.taskId) {
+      const error = `Strategist thread ${threadId} has an unexpected task binding (${state.taskId}); refusing strategy write.`;
+      await recordStrategyProposalState(threadId, {
+        schema: STRATEGY_PROPOSAL_SCHEMA,
+        status: "rejected",
+        error,
+        at: new Date().toISOString(),
+      });
+      bb.log.warn(error);
+      return;
+    }
+    const parsed = parseStrategyProposal(lastAssistantText);
+    if (parsed.kind === "none") return;
+    if (parsed.kind === "invalid") {
+      const error = `Invalid strategy proposal in thread ${threadId}: ${parsed.reason}`;
+      await recordStrategyProposalState(threadId, {
+        schema: STRATEGY_PROPOSAL_SCHEMA,
+        status: "rejected",
+        error,
+        at: new Date().toISOString(),
+      });
+      bb.log.warn(error);
+      return;
+    }
+    const projectId = typeof thread.projectId === "string" ? thread.projectId.trim() : "";
+    if (!projectId) {
+      const error = `Strategy proposal in thread ${threadId} has no project binding.`;
+      await recordStrategyProposalState(threadId, {
+        schema: STRATEGY_PROPOSAL_SCHEMA,
+        status: "rejected",
+        error,
+        at: new Date().toISOString(),
+      });
+      bb.log.warn(error);
+      return;
+    }
+    let currentProjectId = "";
+    try {
+      const current = asRecord(await bb.sdk.threads.get({ threadId }) as unknown);
+      currentProjectId = typeof current.projectId === "string" ? current.projectId.trim() : "";
+    } catch (error) {
+      const message = `Cannot verify project for strategy proposal in thread ${threadId}: ${messageOf(error)}`;
+      await recordStrategyProposalState(threadId, {
+        schema: STRATEGY_PROPOSAL_SCHEMA,
+        status: "rejected",
+        error: message,
+        digest: parsed.digest,
+        at: new Date().toISOString(),
+      });
+      bb.log.warn(message);
+      return;
+    }
+    if (!currentProjectId || currentProjectId !== projectId) {
+      const error = `Strategy proposal project ${projectId} does not match thread ${threadId} project ${currentProjectId || "(missing)"}.`;
+      await recordStrategyProposalState(threadId, {
+        schema: STRATEGY_PROPOSAL_SCHEMA,
+        status: "rejected",
+        error,
+        digest: parsed.digest,
+        at: new Date().toISOString(),
+      });
+      bb.log.warn(error);
+      return;
+    }
+    if (disabledModules(projectId).has("strategy")) {
+      const error = `AKS strategy module is disabled for project ${projectId}; refusing STRATEGY.md write.`;
+      await recordStrategyProposalState(threadId, {
+        schema: STRATEGY_PROPOSAL_SCHEMA,
+        status: "rejected",
+        error,
+        digest: parsed.digest,
+        at: new Date().toISOString(),
+      });
+      bb.log.warn(error);
+      return;
+    }
+    if (!grant || grant.projectId !== projectId || grant.providerId !== thread.providerId || !lastAssistantText) return;
+    const turnId = await completedStrategyTurn(threadId, grant, lastAssistantText);
+    if (!turnId || pendingStrategyDispatch.get(threadId) !== grant) return;
+    pendingStrategyDispatch.delete(threadId);
+    try {
+      const result = asRecord(await knowledge({
+        operation: "strategy_file_write",
+        input: { content: parsed.content },
+      }, { projectId, threadId }));
+      const path = typeof result.path === "string" && result.path.trim() ? result.path.trim() : "STRATEGY.md";
+      const bytes = typeof result.bytes === "number"
+        ? result.bytes
+        : Buffer.byteLength(parsed.content, "utf8");
+      await recordStrategyProposalState(threadId, {
+        schema: STRATEGY_PROPOSAL_SCHEMA,
+        status: "written",
+        path,
+        bytes,
+        digest: parsed.digest,
+        projectId,
+        turnId,
+        at: new Date().toISOString(),
+      });
+    } catch (error) {
+      const message = messageOf(error);
+      await recordStrategyProposalState(threadId, {
+        schema: STRATEGY_PROPOSAL_SCHEMA,
+        status: "rejected",
+        error: message,
+        digest: parsed.digest,
+        projectId,
+        turnId,
+        at: new Date().toISOString(),
+      });
+      bb.log.warn(`AKS strategy proposal rejected for thread ${threadId}: ${message}`);
+    }
   }
 
   async function listWorkerThreads(
@@ -4465,7 +4655,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (normalized.mode === "off") remove.push("aksTaskId");
       let readOnlyMode: ReadOnlyMode | null = null;
-      if (policyForState(normalized).readOnlyCode) {
+      if (requiresPlanMode(normalized)) {
         const roleLabel = normalized.mode === "worker" ? `worker role ${normalized.role}` : normalized.mode;
         const providerId = await threadProviderId(input.threadId);
         const providerInfo = await providerInfoFor(providerId);
@@ -5893,25 +6083,6 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   registerAgentTool({
-    name: "aks_strategy_file",
-    description: "Write the project root STRATEGY.md (strategist/Astra only). Direct file edits are blocked by host read-only mode; this tool writes only the root STRATEGY.md and accepts content, never a path.",
-    presentation: {
-      label: { pending: "Writing STRATEGY.md", completed: "Wrote STRATEGY.md" },
-    },
-    parameters: z.object({
-      content: z.string().min(1).max(200000),
-    }).strict(),
-    async execute(input, ctx) {
-      await ensureToolAllowed("aks_strategy_file", ctx);
-      const result = await knowledge({
-        operation: "strategy_file_write",
-        input: { content: input.content },
-      }, ctx);
-      return bounded(JSON.stringify(result, null, 2));
-    },
-  });
-
-  registerAgentTool({
     name: "aks_plan",
     description: "Create, list or read an AKS plan linked to a strategy: goal, scope, assumptions, risks and rollback plan.",
     presentation: {
@@ -7199,6 +7370,26 @@ export default async function plugin(bb: BbPluginApi) {
     bb.log.warn(`realtime subscriptions unavailable: ${messageOf(error)}`);
   }
 
+  bb.events.on("thread.failed", ({ thread }) => { pendingStrategyDispatch.delete(thread.id); });
+  bb.events.on("thread.deleted", ({ thread }) => { pendingStrategyDispatch.delete(thread.id); });
+  bb.events.on("thread.idle", async (payload) => {
+    const thread = asRecord(payload?.thread);
+    const threadId = typeof thread.id === "string" ? thread.id.trim() : "";
+    if (!threadId) return;
+    const grant = pendingStrategyDispatch.get(threadId);
+    try {
+      await serializeStrategyProposal(threadId, async () => {
+        if (pendingStrategyDispatch.get(threadId) === grant) {
+          await applyStrategyProposal(thread, payload?.lastAssistantText ?? null, grant);
+        }
+      });
+    } catch (error) {
+      bb.log.warn(`AKS strategy proposal handler failed: ${messageOf(error)}`);
+    } finally {
+      if (pendingStrategyDispatch.get(threadId) === grant) pendingStrategyDispatch.delete(threadId);
+    }
+  });
+
   // --- "/aks" or «используй AKS» switches the thread into orchestrator mode.
   // A composer intent is applied only from this plugin's trusted
   // experimental_submission with its exact intentId (bound to one thread), never
@@ -7208,8 +7399,9 @@ export default async function plugin(bb: BbPluginApi) {
   // dispatch fails closed. ---
   bb.experimental_hooks.on("message.dispatch", async (context) => {
     try {
-      if (context.initiator !== "user") return { action: "proceed" };
       const threadId = context.thread?.id;
+      if (threadId) pendingStrategyDispatch.delete(threadId);
+      if (context.initiator !== "user") return { action: "proceed" };
       if (!threadId) return { action: "proceed" };
       const blocks = context.input?.blocks;
       const text = typeof context.input?.text === "string" ? context.input.text : "";
@@ -7340,7 +7532,7 @@ export default async function plugin(bb: BbPluginApi) {
             if (!hasMode) {
               const next = normalizeModeRole(binding.intent.mode, binding.intent.role);
               let readOnlyMode: ReadOnlyMode | null = null;
-              if (policyForState(next).readOnlyCode) {
+              if (requiresPlanMode(next)) {
                 const roleLabel = next.mode === "worker" ? `worker role ${next.role}` : next.mode;
                 const providerId = await threadProviderId(threadId, context.thread?.providerId);
                 const providerInfo = await providerInfoFor(providerId);
@@ -7371,7 +7563,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
 
       const activePolicy = policyForState(state);
-      if (!activePolicy.readOnlyCode) {
+      if (!requiresPlanMode(state)) {
         if (meta.aksReadOnlyMode !== undefined) {
           await updateThreadMetadata(threadId, { remove: ["aksReadOnlyMode"] });
           meta = await readThreadMetadataStrict(threadId);
@@ -7403,6 +7595,10 @@ export default async function plugin(bb: BbPluginApi) {
           action: "reject",
           message: `AKS ${roleLabel} is read-only. Plan mode is off in the current provider session — enable Plan in BB or switch to a write-capable worker role or off.`,
         };
+      }
+      if (allowsStrategyWrite(state) && projectId && providerId && context.attempt === "start-turn") {
+        const [latest] = await bb.sdk.threads.events.list({ threadId, order: "desc", limit: 1 });
+        pendingStrategyDispatch.set(threadId, { projectId, providerId, blocks, afterSeq: latest?.seq ?? 0 });
       }
       return { action: "proceed" };
     } catch (error) {
