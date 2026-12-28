@@ -2883,6 +2883,110 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
   });
 
+  it("fails closed for read-only roles on codex while keeping orchestrator and claude-code strategist working", async () => {
+    const planAction = [{ kind: "plan", command: { trigger: "/", name: "plan", trailingText: " " } }];
+    const ctx = await setup({
+      providers: [
+        {
+          id: "codex",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+          composerActions: planAction,
+        },
+        {
+          id: "claude-code",
+          available: true,
+          capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+          composerActions: planAction,
+        },
+      ],
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => ({
+          id: threadId,
+          projectId: "proj_codex_ro",
+          environmentId: null,
+          providerId: threadId.startsWith("thr_codex") ? "codex" : "claude-code",
+          title: `Thread ${threadId}`,
+          status: "idle",
+          parentThreadId: null,
+        }),
+      },
+    });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+
+    // codex + strategist: refused as a provider without enforced Plan.
+    await expect(ctx.harness.behavior.callRpc("aks_thread_mode", {
+      threadId: "thr_codex_strategist",
+      mode: "strategist",
+    })).rejects.toThrow(/no read-only plan mode|plan-capable/i);
+    expect(ctx.threadMetadata.get("thr_codex_strategist")).toBeUndefined();
+
+    // codex + read-only worker: refused.
+    await expect(ctx.harness.behavior.callRpc("aks_thread_mode", {
+      threadId: "thr_codex_planner",
+      mode: "worker",
+      role: "planner",
+    })).rejects.toThrow(/no read-only plan mode|plan-capable/i);
+    expect(ctx.threadMetadata.get("thr_codex_planner")).toBeUndefined();
+
+    // codex + orchestrator: allowed, no read-only metadata.
+    const orchestrator = await ctx.harness.behavior.callRpc("aks_thread_mode", {
+      threadId: "thr_codex_orchestrator",
+      mode: "orchestrator",
+    }) as Record<string, any>;
+    expect(orchestrator.ok).toBe(true);
+    expect(ctx.threadMetadata.get("thr_codex_orchestrator")).toMatchObject({ aksMode: "orchestrator" });
+    expect(ctx.threadMetadata.get("thr_codex_orchestrator")?.aksReadOnlyMode).toBeUndefined();
+
+    // claude-code + strategist: allowed with plan-command.
+    const strategist = await ctx.harness.behavior.callRpc("aks_thread_mode", {
+      threadId: "thr_claude_strategist",
+      mode: "strategist",
+    }) as Record<string, any>;
+    expect(strategist.ok).toBe(true);
+    expect(ctx.threadMetadata.get("thr_claude_strategist")).toMatchObject({
+      aksMode: "strategist",
+      aksReadOnlyMode: "plan-command",
+    });
+
+    // Stale read-only metadata on a codex thread cannot bypass dispatch
+    // rejection even with /plan; claude-code strategist with /plan proceeds.
+    const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
+    expect(hook).toBeTruthy();
+    ctx.setThreadMode("thr_codex_stale_strategist", "strategist", { aksReadOnlyMode: "plan-command" });
+    ctx.setThreadMode("thr_codex_stale_planner", "worker", {
+      aksRole: "planner",
+      aksReadOnlyMode: "plan-command",
+    });
+    const planBlocks = [{
+      type: "text",
+      text: "/plan привет",
+      mentions: [{
+        start: 0, end: 5,
+        resource: {
+          kind: "command", trigger: "/", name: "plan", source: "command",
+          origin: "builtin", label: "plan", argumentHint: null,
+        },
+      }],
+    }];
+    const dispatch = (threadId: string, blocks: unknown[], providerId: string) => hook!({
+      initiator: "user",
+      input: { text: "привет", blocks },
+      project: { id: "proj_codex_ro", kind: "standard", name: "Codex RO", gitRemoteUrl: null },
+      thread: { id: threadId, projectId: "proj_codex_ro", providerId },
+    } as never) as Promise<Record<string, any>>;
+    for (const threadId of ["thr_codex_stale_strategist", "thr_codex_stale_planner"]) {
+      for (const blocks of [[], planBlocks]) {
+        const rejected = await dispatch(threadId, blocks, "codex");
+        expect(rejected.action).toBe("reject");
+        expect(String(rejected.message)).toMatch(/no read-only plan mode|plan-capable/i);
+      }
+    }
+    expect(await dispatch("thr_claude_strategist", planBlocks, "claude-code"))
+      .toEqual({ action: "proceed" });
+    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
+  });
+
   it("applies OpenCode Plan session options from a pending composer mode and rejects unsupported providers", async () => {
     const ctx = await setup({
       providers: [
@@ -4167,12 +4271,12 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(calls[1]![0]).toMatchObject({ providerId: "claude", model: "fixture-project" });
     const project = await ctx.harness.behavior.callRpc("project_state", { projectId: "proj_roles" }) as Record<string, any>;
     expect(project.modeDefaults["worker:verifier"]).toEqual({ providerId: "claude", model: "fixture-project" });
-    ctx.setThreadMode("thr_roles", "orchestrator", { aksWorkerExecution: { providerId: "codex" } });
+    ctx.setThreadMode("thr_roles", "orchestrator", { aksWorkerExecution: { providerId: "current-provider" } });
     expect(await spawn("planner", "role-explicit-provider")).toMatchObject({
-      providerId: "codex", model: null, executionProfile: "thread",
+      providerId: "current-provider", model: null, executionProfile: "thread",
     });
     calls = ctx.harness.inspection.sdk.callsTo("threads.spawn");
-    expect(calls[2]![0]).toMatchObject({ providerId: "codex" });
+    expect(calls[2]![0]).toMatchObject({ providerId: "current-provider" });
     expect((calls[2]![0] as Record<string, unknown>).model).toBeUndefined();
   });
 
@@ -4915,6 +5019,51 @@ describe("AKS task scope metadata regression", () => {
     await expect(ctx.harness.behavior.callAgentTool(
       "aks_spawn_worker",
       { taskId: "RON-1", role: "verifier" },
+      context,
+    )).rejects.toThrow(/no read-only plan mode|plan-capable/i);
+    expect(ctx.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
+  });
+
+  it("rejects a read-only worker spawn on codex without spawning", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-readonly-codex-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "readonly-codex");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_ro_codex", name: "Readonly Codex", sources: [{ path: workspace }] }],
+      providers: [{
+        id: "codex",
+        available: true,
+        capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+        composerActions: [{ kind: "plan", command: { trigger: "/", name: "plan", trailingText: " " } }],
+      }],
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => ({
+          id: threadId,
+          projectId: "proj_ro_codex",
+          environmentId: null,
+          providerId: "codex",
+          title: `Thread ${threadId}`,
+          status: "idle",
+          parentThreadId: null,
+        }),
+      },
+    });
+    ctx.setThreadMode("thr_ro_codex", "orchestrator");
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    await ctx.harness.behavior.callRpc("aks_mode_defaults_update", { projectId: "proj_ro_codex", defaults: {
+      "worker:verifier": { providerId: "codex" },
+    } });
+    insertProject(ctx.root, { id: "p_ro_codex", name: "Readonly Codex", path: workspace, code: "ROC" });
+    const context = { projectId: "proj_ro_codex", threadId: "thr_ro_codex" };
+    const started = await ctx.harness.behavior.callAgentTool(
+      "aks_task_start",
+      { description: "Read-only codex", kind: "docs", role: "orchestrator", operationId: "ro-codex-start" },
+      context,
+    );
+    expect(String(started)).toContain("ROC-1");
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_spawn_worker",
+      { taskId: "ROC-1", role: "verifier" },
       context,
     )).rejects.toThrow(/no read-only plan mode|plan-capable/i);
     expect(ctx.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);

@@ -2729,11 +2729,22 @@ export default async function plugin(bb: BbPluginApi) {
 
   type ReadOnlyMode = "plan-command" | "opencode-session";
 
+  // Fail-closed deny-list for providers whose composer `/plan` action is only
+  // a textual prompt command: BB does not switch their session into a
+  // host-enforced read-only sandbox, so a strategist or read-only worker on
+  // them could still execute writes (observed live on codex: `--plan` ran a
+  // shell write outside the workspace). Treat them as not plan-capable until
+  // the provider exposes an enforced Plan mode. This is deliberately keyed by
+  // provider id because BB's provider metadata has no plan-enforcement
+  // capability flag — only composerActions, which codex also advertises.
+  const PROVIDERS_WITHOUT_ENFORCED_PLAN = new Set(["codex"]);
+
   function readOnlyModeForProvider(
     providerId: string | undefined,
     providerInfo: Record<string, unknown> | null,
   ): ReadOnlyMode | null {
     if (providerId === "acp-opencode") return "opencode-session";
+    if (providerId && PROVIDERS_WITHOUT_ENFORCED_PLAN.has(providerId)) return null;
     const actions = providerInfo && Array.isArray(providerInfo.composerActions)
       ? providerInfo.composerActions
       : [];
