@@ -878,6 +878,30 @@ describe("AKS agent tools and CLI", () => {
     expect(missingContext.stderr).toContain("project context");
   });
 
+  it("lists AKS roles and prints role prompts through bb aks assistants", async () => {
+    const ctx = await setup();
+    const list = await ctx.harness.behavior.runCli(["assistants", "list"]);
+    expect(list.exitCode).toBe(0);
+    for (const role of ["strategist", "orchestrator", "planner", "architect", "test-writer", "implementer", "verifier", "researcher"]) {
+      expect(list.stdout).toContain(role);
+    }
+    expect(list.stdout).toContain("[elite]");
+    expect(list.stdout).toContain("[management]");
+    expect(list.stdout).toContain("[workers]");
+
+    const defaultPrompt = await ctx.harness.behavior.runCli(["assistants", "prompt"]);
+    expect(defaultPrompt.exitCode).toBe(0);
+    expect(defaultPrompt.stdout).toMatch(/Role: orchestrator \| Caste: management/);
+
+    const workerPrompt = await ctx.harness.behavior.runCli(["assistants", "prompt", "implementer"]);
+    expect(workerPrompt.exitCode).toBe(0);
+    expect(workerPrompt.stdout).toMatch(/Role: implementer \| Caste: workers/);
+
+    const jsonList = await ctx.harness.behavior.runCli(["assistants", "list", "--json"]);
+    expect(jsonList.exitCode).toBe(0);
+    expect(JSON.parse(jsonList.stdout)).toMatchObject({ orchestrator: { caste: "management" } });
+  });
+
   it("exposes TDD status, blocks done without passing tests and deduplicates task operations", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-tdd-"));
     cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
@@ -1883,29 +1907,27 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     const strategistContext = { projectId: "proj_strategy", threadId: "thr_strategist" };
     ctx.setThreadMode("thr_strategist", "strategist");
 
-    const strategyText = await ctx.harness.behavior.callAgentTool(
-      "aks_strategy",
-      {
-        action: "create", title: "Direction", vision: "Shared memory",
-        goals: ["Adoption"], metrics: ["quality=8"], guardrails: ["coverage>=80"],
-      },
-      strategistContext,
-    );
-    expect(String(strategyText)).toContain("Direction");
+    await expect(ctx.harness.behavior.callAgentTool("aks_strategy", {action:"create", title:"Forbidden"}, strategistContext)).rejects.toThrow(/not available/i);
+    const created = await ctx.harness.behavior.callRpc("planning_action", {
+      projectId: "proj_strategy", action: "strategy_create", input: {title: "Direction", vision: "Shared memory"},
+    });
+    expect(created.ok).toBe(true);
     const strategies = JSON.parse(String(await ctx.harness.behavior.callAgentTool(
-      "aks_strategy", { action: "list" }, strategistContext,
+      "aks_strategy", { action: "list" }, context,
     )));
     expect(strategies).toHaveLength(1);
     const strategyId = strategies[0].id as number;
 
+    const plannerContext = { ...context, threadId: "thr_planner" };
+    ctx.setThreadMode("thr_planner", "worker", { aksRole: "planner" });
     const planText = await ctx.harness.behavior.callAgentTool(
       "aks_plan",
       { action: "create", strategyId, title: "MVP plan", goal: "Ship cycles", rollbackPlan: "revert cycle" },
-      strategistContext,
+      plannerContext,
     );
     expect(String(planText)).toContain("MVP plan");
     const plans = JSON.parse(String(await ctx.harness.behavior.callAgentTool(
-      "aks_plan", { action: "list", strategyId }, strategistContext,
+      "aks_plan", { action: "list", strategyId }, context,
     )));
     expect(plans).toHaveLength(1);
     const planId = plans[0].id as number;
@@ -1916,11 +1938,11 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
         action: "start", kind: "implementation", planId, hypothesis: "Cycle improves quality",
         baseline: "score=7;coverage=88", guardrails: ["coverage>=80"],
       },
-      strategistContext,
+      context,
     );
     expect(String(cycleText)).toContain("open");
     const cycles = JSON.parse(String(await ctx.harness.behavior.callAgentTool(
-      "aks_cycle", { action: "list", planId }, strategistContext,
+      "aks_cycle", { action: "list", planId }, context,
     )));
     expect(cycles).toHaveLength(1);
     const closedText = await ctx.harness.behavior.callAgentTool(
@@ -1928,11 +1950,11 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
       {
         action: "close", id: cycles[0].id, evaluation: "score=8;coverage=90", verdict: "keep", note: "improved",
       },
-      strategistContext,
+      context,
     );
     expect(String(closedText)).toContain("closed");
     const cycleStatusText = await ctx.harness.behavior.callAgentTool(
-      "aks_cycle", { action: "status", planId }, strategistContext,
+      "aks_cycle", { action: "status", planId }, context,
     );
     expect(String(cycleStatusText)).toContain("Recommended: iterate");
 
@@ -2004,7 +2026,7 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
     for (const name of ["tdd-protocol", "tdd-test-writer", "tdd-implementer", "verifier", "quality-gate"]) {
       const link = join(skillsDir, name);
       expect((await lstat(link)).isSymbolicLink()).toBe(true);
-      expect(await readlink(link)).toContain(join("aks-home", "config", "skills", "active", name));
+      expect(await readlink(link)).toContain(join("aks-home", "config", "skills", "system", name));
     }
 
     const synced = await ctx.harness.behavior.callRpc("skills_sync", { offline: true, update: false }) as Record<string, any>;
@@ -2327,7 +2349,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(orchestrationTools).not.toContain("aks_task_record_test");
     expect(orchestrationTools).not.toContain("aks_task_metrics");
     expect(orchestrationTools).not.toContain("aks_task_check");
-    expect(orchestrator.instructions).toMatch(/grill-me/);
+    expect(orchestrator.instructions).toMatch(/ask-me/);
     expect(orchestrator.instructions).toMatch(/aks_spawn_worker/);
     expect(orchestrator.instructions).toMatch(/субагент|subagent/i);
     expect(orchestrator.instructions).toMatch(/does not force Plan mode/i);
@@ -2399,11 +2421,10 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       agentConfigContext({ aksMode: "strategist" }),
     );
     const strategistTools = strategist.tools.map((tool) => tool.name);
-    expect(strategistTools).toEqual(expect.arrayContaining([
-      "aks_recall", "aks_remember", "aks_project_status", "aks_strategy", "aks_plan",
-      "aks_cycle", "aks_decision", "aks_task_start", "aks_task_done",
-      "aks_spawn_worker", "aks_worker_wait", "aks_worker_list", "aks_worker_interactions",
-    ]));
+    expect(strategistTools).toContain("aks_recall");
+    for (const tool of ["aks_remember","aks_task_done","aks_spawn_worker","aks_strategy"]) {
+      expect(strategistTools).not.toContain(tool);
+    }
     expect(strategist.instructions).toContain("Главный Стратег проекта (Astra)");
     expect(strategist.instructions).toContain("STRATEGY.md");
     expect(strategist.instructions).toContain("Plan");
@@ -2426,7 +2447,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       "aks_task_assign",
     ]));
     expect(plannerTools).not.toContain("aks_task_done");
-    expect(plannerTools).not.toContain("aks_spawn_worker");
+    expect(plannerTools).toContain("aks_spawn_worker");
     expect(planner.instructions).toMatch(/planner|планиров/i);
     expect(planner.instructions).toMatch(/DoR/);
 
@@ -2583,13 +2604,10 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       aksRole: "implementer",
     });
     expect(ctx.threadMetadata.get("thr_cli_worker")?.aksReadOnlyMode).toBeUndefined();
-    // SDK spawns and strategist children are adopted the same way.
+    // Astra cannot delegate.
     expect(await dispatch("thr_sdk_worker", { origin: "sdk", parentThreadId: "thr_strategist_adopt" }))
       .toEqual({ action: "proceed" });
-    expect(ctx.threadMetadata.get("thr_sdk_worker")).toMatchObject({
-      aksMode: "worker",
-      aksRole: "implementer",
-    });
+    expect(ctx.threadMetadata.get("thr_sdk_worker")?.aksMode).toBeUndefined();
     // Repeated dispatch is idempotent and keeps any later explicit role/mode.
     ctx.setThreadMetadata("thr_cli_worker", { aksRole: "test-writer" });
     const before = { ...ctx.threadMetadata.get("thr_cli_worker") };

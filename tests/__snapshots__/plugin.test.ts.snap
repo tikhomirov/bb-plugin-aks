@@ -138,6 +138,8 @@ Project: Snapshot (SNP); path: <workspace>.
 3. **Оркестратор, агенты высшего звена и воркеры**, до постановки задачи, проектирования модуля или написания кода сверьтесь с разделом «Архитектурные инварианты и ограничения» и границами текущего этапа. При расхождении остановите затронутую работу. Укажите спорное требование, пункт стратегии и решение, которое нужно от Стратега. Воркеры передают вопрос через Оркестратора.
 4. Если файл отсутствует, недоступен или текущий этап не определён, Планировщик, Оркестратор и воркеры приостанавливают зависимые работы и запрашивают у Стратега создание или уточнение стратегии. Не подменяйте документ догадками.
 
+Общие схемы работы определяет Astra при старте проекта и на ключевых этапах. Оркестратор по умолчанию ведёт диалог и выбирает схему для конкретной задачи. Менеджеры планируют, делегируют, координируют и составляют отчёты. Исполнители могут повторять цикл «план → реализация → независимая проверка» по замечаниям. При сравнении параллельных альтернатив заранее зафиксируйте критерии, назначьте каждой альтернативе отдельную задачу и рабочую копию, изолируйте изменения, сравните результаты одной проверкой и выберите подтверждённый вариант.
+
 ## Условия работы
 
 Quality gates: TDD=true DoR=true DoD=true; quality.yml: <workspace>/.ai/quality.yml.
@@ -148,7 +150,10 @@ DoR: not filled
 
 TDD: failing_test_exists=false tests_pass=false artifact=6ffcc825b3e68e8cd7305e422575974df5af90d9001e3200a0c156be9d5e9ff7 verifier=none
 
-Your role and duties: Implement the minimal change in the working copy that makes the RED test GREEN. Record the real GREEN run with aks_task_run kind=test expect=pass command=<test command>, metrics with aks_task_metrics, checks with aks_task_run kind=check and the report with aks_task_report. Fill .ai/reports/<ID>.md with RED/GREEN evidence. Do not call aks_task_verify or aks_task_done.
+Your role and duties: Role: implementer | Caste: workers
+Реализует назначенную задачу. Не принимает собственную работу.
+
+Implement the minimal change in the working copy that makes the RED test GREEN. Record the real GREEN run with aks_task_run kind=test expect=pass command=<test command>, metrics with aks_task_metrics, checks with aks_task_run kind=check and the report with aks_task_report. Fill .ai/reports/<ID>.md with RED/GREEN evidence. Do not call aks_task_verify or aks_task_done.
 
 Evidence is accepted only from real aks_task_run runs on the current revision; legacy aks_task_record_test/aks_task_check claims do not close gates.
 

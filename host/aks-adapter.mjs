@@ -49,64 +49,7 @@ import { KNOWN_PROVIDERS } from './src/aks/integrations/adapter.mjs';
 import { readTrackerCloudObject, verifyTrackerAccount } from './src/aks/integrations/registry.mjs';
 import { runQueuedTrackerSyncJob, runQueuedTrackerSyncJobs } from './src/aks/integrations/sync.mjs';
 
-// Host-side worker role policy. BB thread metadata is trusted host context;
-// model arguments never carry a role. Verifier/researcher are read-only for
-// memory and only the separate verification call writes a verdict.
-const ROLE_READ_OPERATIONS = [
-  'status', 'dashboard', 'graph', 'semantic_status',
-  'recall', 'get', 'history', 'project_status', 'tdd_status',
-  'task_get', 'task_list', 'retro',
-  'skills_categories', 'skills_list', 'skills_search', 'skills_get', 'skills_router_status',
-  'project_skills_list', 'project_skill_get',
-  'strategy_list', 'strategy_get', 'plan_list', 'plan_get',
-  'cycle_list', 'cycle_get', 'cycle_status', 'decision_list',
-  'tracker_status', 'tracker_conflicts', 'numbering_get',
-];
-const ORCHESTRATOR_OPERATIONS = new Set([
-  ...ROLE_READ_OPERATIONS,
-  'remember', 'forget', 'skills_draft', 'skills_transition', 'skills_sync', 'skills_router_update',
-  'project_skill_draft', 'project_skill_transition', 'project_skills_sync',
-  'project_adopt', 'project_bind', 'project_rebind', 'project_reconcile', 'project_resolve',
-  'task_start', 'task_set_dor', 'task_assign', 'task_report', 'task_repair',
-  'task_unblock', 'task_reopen', 'task_done',
-  'cycle_start', 'cycle_close',
-  'decision_create', 'decision_resolve', 'decision_reopen',
-  'tracker_sync', 'tracker_resolve',
-]);
-const ROLE_OPERATION_POLICY = {
-  strategist: new Set([...ORCHESTRATOR_OPERATIONS, 'strategy_create', 'plan_create']),
-  orchestrator: ORCHESTRATOR_OPERATIONS,
-  planner: new Set([
-    ...ROLE_READ_OPERATIONS,
-    'remember', 'forget',
-    'plan_create', 'task_start', 'task_set_dor', 'task_assign',
-    'cycle_start', 'cycle_close',
-    'decision_create',
-  ]),
-  'test-writer': new Set([
-    ...ROLE_READ_OPERATIONS,
-    'remember', 'forget', 'task_record_test', 'task_run', 'project_skill_draft',
-  ]),
-  implementer: new Set([
-    ...ROLE_READ_OPERATIONS,
-    'remember', 'forget', 'task_record_test', 'task_run', 'task_coverage', 'task_mutation',
-    'task_check', 'task_report', 'project_skill_draft',
-  ]),
-  verifier: new Set([...ROLE_READ_OPERATIONS, 'task_verify']),
-  researcher: new Set([...ROLE_READ_OPERATIONS]),
-};
-
-function assertRoleAllowsOperation(role, operation) {
-  if (!role) return;
-  const allowed = ROLE_OPERATION_POLICY[role];
-  if (!allowed) return;
-  if (allowed.has(operation)) return;
-  const readOnly = role === 'verifier' || role === 'researcher';
-  const message = readOnly
-    ? `AKS role ${role} is read-only for code and memory; operation ${operation} is not allowed`
-    : `AKS role ${role} is not allowed to perform operation ${operation}`;
-  throw new Error(message + (role === 'verifier' ? '; use aks_task_verify for the verdict.' : '.'));
-}
+import { assistantCatalog, assistantDelivery, assertAssistantOperation } from './src/aks/modules/assistants/index.mjs';
 
 async function readStdin() {
   const chunks = [];
@@ -2629,7 +2572,7 @@ function moduleCatalog(request) {
   }
   const owners = Object.fromEntries(registry.order.flatMap(id =>
     registry.get(id).operations.map(op => ['aks_' + op, id])));
-  return { disabled: disabled(), projects, owners };
+  return { disabled: disabled(), projects, owners, assistants: assistantDelivery(assistantCatalog(paths({ home: request.home }))) };
 }
 
 function requireModule(request, project) {
@@ -2669,7 +2612,7 @@ function memoryEditContext(db, context, current) {
 
 try {
   const request = JSON.parse(await readStdin());
-  assertRoleAllowsOperation(request.role, request.operation);
+  if (request.role) assertAssistantOperation(assistantCatalog(paths({ home: request.home })), request.role, request.operation);
   store = createKnowledgeStore({ home: request.home || undefined });
   const context = {
     source: 'bb-plugin',

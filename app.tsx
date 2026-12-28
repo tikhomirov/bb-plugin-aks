@@ -48,7 +48,7 @@ import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { COARSE_POINTER_PROMPT_ACTION_BUTTON_CLASS } from "@/components/ui/coarse-pointer-sizing";
 import { cn } from "@/lib/utils";
-import { DEFAULT_WORKER_ROLE, requiresPlanMode } from "./lib/role-policy";
+import { WORKER_ROLES as WORKER_ROLE_OPTIONS, DEFAULT_WORKER_ROLE, requiresPlanMode } from "./lib/role-policy";
 
 import { tabMeta, type TabId } from "./components/navigation";
 
@@ -67,7 +67,7 @@ type ModeDefaultKey = AksThreadMode | `worker:${WorkerRoleOption}`;
 type ModeDefaultsMap = Partial<Record<ModeDefaultKey, ModeDefaultValue>>;
 
 function workerDefaultKey(role: string | null | undefined): ModeDefaultKey | null {
-  return typeof role === "string" && WORKER_ROLE_OPTIONS.some((value) => value === role)
+  return typeof role === "string" && /^[a-z][a-z0-9-]{0,39}$/.test(role)
     ? `worker:${role as WorkerRoleOption}`
     : null;
 }
@@ -88,7 +88,7 @@ function parseModeDefaults(raw: unknown): ModeDefaultsMap {
   const record = source as Record<string, unknown>;
   const result: ModeDefaultsMap = {};
   const keys: ModeDefaultKey[] = ["off", "strategist", "orchestrator", "worker",
-    ...WORKER_ROLE_OPTIONS.map((role): ModeDefaultKey => `worker:${role}`)];
+    ...Object.keys(record).filter((key): key is `worker:${string}` => /^worker:[a-z][a-z0-9-]{0,39}$/.test(key))];
   for (const mode of keys) {
     const entry = record[mode];
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
@@ -313,7 +313,7 @@ function SettingRow({
 
 type ComposerScope = ReturnType<typeof useComposer>["scope"];
 
-const WORKER_ROLE_OPTIONS = ["planner", "test-writer", "implementer", "verifier", "researcher"] as const;
+
 type WorkerRoleOption = (typeof WORKER_ROLE_OPTIONS)[number];
 
 function modeNeedsPlan(
@@ -901,7 +901,7 @@ function AksModeMenu() {
                 value={activeWorkerRole ?? ""}
                 onValueChange={(value) => applyMode("worker", value as WorkerRoleOption)}
               >
-                {WORKER_ROLE_OPTIONS.map((workerRole) => (
+                {(project?.assistantRoles?.map(item => item.id) ?? WORKER_ROLE_OPTIONS).map((workerRole) => (
                   <DropdownMenuRadioItem
                     key={workerRole}
                     value={workerRole}
@@ -916,7 +916,7 @@ function AksModeMenu() {
                     <span className="flex min-w-0 flex-col gap-0.5">
                       <span className="font-medium">{workerRole}</span>
                       <span className="text-[11px] font-normal text-muted-foreground">
-                        {workerRoleHints()[workerRole]}
+                        {project?.assistantRoles?.find(item => item.id === workerRole)?.boundaries ?? workerRoleHints()[workerRole]}
                       </span>
                     </span>
                   </DropdownMenuRadioItem>

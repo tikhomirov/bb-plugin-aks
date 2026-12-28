@@ -104,13 +104,14 @@ describe("managed AKS on a clean machine", () => {
       serverId: "server", externalProjectId: "strategy-project", projectName: "Strategy",
       threadId: "thread-strategist", role: "strategist", path: workspace, code: "STR",
     };
-    const call = (operation: string, input: Record<string, unknown> = {}, role = "strategist") => runKnowledge(config, {
+    const call = (operation: string, input: Record<string, unknown> = {}, role = "orchestrator") => runKnowledge(config, {
       ...base, role, operation, input,
     }) as Promise<Record<string, any>>;
+    await expect(call("strategy_create", {}, "strategist")).rejects.toThrow(/read-only/i);
     const strategy = await call("strategy_create", {
       title: "Shared direction", vision: "Local-first memory",
       goals: ["Adoption"], metrics: ["quality=8"], guardrails: ["coverage>=80"],
-    });
+    }, "human");
     expect(strategy.strategy.project_id).toBeTruthy();
     const plan = await call("plan_create", {
       strategyId: strategy.strategy.id, title: "MVP", goal: "Ship cycles", rollbackPlan: "revert",
@@ -152,18 +153,18 @@ describe("managed AKS on a clean machine", () => {
     const call = (operation: "task_start" | "cycle_start" | "cycle_close" | "cycle_status" | "cycle_budget_set",
                   input: Record<string, unknown>, role?: string) =>
       runKnowledge(config, { ...base, role, operation, input }) as Promise<Record<string, any>>;
-    const task = await call("task_start", { description: "Synthetic cycle budget", kind: "docs" }, "strategist");
+    const task = await call("task_start", { description: "Synthetic cycle budget", kind: "docs" }, "orchestrator");
     const taskId = (task.task ?? task).id;
     const input = { taskId, maxCycles: 2 };
-    await expect(call("cycle_budget_set", input, "strategist")).rejects.toThrow(/not allowed/);
+    await expect(call("cycle_budget_set", input, "orchestrator")).rejects.toThrow(/not allowed/);
     expect(await call("cycle_budget_set", input)).toMatchObject({ taskId, maxCycles: 2, used: 0 });
     for (const [i, kind] of ["implementation", "planning"].entries()) {
-      const { cycle } = await call("cycle_start", { taskId, kind, hypothesis: "Work " + i, baseline: { score: i } }, "strategist");
-      await call("cycle_close", { id: cycle.id, evaluation: { score: i + 1 } }, "strategist");
+      const { cycle } = await call("cycle_start", { taskId, kind, hypothesis: "Work " + i, baseline: { score: i } }, "orchestrator");
+      await call("cycle_close", { id: cycle.id, evaluation: { score: i + 1 } }, "orchestrator");
     }
-    await expect(call("cycle_start", { taskId, kind: "strategy", hypothesis: "Beyond budget" }, "strategist"))
+    await expect(call("cycle_start", { taskId, kind: "strategy", hypothesis: "Beyond budget" }, "orchestrator"))
       .rejects.toThrow(/budget exhausted/i);
-    expect(await call("cycle_status", { taskId, kind: "strategy" }, "strategist")).toMatchObject({
+    expect(await call("cycle_status", { taskId, kind: "strategy" }, "orchestrator")).toMatchObject({
       recommended: "stop", budget: { maxCycles: 2, used: 2, remaining: 0 },
     });
   }, 30_000);
@@ -176,7 +177,7 @@ describe("managed AKS on a clean machine", () => {
       threadId: "cycle-thread", path: workspace, code: "CYC",
     };
     const call = (operation: "cycle_start" | "cycle_close" | "cycle_status" | "cycle_list",
-                  input: Record<string, unknown> = {}, role = "strategist") =>
+                  input: Record<string, unknown> = {}, role = "orchestrator") =>
       runKnowledge(config, { ...base, role, operation, input }) as Promise<Record<string, any>>;
     const scope = { kind: "implementation", hypothesis: "Check latency direction" };
     for (const [iteration, before, after, improvement] of [[1, 150, 100, 50], [2, 100, 145, 0], [3, 145, 145, 0]]) {
@@ -188,7 +189,7 @@ describe("managed AKS on a clean machine", () => {
     expect(await call("cycle_status", { kind: scope.kind })).toMatchObject({
       recommended: "stop", no_improvement_streak: 2,
     });
-    for (const role of ["strategist", "human"]) {
+    for (const role of ["orchestrator", "human"]) {
       await expect(call("cycle_start", scope, role)).rejects.toThrow(/stop rule.*no improvement/i);
     }
     expect(await call("cycle_list", { kind: scope.kind })).toHaveLength(3);

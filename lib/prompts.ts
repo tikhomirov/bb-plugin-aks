@@ -9,7 +9,7 @@ import {
 import { renderPrompt, type RenderOptions } from "./prompt-templates";
 import {
   DEFAULT_WORKER_ROLE,
-  isWorkerRole,
+  assistants,
   modeInstructionBlockId,
   type ThreadModeState,
   type WorkerRole,
@@ -78,22 +78,11 @@ export function coreInstructionBlock(options?: RenderOptions): InstructionBlock 
 
 function instructionsBodyForState(state: ThreadModeState, options?: RenderOptions): string {
   if (state.mode === "off") return renderPrompt("mode/off", {}, options);
-  // Keep the hierarchy in the role itself. BB can omit the memory block.
-  const hierarchy = renderPrompt("common/strategy", {}, options);
-  if (state.mode === "strategist") {
-    return renderPrompt("mode/strategist", { hierarchy }, options);
-  }
-  if (state.mode === "orchestrator") {
-    return renderPrompt("mode/orchestrator", {
-      hierarchy,
-      delegation: renderPrompt("common/delegation", {}, options),
-      supervision: renderPrompt("common/supervision", {}, options),
-    }, options);
-  }
-  const role: WorkerRole = isWorkerRole(state.role) ? state.role : DEFAULT_WORKER_ROLE;
+  const id = state.mode === "worker" ? state.role ?? DEFAULT_WORKER_ROLE : state.mode;
+  const definition = assistants[id];
+  if (!definition) return `Unknown AKS role ${id}. Select a configured role before continuing.`;
   const taskLine = state.taskId ? ` Current AKS task: ${JSON.stringify(state.taskId)}.` : "";
-  const duties = renderPrompt(`role/${role}`, {}, { ...options, section: "mode" });
-  return renderPrompt("common/worker", { role, taskLine, hierarchy, duties }, options);
+  return definition.mode.replace("{{taskLine}}", () => taskLine);
 }
 
 export function modeInstructionBlock(state: ThreadModeState, options?: RenderOptions): InstructionBlock {
@@ -174,7 +163,7 @@ export function renderWorkerSpawnPrompt(input: WorkerSpawnPromptInput, options?:
     tddArtifact: input.task?.tddArtifact ?? "",
     tddVerifier: input.task?.tddVerifier ?? "",
     hierarchy: renderPrompt("common/strategy", {}, options),
-    duties: renderPrompt(`role/${input.role}`, {}, { ...options, section: "spawn" }),
+    duties: assistants[input.role]!.handoff,
     tools: input.tools.length ? input.tools.join(", ") : "none",
     extra: input.extra ?? "",
     finishReport: taskId ? " plus the report path when applicable" : "",

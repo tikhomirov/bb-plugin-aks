@@ -19,17 +19,11 @@ import { z } from "zod";
 import { hostContract } from "./contract";
 import { activate, findConflicts } from "./lib/activation";
 import {
-  ALL_MEMORY_TOOLS,
   DEFAULT_WORKER_ROLE,
-  MEMORY_READ_TOOLS,
-  OFF_TOOLS,
-  ORCHESTRATION_TOOLS,
-  ORCHESTRATOR_TOOLS,
+  DEFAULT_ROLE,
   WORKER_PERMISSION_MODES,
-  WORKER_POLICIES,
   WORKER_ROLES,
-  WORKER_TOOL_SETS,
-  isWorkerRole,
+  isWorkerRole, assistants, useAssistantDelivery, type Assistant,
   normalizeModeRole,
   parseThreadMetadata,
   policyForState,
@@ -479,6 +473,7 @@ const dashboardSchema = z.object({
   generatedAt: z.string(),
   activation: activationStatusSchema,
   settings: settingsSchema,
+  assistantIds: z.array(z.string()).optional(),
   modeDefaults: z.record(z.string(), workerExecutionSchema).optional(),
   loadError: z.string().nullable(),
   storage: z.object({
@@ -635,8 +630,8 @@ type HostDashboard = Omit<
 };
 
 type ModelProfileKey = AksMode | `worker:${WorkerRole}`;
-const MODE_DEFAULT_KEYS: readonly ModelProfileKey[] = [
-  "off", "strategist", "orchestrator", "worker", ...WORKER_ROLES.map((role): ModelProfileKey => `worker:${role}`),
+const modeDefaultKeys = (stored: Record<string, unknown>): ModelProfileKey[] => [
+  "off", "strategist", "orchestrator", "worker", ...Object.keys(stored).filter((key): key is `worker:${string}` => /^worker:[a-z][a-z0-9-]{0,39}$/.test(key)),
 ];
 const MODE_DEFAULTS_STORAGE_KEY = "mode-execution-defaults";
 
@@ -648,6 +643,7 @@ export const projectStateSchema = z.object({
   path: z.string().nullable().optional(),
   /** Host that owns the BB project source path, for opening live files. */
   hostId: z.string().nullable().optional(),
+  assistantRoles: z.array(z.object({id: z.string(), caste: z.string(), boundaries: z.string(), readOnlyCode: z.boolean()})).optional(),
   /** Configured provider/model defaults per thread mode (empty uses BB defaults). */
   modeDefaults: z.record(z.string(), workerExecutionSchema).optional(),
   /** BB project bound to this AKS project, when known. */
@@ -700,7 +696,7 @@ export const threadStateSchema = z.object({
 export type ThreadState = z.infer<typeof threadStateSchema>;
 
 const aksModeSchema = z.enum(["off", "strategist", "orchestrator", "worker"]);
-const workerRoleSchema = z.enum(WORKER_ROLES);
+const workerRoleSchema = z.string().min(1).max(40).refine(isWorkerRole, "Unknown assistant role");
 
 export const pendingThreadModeSchema = z.object({
   projectId: z.string(),
@@ -2175,7 +2171,7 @@ export default async function plugin(bb: BbPluginApi) {
     return Object.keys(result).length ? result : null;
   }
 
-  function parseModeExecutionDefaults(raw: unknown): Partial<Record<ModelProfileKey, WorkerExecution>> {
+  function parseModeExecutionDefaults(raw: unknown): Record<string, WorkerExecution> {
     let source: unknown = raw;
     if (typeof raw === "string") {
       if (!raw.trim()) return {};
@@ -2187,8 +2183,8 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (!source || typeof source !== "object" || Array.isArray(source)) return {};
     const record = source as Record<string, unknown>;
-    const result: Partial<Record<ModelProfileKey, WorkerExecution>> = {};
-    for (const mode of MODE_DEFAULT_KEYS) {
+    const result: Record<string, WorkerExecution> = {};
+    for (const mode of modeDefaultKeys(record)) {
       const execution = parseExecution(record[mode]);
       if (execution?.providerId && execution.model) result[mode] = execution;
     }
@@ -2199,7 +2195,7 @@ export default async function plugin(bb: BbPluginApi) {
     return projectId ? `${MODE_DEFAULTS_STORAGE_KEY}:project:${encodeURIComponent(projectId)}` : MODE_DEFAULTS_STORAGE_KEY;
   }
 
-  async function readModeExecutionDefaults(projectId?: string | null): Promise<Partial<Record<ModelProfileKey, WorkerExecution>>> {
+  async function readModeExecutionDefaults(projectId?: string | null): Promise<Record<string, WorkerExecution>> {
     try {
       return parseModeExecutionDefaults(await bb.storage.kv.get<unknown>(modeDefaultsKey(projectId)));
     } catch {
@@ -2208,9 +2204,9 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   function mergeModeExecutionDefaults(
-    global: Partial<Record<ModelProfileKey, WorkerExecution>>,
-    scoped: Partial<Record<ModelProfileKey, WorkerExecution>>,
-  ): Partial<Record<ModelProfileKey, WorkerExecution>> {
+    global: Record<string, WorkerExecution>,
+    scoped: Record<string, WorkerExecution>,
+  ): Record<string, WorkerExecution> {
     const result = { ...global, ...scoped };
     // A project-wide worker setting outranks global role-specific defaults.
     // Publish the same effective role entries the spawn resolver will select.
@@ -2223,7 +2219,7 @@ export default async function plugin(bb: BbPluginApi) {
     return result;
   }
 
-  async function modeExecutionDefaults(projectId?: string | null): Promise<Partial<Record<ModelProfileKey, WorkerExecution>>> {
+  async function modeExecutionDefaults(projectId?: string | null): Promise<Record<string, WorkerExecution>> {
     const global = await readModeExecutionDefaults();
     return projectId ? mergeModeExecutionDefaults(global, await readModeExecutionDefaults(projectId)) : global;
   }
@@ -2238,7 +2234,7 @@ export default async function plugin(bb: BbPluginApi) {
     return { value: {}, source: "bb-default" };
   }
 
-  async function saveModeExecutionDefaults(raw: unknown, projectId?: string | null): Promise<Partial<Record<ModelProfileKey, WorkerExecution>>> {
+  async function saveModeExecutionDefaults(raw: unknown, projectId?: string | null): Promise<Record<string, WorkerExecution>> {
     if (projectId) await bbProjectContext(projectId);
     const defaults = parseModeExecutionDefaults(raw);
     const key = modeDefaultsKey(projectId);
@@ -3433,6 +3429,7 @@ export default async function plugin(bb: BbPluginApi) {
       generatedAt: new Date().toISOString(),
       activation,
       settings: settingsView,
+      assistantIds: WORKER_ROLES,
       modeDefaults: await modeExecutionDefaults(),
       loadError,
       storage: hostData.storage,
@@ -3459,6 +3456,7 @@ export default async function plugin(bb: BbPluginApi) {
   const catalogSchema = z.object({
     disabled: z.array(z.string()),
     projects: z.array(z.object({ id: z.string(), disabled: z.array(z.string()) })),
+    assistants: z.record(z.string(), z.custom<Assistant>()).optional(),
     owners: z.record(z.string(), z.string()),
   });
   let catalog: z.infer<typeof catalogSchema> | undefined;
@@ -3467,7 +3465,10 @@ export default async function plugin(bb: BbPluginApi) {
     const revision = ++generation;
     const { serverId } = await bb.sdk.system.config() as { serverId?: string };
     const next = catalogSchema.parse(await globalKnowledge({ operation: "module_catalog", serverId }));
-    if (revision === generation) catalog = next;
+    if (revision === generation) {
+      catalog = next;
+      if (next.assistants) useAssistantDelivery(next.assistants);
+    }
   }
 
   function disabledModules(projectId?: string | null) {
@@ -3679,12 +3680,14 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function buildProjectState(projectId: string, threadId?: string | null, signal?: AbortSignal): Promise<ProjectState> {
     const modeDefaults = await modeExecutionDefaults(projectId);
-    let project: ProjectState = { id: projectId, name: projectId, path: null, hostId: null, modeDefaults };
+    const assistantRoles = WORKER_ROLES.map(id => ({id, caste: assistants[id]!.caste, boundaries: assistants[id]!.boundaries, readOnlyCode: assistants[id]!.readOnlyCode}));
+    let project: ProjectState = { assistantRoles, id: projectId, name: projectId, path: null, hostId: null, modeDefaults };
     try {
       const contextProject = await bbProjectContext(projectId);
       project = {
         id: projectId,
         name: contextProject.name,
+        assistantRoles,
         path: contextProject.path ?? null,
         hostId: contextProject.hostId ?? null,
         modeDefaults,
@@ -6361,21 +6364,26 @@ export default async function plugin(bb: BbPluginApi) {
 
   registerAgentTool({
     name: "aks_spawn_worker",
-    description: "Spawn an AKS worker in a child BB thread for a role: planner, test-writer, implementer, verifier or researcher. Uses BB threads.spawn with parent link, worktree/environment reuse, host-configured execution defaults (aks_worker_execution), durable spawn attempts and AKS worker metadata. The first input is held until task assignment is confirmed. Pass a stable attemptId to retry safely: the same key recovers an unknown spawn without creating a second thread, while a deliberate new launch uses a new attemptId. taskId is optional for planner. Planner, verifier and researcher start read-only: OpenCode workers use the provider Plan session option, other providers start their first message with /plan. Strategist/orchestrator modes only.",
+    description: "Delegate to a configured AKS assistant in a child BB thread. Uses BB threads.spawn with parent link, worktree/environment reuse, host-configured execution defaults (aks_worker_execution), durable spawn attempts and AKS worker metadata. The first input is held until task assignment is confirmed. Pass a stable attemptId to retry safely: the same key recovers an unknown spawn without creating a second thread, while a deliberate new launch uses a new attemptId. Planning and architecture delegates can work without a taskId. Read-only roles use host restrictions: OpenCode workers use the provider Plan session option, other providers start their first message with /plan. Managers delegate within their role boundaries.",
     presentation: {
       label: { pending: "Spawning AKS worker", completed: "Spawned AKS worker" },
     },
     parameters: z.object({
       taskId: z.string().trim().min(1).max(100).optional(),
-      role: z.enum(WORKER_ROLES),
+      role: z.string().min(1).max(40).refine(isWorkerRole, "Unknown assistant role"),
       title: z.string().trim().min(1).max(200).optional(),
       prompt: z.string().trim().max(8000).optional(),
       attemptId: z.string().trim().min(1).max(200).optional(),
       operationId: z.string().trim().min(1).max(200).optional(),
     }),
     async execute(input, ctx) {
-      await ensureToolAllowed("aks_spawn_worker", ctx);
-      const requiresTask = input.role !== "planner";
+      const parent = await ensureToolAllowed("aks_spawn_worker", ctx);
+      const child = assistants[input.role]!;
+      if (child.caste === "elite" || (parent.mode === "worker" && child.caste !== "workers")) {
+        throw new Error("Select an eligible delegate from the assistant catalog.");
+      }
+      const roleProfile = assistants[input.role]!.profile;
+      const requiresTask = !["planner", "architect"].includes(roleProfile);
       if (requiresTask && !input.taskId) {
         throw new Error(`taskId is required for worker role ${input.role}`);
       }
@@ -6389,7 +6397,7 @@ export default async function plugin(bb: BbPluginApi) {
         attemptId,
       });
       const assignmentRequired = Boolean(
-        taskId && (input.role === "test-writer" || input.role === "implementer" || input.role === "verifier"),
+        taskId && (roleProfile === "test-writer" || roleProfile === "implementer" || roleProfile === "verifier"),
       );
       const meta = await readThreadMetadata(ctx.threadId);
       const saved = parseExecution(meta.aksWorkerExecution) ?? {};
@@ -6399,7 +6407,7 @@ export default async function plugin(bb: BbPluginApi) {
       // the previous provider's model, reasoning level or service tier.
       const independent = saved.providerId && saved.providerId !== configured.providerId;
       const inherited: WorkerExecution = independent ? { ...saved } : { ...configured, ...saved };
-      const policy = WORKER_POLICIES[input.role];
+      const policy = policyForState({ mode: "worker", role: input.role });
       const execution: WorkerExecution & { permissionMode?: string } = {
         providerId: inherited.providerId,
         model: inherited.model,
@@ -6436,7 +6444,7 @@ export default async function plugin(bb: BbPluginApi) {
         ? Object.entries(dorRecord).map(([key, value]) => `${key}=${String(value)}`).join("; ")
         : "not filled";
       const disabled = disabledModules(ctx.projectId);
-      const workerTools = WORKER_TOOL_SETS[input.role].filter(name => toolEnabled(name, disabled));
+      const workerTools = policy.tools.filter(name => toolEnabled(name, disabled));
       const skillsEnabled = toolEnabled("aks_skills", disabled);
       const prompt = renderWorkerSpawnPrompt({
         role: input.role,
@@ -6533,7 +6541,7 @@ export default async function plugin(bb: BbPluginApi) {
 
       const assignWorker = async (threadId: string): Promise<void> => {
         if (!taskId) return;
-        if (input.role === "test-writer" || input.role === "implementer") {
+        if (roleProfile === "test-writer" || roleProfile === "implementer") {
           await knowledge({
             operation: "task_assign",
             input: {
@@ -6543,7 +6551,7 @@ export default async function plugin(bb: BbPluginApi) {
               operationId: `assign:${threadId}`,
             },
           }, ctx);
-        } else if (input.role === "verifier") {
+        } else if (roleProfile === "verifier") {
           await knowledge({
             operation: "task_assign",
             input: {
@@ -7246,7 +7254,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (parentThreadId && parentThreadId !== threadId) {
           const parentMeta = await readThreadMetadataStrict(parentThreadId);
           const parentMode = typeof parentMeta.aksMode === "string" ? parentMeta.aksMode : null;
-          if (parentMode === "orchestrator" || parentMode === "strategist") {
+          if (parentMode === "orchestrator") {
             await updateThreadMetadata(threadId, {
               set: { aksMode: "worker", aksRole: DEFAULT_WORKER_ROLE },
               remove: ["aksReadOnlyMode"],
@@ -7530,6 +7538,7 @@ export default async function plugin(bb: BbPluginApi) {
     summary: "Use AKS durable memory, project history, and activation diagnostics",
     commands: [
       { name: "modules", summary: "Inspect or change module profiles", usage: "bb aks modules [profile NAME|enable ID|disable ID|reset [ID]] [--global|--project AKS_ID] [--dry-run]" },
+      { name: "assistants", summary: "List AKS roles or print a role prompt", usage: "bb aks assistants list|prompt [role] [--json]" },
       { name: "status", summary: "Show activation, memory host, and conflict state", usage: "bb aks status [--json]" },
       { name: "remember", summary: "Save durable memory", usage: "bb aks remember <text> [options]" },
       { name: "recall", summary: "Search durable memory", usage: "bb aks recall [query] [options]" },
@@ -8391,6 +8400,20 @@ export default async function plugin(bb: BbPluginApi) {
               return { exitCode: 0, stdout: jsonOutput ? json(result) : `Decision m_${String(asRecord(asRecord(result).decision).memory_id ?? "?")}: ${String(asRecord(asRecord(result).decision).status ?? "")}` };
             }
             throw new Error(`Unknown decision action: ${action}`);
+          }
+          case "assistants": {
+            const action = positionals[0] ?? "list";
+            if (action === "list") {
+              const rows = Object.entries(assistants).map(([id, role]) => `${id} [${role.caste}] ${role.boundaries}`);
+              return { exitCode: 0, stdout: jsonOutput ? json(assistants) : rows.join("\n") };
+            }
+            if (action === "prompt") {
+              const role = positionals[1] ?? DEFAULT_ROLE;
+              const definition = assistants[role];
+              if (!definition) throw new Error(`Unknown assistant role: ${role}`);
+              return { exitCode: 0, stdout: jsonOutput ? json({ role: definition }) : definition.mode };
+            }
+            throw new Error(`Expected assistants list|prompt [role], got ${action}`);
           }
           default:
             throw new Error(`Unknown command: ${command}`);

@@ -3,7 +3,7 @@ import { readFile, readdir, writeFile, mkdir } from "node:fs/promises";
 import { resolve, relative, join } from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = resolve(process.argv[2] ?? "");
 if (!process.argv[2]) throw Error("Usage: node scripts/vendor-core.mjs /path/to/aks");
@@ -55,3 +55,9 @@ const source = {
 await mkdir("vendor", { recursive: true });
 await writeFile("vendor/aks-core.json", JSON.stringify({ digest, source, files }));
 console.log(`Vendored AKS: ${Object.keys(files).length} files, sha256 ${digest}, source ${source.repo}@${source.sha}`);
+
+const engine = await import(pathToFileURL(join(root, "src/aks/modules/assistants/index.mjs")));
+const { defaultRole, defaultWorker, offTools, castes } = engine.defaults;
+await writeFile("vendor/assistants.json", JSON.stringify({
+  defaultRole, defaultWorker, offTools, castes, roles: engine.assistantDelivery(),
+}, null, 2) + "\n");

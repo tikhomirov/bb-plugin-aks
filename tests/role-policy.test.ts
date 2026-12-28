@@ -40,7 +40,7 @@ describe("role-policy separation from prompts", () => {
     const planner = policyForState(parseThreadMetadata({ aksMode: "worker", aksRole: "planner" }));
     expect(planner.readOnlyCode).toBe(true);
     expect(planner.readOnlyMemory).toBe(false);
-    expect(planner.tools).not.toContain("aks_spawn_worker");
+    expect(planner.tools).toContain("aks_spawn_worker");
     expect(planner.tools).not.toContain("aks_task_verify");
 
     const testWriter = policyForState(parseThreadMetadata({ aksMode: "worker", aksRole: "test-writer" }));

@@ -8,6 +8,7 @@
 // - optional sections and blocks are declared per template, so a missing
 //   or misspelled marker fails loudly instead of shipping half a prompt;
 // - no eval, no code execution, no user-controlled paths.
+import core from "../vendor/aks-core.json";
 import { readFileSync } from "node:fs";
 
 interface PromptTemplateEntry {
@@ -129,6 +130,9 @@ function readTemplateFile(entry: PromptTemplateEntry, root?: string): string {
     throw new PromptTemplateError(`Prompt template path escapes prompts/: ${entry.file}`);
   }
   if (!root) {
+    const engineFiles: Record<string, string> = core.files;
+    const canonical = engineFiles["src/aks/modules/assistants/prompts/" + entry.file];
+    if (canonical !== undefined) return canonical;
     const cached = fileCache.get(entry.file);
     if (cached !== undefined) return cached;
   }
