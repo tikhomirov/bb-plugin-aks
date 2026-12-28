@@ -40,7 +40,7 @@ describe("role-policy separation from prompts", () => {
     const strategist = policyForState(parseThreadMetadata({ aksMode: "strategist" }));
     expect(strategist.readOnlyCode).toBe(true);
     expect(strategist.readOnlyMemory).toBe(true);
-    expect(strategist.tools).toContain("aks_strategy_file");
+    expect(strategist.tools).not.toContain("aks_strategy_file");
     expect(strategist.tools).not.toContain("aks_strategy");
 
     const planner = policyForState(parseThreadMetadata({ aksMode: "worker", aksRole: "planner" }));
@@ -72,6 +72,7 @@ describe("prompt assembly and block deduplication", () => {
     const astra = modeInstructionBlock(parseThreadMetadata({ aksMode: "strategist" }));
     expect(astra.body).toContain("Главный Стратег проекта (Astra)");
     expect(astra.body).toContain("Единственный артефакт");
+    expect(astra.body).toContain("aks:strategy-proposal:v1:start");
     expect(astra.body).toContain("# STRATEGY.md — Мастер-стратегия проекта");
     expect(astra.body.match(/^## \d\. .+$/gm)).toEqual([
       "## 1. Главная цель и ценность (North Star)",

@@ -1,4 +1,4 @@
-import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,6 +32,7 @@ async function setup(options: {
   providers?: unknown[];
   failPluginMetadata?: (args: { threadId: string }) => Error | null;
   threads?: {
+    events?: { list: (args: any) => unknown };
     get?: (args: any) => unknown;
     getPluginMetadata?: (args: any) => unknown;
     list?: (args: any) => unknown;
@@ -150,6 +151,7 @@ async function setup(options: {
         }),
       },
       threads: {
+        events: options.threads?.events,
         get: async ({ threadId }: { threadId: string }) => {
           if (options.threads?.get) return options.threads.get({ threadId });
           return {
@@ -2267,7 +2269,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       agentConfigContext({ aksMode: "strategist" }, { providerId: "custom-agent" }),
     );
     expect(customProvider.instructions).not.toContain("<!-- aks:block:core:v1:start -->");
-    expect(customProvider.instructions).toContain("<!-- aks:block:mode:strategist:v3:start -->");
+    expect(customProvider.instructions).toContain("<!-- aks:block:mode:strategist:v4:start -->");
 
     // A substring match must not steal "pi" from an unrelated provider id.
     await mkdir(join(ctx.bbHome, ".pi"), { recursive: true });
@@ -2422,7 +2424,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     );
     const strategistTools = strategist.tools.map((tool) => tool.name);
     expect(strategistTools).toContain("aks_recall");
-    expect(strategistTools).toContain("aks_strategy_file");
+    expect(strategistTools).not.toContain("aks_strategy_file");
     for (const tool of ["aks_remember","aks_task_done","aks_spawn_worker","aks_strategy"]) {
       expect(strategistTools).not.toContain(tool);
     }
@@ -2756,7 +2758,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(updateCalls).toHaveLength(2);
   });
 
-  it("keeps strategist read-only on dispatch and writes only root STRATEGY.md via aks_strategy_file", async () => {
+  it("keeps strategist read-only on dispatch and writes only root STRATEGY.md from its structured proposal", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-strategist-"));
     cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
     const workspace = await createWorkspace(tempRoot, "strategist-workspace");
@@ -2805,37 +2807,35 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(String(rejected.message)).toMatch(/read-only/i);
     expect(await hook!(hookContext(planBlocks))).toEqual({ action: "proceed" });
 
-    const context = { projectId: "proj_astra", threadId: "thr_astra" };
     const content = "# STRATEGY.md — Мастер-стратегия проекта\n\n**Текущий этап — 1.**\n";
-    const written = await ctx.harness.behavior.callAgentTool("aks_strategy_file", { content }, context);
-    expect(String(written)).toContain('"path": "STRATEGY.md"');
+    await ctx.harness.emitThreadEvent("thread.idle", {
+      thread: {
+        id: "thr_astra", projectId: "proj_astra", environmentId: "env_astra",
+        providerId: "claude", status: "idle", createdAt: 1, statusChangedAt: 1, updatedAt: 1,
+      },
+      lastAssistantText: [
+        "<!-- aks:strategy-proposal:v1:start -->",
+        content,
+        "<!-- aks:strategy-proposal:v1:end -->",
+      ].join("\n"),
+    });
     expect(await readFile(join(workspace, "STRATEGY.md"), "utf8")).toBe(content);
 
-    // The tool takes content only; path/project/task arguments are rejected.
+    // The model-facing mutating tool is gone; only the trusted idle handoff writes.
     await expect(ctx.harness.behavior.callAgentTool(
       "aks_strategy_file",
-      { content, path: join(workspace, "evil.md") },
-      context,
-    )).rejects.toThrow();
-    await expect(readFile(join(workspace, "evil.md"), "utf8")).rejects.toThrow();
-    await expect(ctx.harness.behavior.callAgentTool(
-      "aks_strategy_file",
-      { content, projectId: "p_forged" },
-      context,
-    )).rejects.toThrow();
-    await expect(ctx.harness.behavior.callAgentTool(
-      "aks_strategy_file",
-      { content, taskId: "AKS-999" },
-      context,
-    )).rejects.toThrow();
+      { content },
+      { projectId: "proj_astra", threadId: "thr_astra" },
+    )).rejects.toThrow(/not available|no agent tool/i);
+    expect(await readFile(join(workspace, "STRATEGY.md"), "utf8")).toBe(content);
 
-    // Other roles cannot call the strategist write tool.
+    // Other roles never receive the strategist proposal path.
     ctx.setThreadMode("thr_astra_orch", "orchestrator");
     await expect(ctx.harness.behavior.callAgentTool(
       "aks_strategy_file",
       { content },
       { projectId: "proj_astra", threadId: "thr_astra_orch" },
-    )).rejects.toThrow(/not available/i);
+    )).rejects.toThrow(/not available|no agent tool/i);
   });
 
   it("rejects manual read-only modes on a provider without Plan support and does not force Plan for orchestrator", async () => {
@@ -5740,7 +5740,7 @@ it("removes module tools and instructions from agent configuration when a module
   await api.callRpc("modules", { args: ["reset"], preview: false });
   const restoredAstra = await api.resolveAgentConfiguration(agentConfigContext({ aksMode: "strategist" }));
   expect(restoredAstra.instructions).toContain("Единственный артефакт");
-  expect(restoredAstra.instructions).toContain("aks_strategy_file");
+  expect(restoredAstra.instructions).toContain("aks:strategy-proposal:v1:start");
   const restored = await api.resolveAgentConfiguration(mode);
   expect(restored.tools.map(tool => tool.name)).toEqual(fullTools);
 });
@@ -6110,5 +6110,260 @@ describe("system prompt snapshots via the harness (before refactor)", () => {
     }, { timeout: 5000 });
     const contributed = String(provider!({ threadId: "thr_ctx", projectId: "proj_snap_ctx" }));
     expect(contributed.split(workspace).join("<workspace>")).toMatchSnapshot("project-context");
+  });
+});
+
+describe("strategist structured proposal handoff", () => {
+  const proposalText = (content: string) => [
+    "Стратегия сформирована.",
+    "<!-- aks:strategy-proposal:v1:start -->",
+    content,
+    "<!-- aks:strategy-proposal:v1:end -->",
+  ].join("\n");
+
+  const astraThread = (overrides: Record<string, unknown> = {}) => ({
+    id: "thr_astra",
+    projectId: "proj_astra",
+    environmentId: "env_astra",
+    providerId: "claude",
+    title: "Astra",
+    status: "idle",
+    parentThreadId: null,
+    createdAt: 1,
+    statusChangedAt: 100,
+    updatedAt: 100,
+    ...overrides,
+  });
+
+  async function astraFixture(options: {
+    files?: Record<string, string>;
+    threadMetadata?: Record<string, unknown>;
+    threadsGet?: (args: { threadId: string }) => unknown;
+  } = {}) {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-astra-proposal-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "astra-workspace");
+    for (const [name, content] of Object.entries(options.files ?? {})) {
+      await writeFile(join(workspace, name), content);
+    }
+    let rows: Record<string, unknown>[] = [];
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_astra", name: "Astra BB", sources: [{ path: workspace }] }],
+      threadProjectId: "proj_astra",
+      threadEnvironmentId: "env_astra",
+      environmentPaths: { env_astra: workspace },
+      threadMetadata: { thr_astra: options.threadMetadata ?? {} },
+      threads: {
+        events: { list: async () => rows },
+        get: options.threadsGet ?? (async ({ threadId }: { threadId: string }) => ({
+          id: threadId,
+          projectId: "proj_astra",
+          environmentId: "env_astra",
+          providerId: "claude",
+          title: `Thread ${threadId}`,
+          status: "idle",
+          parentThreadId: null,
+        })),
+      },
+    });
+    ctx.setThreadMode("thr_astra", "strategist", { aksReadOnlyMode: "plan-command" });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_astra", name: "Astra", path: workspace, code: "AST" });
+    async function approveTurn(reply: string, status = "completed") {
+      rows = [];
+      const blocks = [{ type: "text", text: "/plan strategy", mentions: [
+        { resource: { kind: "command", name: "plan" } },
+      ] }];
+      const dispatch = ctx.harness.inspection.registrations.hooks["message.dispatch"]!;
+      expect(await dispatch({ initiator: "user", attempt: "start-turn", thread: astraThread(),
+        project: { id: "proj_astra" }, input: { blocks, text: "/plan strategy" } } as never))
+        .toEqual({ action: "proceed" });
+      const scope = { kind: "turn", turnId: "turn-astra" };
+      rows = [
+        { seq: 1, type: "client/turn/requested", scope: { kind: "thread" },
+          data: { requestId: "req-astra", initiator: "user", input: blocks } },
+        { seq: 2, type: "turn/input/accepted", scope, data: { clientRequestId: "req-astra" } },
+        { seq: 3, type: "item/completed", scope, data: { item: { type: "agentMessage", text: reply } } },
+        { seq: 4, type: "turn/completed", scope, data: { status } },
+      ];
+    }
+    return { ctx, tempRoot, workspace, approveTurn };
+  }
+
+  const strategyWriteCalls = (ctx: Awaited<ReturnType<typeof setup>>) => ctx.hostCalls.filter((call) => {
+    const request = (call.input as { request?: Record<string, unknown> })?.request;
+    return call.method === "knowledge" && request?.operation === "strategy_file_write";
+  });
+
+  it("saves a real unique strategy from thread.idle through the runtime and leaves control files untouched", async () => {
+    const { ctx, workspace, approveTurn } = await astraFixture({
+      files: {
+        "CONTROL.txt": "control file must stay unchanged",
+        "README.md": "project readme",
+        "STRATEGY.md": "old strategy",
+      },
+    });
+    const unique = "# STRATEGY.md — Мастер-стратегия проекта\n\n**Текущий этап — 7 (UNIQUE 9f3a).**\n\n## 1. Главная цель и ценность (North Star)\nУникальный текст стратегии.\n";
+    await approveTurn(proposalText(unique));
+    const result = await ctx.harness.emitThreadEvent("thread.idle", {
+      thread: astraThread(),
+      lastAssistantText: proposalText(unique),
+    });
+    expect(result.errors).toEqual([]);
+    expect(await readFile(join(workspace, "STRATEGY.md"), "utf8")).toBe(unique);
+    expect(await readFile(join(workspace, "CONTROL.txt"), "utf8")).toBe("control file must stay unchanged");
+    expect(await readFile(join(workspace, "README.md"), "utf8")).toBe("project readme");
+    expect(readdirSync(workspace).sort()).toEqual([".ai", "CONTROL.txt", "README.md", "STRATEGY.md"]);
+
+    const calls = strategyWriteCalls(ctx);
+    expect(calls).toHaveLength(1);
+    const request = (calls[0].input as { request: Record<string, any> }).request;
+    expect(request).toMatchObject({
+      operation: "strategy_file_write",
+      input: { content: unique },
+      role: "strategist",
+      path: workspace,
+      workspacePath: workspace,
+    });
+    expect(request.input).toEqual({ content: unique });
+    expect(request.taskId).toBeUndefined();
+    expect(ctx.threadMetadata.get("thr_astra")).toMatchObject({
+      aksMode: "strategist",
+      aksReadOnlyMode: "plan-command",
+      aksStrategyProposalLast: {
+        status: "written",
+        turnId: "turn-astra",
+        path: "STRATEGY.md",
+        bytes: Buffer.byteLength(unique, "utf8"),
+      },
+    });
+  });
+
+  it("requires a successful completion before accepting an approved Plan response", async () => {
+    const { ctx, approveTurn } = await astraFixture();
+    const reply = proposalText("# Strategy");
+    await approveTurn(reply, "failed");
+    await ctx.harness.emitThreadEvent("thread.idle", { thread: astraThread(), lastAssistantText: reply });
+    expect(strategyWriteCalls(ctx)).toHaveLength(0);
+  });
+
+  it("rejects foreign project and foreign task bindings without writing", async () => {
+    const { ctx, workspace } = await astraFixture();
+    const unique = "# STRATEGY.md\n\nforeign project attempt";
+    const foreign = await ctx.harness.emitThreadEvent("thread.idle", {
+      thread: astraThread({ projectId: "proj_other" }),
+      lastAssistantText: proposalText(unique),
+    });
+    expect(foreign.errors).toEqual([]);
+    expect(strategyWriteCalls(ctx)).toHaveLength(0);
+    await expect(readFile(join(workspace, "STRATEGY.md"), "utf8")).rejects.toThrow();
+    expect(ctx.threadMetadata.get("thr_astra")).toMatchObject({
+      aksStrategyProposalLast: { status: "rejected", error: expect.stringMatching(/project/i) },
+    });
+
+    ctx.setThreadMode("thr_astra", "strategist", { aksReadOnlyMode: "plan-command", aksTaskId: "AKS-999" });
+    const taskBound = await ctx.harness.emitThreadEvent("thread.idle", {
+      thread: astraThread({ statusChangedAt: 101, updatedAt: 101 }),
+      lastAssistantText: proposalText(unique),
+    });
+    expect(taskBound.errors).toEqual([]);
+    expect(strategyWriteCalls(ctx)).toHaveLength(0);
+    await expect(readFile(join(workspace, "STRATEGY.md"), "utf8")).rejects.toThrow();
+    expect(ctx.threadMetadata.get("thr_astra")).toMatchObject({
+      aksStrategyProposalLast: { status: "rejected", error: expect.stringMatching(/task/i) },
+    });
+  });
+
+  it("ignores proposals from wrong roles and never exposes a model-facing write tool", async () => {
+    const { ctx, workspace } = await astraFixture();
+    const unique = "# STRATEGY.md\n\nwrong role attempt";
+    ctx.setThreadMode("thr_astra", "orchestrator");
+    await ctx.harness.emitThreadEvent("thread.idle", {
+      thread: astraThread(),
+      lastAssistantText: proposalText(unique),
+    });
+    ctx.setThreadMode("thr_astra", "worker", { aksRole: "verifier", aksTaskId: "AKS-1" });
+    await ctx.harness.emitThreadEvent("thread.idle", {
+      thread: astraThread({ statusChangedAt: 102, updatedAt: 102 }),
+      lastAssistantText: proposalText(unique),
+    });
+    expect(strategyWriteCalls(ctx)).toHaveLength(0);
+    await expect(readFile(join(workspace, "STRATEGY.md"), "utf8")).rejects.toThrow();
+
+    const strategist = await ctx.harness.behavior.resolveAgentConfiguration(
+      agentConfigContext({ aksMode: "strategist" }),
+    );
+    const tools = strategist.tools.map((tool) => tool.name);
+    expect(tools).not.toContain("aks_strategy_file");
+    expect(tools).not.toContain("aks_remember");
+    expect(tools).not.toContain("aks_task_start");
+    expect(strategist.instructions).toContain("aks:strategy-proposal:v1:start");
+    expect(strategist.instructions).toContain("STRATEGY.md");
+    expect(strategist.instructions).toContain("Plan");
+    ctx.setThreadMode("thr_astra", "strategist", { aksReadOnlyMode: "plan-command" });
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_strategy_file",
+      { content: unique },
+      { projectId: "proj_astra", threadId: "thr_astra" },
+    )).rejects.toThrow(/not available|no agent tool/i);
+  });
+
+  it("rejects symlink and hardlink targets through the runtime and keeps outside files intact", async () => {
+    const { ctx, tempRoot, workspace, approveTurn } = await astraFixture();
+    const outside = join(tempRoot, "outside.md");
+    await writeFile(outside, "outside stays untouched");
+    await symlink(outside, join(workspace, "STRATEGY.md"));
+    const unique = "# STRATEGY.md\n\nsymlink attempt";
+    await approveTurn(proposalText(unique));
+    const linked = await ctx.harness.emitThreadEvent("thread.idle", {
+      thread: astraThread(),
+      lastAssistantText: proposalText(unique),
+    });
+    expect(linked.errors).toEqual([]);
+    expect(await readFile(outside, "utf8")).toBe("outside stays untouched");
+    expect((await lstat(join(workspace, "STRATEGY.md"))).isSymbolicLink()).toBe(true);
+    expect(strategyWriteCalls(ctx)).toHaveLength(1);
+    expect(ctx.threadMetadata.get("thr_astra")).toMatchObject({
+      aksStrategyProposalLast: { status: "rejected", error: expect.stringMatching(/symlink/i) },
+    });
+
+    await rm(join(workspace, "STRATEGY.md"));
+    await link(outside, join(workspace, "STRATEGY.md"));
+    await approveTurn(proposalText("# STRATEGY.md\n\nhardlink attempt"));
+    const hard = await ctx.harness.emitThreadEvent("thread.idle", {
+      thread: astraThread({ statusChangedAt: 103, updatedAt: 103 }),
+      lastAssistantText: proposalText("# STRATEGY.md\n\nhardlink attempt"),
+    });
+    expect(hard.errors).toEqual([]);
+    expect(await readFile(outside, "utf8")).toBe("outside stays untouched");
+    expect(strategyWriteCalls(ctx)).toHaveLength(2);
+    expect(ctx.threadMetadata.get("thr_astra")).toMatchObject({
+      aksStrategyProposalLast: { status: "rejected", error: expect.stringMatching(/hard link/i) },
+    });
+  });
+
+  it("rejects malformed or forged proposals and deduplicates replayed idle events", async () => {
+    const { ctx, workspace, approveTurn } = await astraFixture();
+    const invalid = await ctx.harness.emitThreadEvent("thread.idle", {
+      thread: astraThread(),
+      lastAssistantText: `${proposalText("# one")}\n${proposalText("# two")}`,
+    });
+    expect(invalid.errors).toEqual([]);
+    expect(strategyWriteCalls(ctx)).toHaveLength(0);
+    await expect(readFile(join(workspace, "STRATEGY.md"), "utf8")).rejects.toThrow();
+    expect(ctx.threadMetadata.get("thr_astra")).toMatchObject({
+      aksStrategyProposalLast: { status: "rejected", error: expect.stringMatching(/exactly one/i) },
+    });
+
+    const unique = "# STRATEGY.md\n\nunique replay content\n";
+    await approveTurn(proposalText(unique));
+    const payload = {
+      thread: astraThread({ statusChangedAt: 200, updatedAt: 200 }),
+      lastAssistantText: proposalText(unique),
+    };
+    await ctx.harness.emitThreadEvent("thread.idle", payload);
+    await ctx.harness.emitThreadEvent("thread.idle", { ...payload, thread: astraThread({ statusChangedAt: 201 }) });
+    expect(strategyWriteCalls(ctx)).toHaveLength(1);
+    expect(await readFile(join(workspace, "STRATEGY.md"), "utf8")).toBe(unique);
   });
 });
