@@ -36,6 +36,10 @@ export interface ThreadModeState {
   meta: Record<string, unknown>;
 }
 
+export function allowsStrategyWrite(state: ThreadModeState | null): boolean {
+  return state?.mode === "strategist" && state.taskId === null;
+}
+
 export function isWorkerRole(value: unknown): value is WorkerRole {
   return typeof value === "string" && (WORKER_ROLES as readonly string[]).includes(value);
 }
@@ -115,7 +119,7 @@ export function toolsForState(state: Pick<ThreadModeState, "mode" | "role">): st
 
 export function modeInstructionBlockId(state: ThreadModeState): string {
   if (state.mode === "off") return "mode:off:v1";
-  if (state.mode === "strategist") return "mode:strategist:v3";
+  if (state.mode === "strategist") return "mode:strategist:v4";
   if (state.mode === "orchestrator") return "mode:orchestrator:v3";
   const role = state.role ?? DEFAULT_WORKER_ROLE;
   return `mode:worker:${role}:v2`;

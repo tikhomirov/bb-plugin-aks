@@ -18,12 +18,21 @@ import {
   ORCHESTRATOR_TOOLS,
   STRATEGIST_TOOLS,
   WORKER_ROLES,
+  allowsStrategyWrite,
   parseThreadMetadata,
   policyForState,
   toolsForState,
 } from "../lib/role-policy";
 
 describe("role-policy separation from prompts", () => {
+  it("authorizes a strategy write only for a current strategist without a task", () => {
+    expect(allowsStrategyWrite(null)).toBe(false);
+    expect(allowsStrategyWrite(parseThreadMetadata({}))).toBe(false);
+    expect(allowsStrategyWrite(parseThreadMetadata({ aksMode: "orchestrator" }))).toBe(false);
+    expect(allowsStrategyWrite(parseThreadMetadata({ aksMode: "strategist", aksTaskId: "AST-1" }))).toBe(false);
+    expect(allowsStrategyWrite(parseThreadMetadata({ aksMode: "strategist" }))).toBe(true);
+  });
+
   it("keeps lib/role-policy.ts free of node:fs and prompt template rendering", async () => {
     const source = await readFile(join(process.cwd(), "lib", "role-policy.ts"), "utf8");
     expect(source).not.toMatch(/node:fs/);
@@ -40,7 +49,7 @@ describe("role-policy separation from prompts", () => {
     const strategist = policyForState(parseThreadMetadata({ aksMode: "strategist" }));
     expect(strategist.readOnlyCode).toBe(true);
     expect(strategist.readOnlyMemory).toBe(true);
-    expect(strategist.tools).toContain("aks_strategy_file");
+    expect(strategist.tools).not.toContain("aks_strategy_file");
     expect(strategist.tools).not.toContain("aks_strategy");
 
     const planner = policyForState(parseThreadMetadata({ aksMode: "worker", aksRole: "planner" }));
@@ -72,6 +81,7 @@ describe("prompt assembly and block deduplication", () => {
     const astra = modeInstructionBlock(parseThreadMetadata({ aksMode: "strategist" }));
     expect(astra.body).toContain("Главный Стратег проекта (Astra)");
     expect(astra.body).toContain("Единственный артефакт");
+    expect(astra.body).toContain("aks:strategy-proposal:v1:start");
     expect(astra.body).toContain("# STRATEGY.md — Мастер-стратегия проекта");
     expect(astra.body.match(/^## \d\. .+$/gm)).toEqual([
       "## 1. Главная цель и ценность (North Star)",

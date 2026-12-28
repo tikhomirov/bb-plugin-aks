@@ -169,8 +169,9 @@ describe("vendored AKS core bundle", () => {
     const catalog = JSON.parse(String(bundle.files!["src/aks/modules/assistants/catalog.json"]));
     expect(catalog.roles.strategist.readOnlyCode).toBe(true);
     expect(catalog.roles.strategist.readOnlyMemory).toBe(true);
-    expect(catalog.roles.strategist.tools).toContain("aks_strategy_file");
+    expect(catalog.roles.strategist.tools).not.toContain("aks_strategy_file");
     expect(assistants.roles.strategist.readOnlyCode).toBe(true);
-    expect(assistants.roles.strategist.tools).toContain("aks_strategy_file");
+    expect(assistants.roles.strategist.tools).not.toContain("aks_strategy_file");
+    expect(assistants.roles.strategist.mode).toContain("aks:strategy-proposal:v1:start");
   });
 });
