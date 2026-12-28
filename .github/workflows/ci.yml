@@ -2,7 +2,7 @@ name: BB Plugin AKS CI
 on:
   pull_request:
   push:
-    branches: [master, 'rc/**']
+    branches: [main, master, 'rc/**']
 permissions:
   contents: read
 jobs:
@@ -31,8 +31,10 @@ jobs:
       - name: Rebuild and compare the vendored runtime
         run: |
           cp vendor/aks-core.json "$RUNNER_TEMP/aks-vendor.json"
+          cp vendor/assistants.json "$RUNNER_TEMP/aks-assistants.json"
           node scripts/vendor-core.mjs .ci-aks-core
           cmp "$RUNNER_TEMP/aks-vendor.json" vendor/aks-core.json
+          cmp "$RUNNER_TEMP/aks-assistants.json" vendor/assistants.json
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
