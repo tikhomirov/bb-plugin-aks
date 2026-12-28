@@ -1,5 +1,41 @@
 # PROGRESS — рефакторинг системы промптов
 
+## 2026-12-28 — финал схемы: ассистенты, ask-me, aks-memory
+
+### Контракт ассистентов и финальные правки — done
+
+- AKS-канон ролей подключён к BB: `vendor/assistants.json` с ключом `castes`
+  (`elite`, `management`, `workers`), роли берутся из `vendor/aks-core.json`
+  (`src/aks/modules/assistants/prompts/**`); `lib/role-policy.ts` читает
+  политику из delivery, а не из локальных таблиц.
+- Скилл `grill-me` переименован в `ask-me` (AKS: `skills/aks/ask-me`,
+  `sources.json`, `skills-protocol`, `plan-gate`, `orchestrator.md` ×2);
+  BB-промпты/снапшоты синхронизированы.
+- `skills/aks-memory/SKILL.md` сокращён с 329 до 226 строк: оставлены
+  самодостаточный memory/history/skills-протокол для `off`-режима и
+  указатели на канон (roles/castes, mode-блоки, `aks assistants prompt`);
+  дубли ролей, инструментов и цикла задач удалены; `grill-me` → `ask-me`;
+  `architect` добавлен в перечисления; добавлена секция «Canonical sources».
+- Docs обновлены: `prompts/README.md`, `TASKS.md`, `PROGRESS.md`.
+
+Коммиты движка:
+- bb-plugin-aks: `f565161` feat(assistants), `01a4b71` refactor(prompts),
+  `3b20290` fix(skills UI), `4194827` docs(skill).
+- AKS: `dc07bb2` feat(assistants), `a7e8845` refactor(standalone+architect).
+
+Проверки:
+- AKS: `npm test` — 504/504 pass (включая `repo-integrity` 5/5,
+  `assistants.test.mjs`); покрытие по `src/**` — 89.98% (порог 80%).
+- bb-plugin-aks: `npm test` (vitest) — 208/208 pass, `npm run typecheck` —
+  зелёный, `bb plugin build "$PWD" && bb plugin reload aks` — успешно.
+- В установленном плагине `bb aks assistants list|prompt` работает.
+
+Открытые пункты:
+- push/PR не сделан — ждёт решения пользователя.
+- Наблюдение: `role/architect` присутствует в реестре `PROMPT_TEMPLATES`,
+  но production-инструкции ролей идут через delivery (`definition.mode` из
+  `vendor/assistants.json`).
+
 ## 2026-12-28
 
 ### Этап 7: финальный regression, reload и PR — done
