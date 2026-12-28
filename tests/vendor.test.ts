@@ -1,8 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it, afterEach } from "vitest";
 import coreBundle from "../vendor/aks-core.json";
 import assistants from "../vendor/assistants.json";
@@ -14,6 +16,25 @@ import {
 } from "../lib/runtime";
 
 const bundle = coreBundle as unknown as CoreBundleShape;
+
+// The vendored blob comparison needs an AKS git checkout containing the exact
+// recorded source commit. CI checks it out into .ci-aks-core next to the
+// plugin; local checkouts usually have a sibling ../aks repository.
+function sourceRepoFor(sha: string): string | null {
+  const pluginRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const candidates = [
+    process.env.AKS_CORE_REPO,
+    join(pluginRoot, ".ci-aks-core"),
+    resolve(pluginRoot, "..", "aks"),
+    "/home/alex/Projects/aks",
+  ].filter((value): value is string => Boolean(value));
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue;
+    const probe = spawnSync("git", ["-C", candidate, "cat-file", "-e", `${sha}^{commit}`]);
+    if (probe.status === 0) return candidate;
+  }
+  return null;
+}
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -86,6 +107,8 @@ describe("vendored AKS core bundle", () => {
     // the recorded source commit (regression: utf8 decoding used to corrupt
     // the woff2 fonts at generation time).
     const files = verifyCoreBundle(bundle);
+    const sourceRepo = sourceRepoFor(bundle.source!.sha);
+    expect(sourceRepo, `no AKS git checkout contains ${bundle.source!.sha}`).not.toBeNull();
     const binaries = Object.entries(files).filter(
       ([, entry]) => typeof entry !== "string",
     ) as Array<[string, CoreBundleBinaryEntry]>;
@@ -94,7 +117,7 @@ describe("vendored AKS core bundle", () => {
       expect(path).toMatch(/^src\//);
       const bytes = bundleEntryBytes(entry);
       expect(bytes.length, path).toBeGreaterThan(0);
-      const blob = spawnSync("git", ["-C", "/home/alex/Projects/aks", "cat-file", "blob", `${bundle.source!.sha}:${path}`], {
+      const blob = spawnSync("git", ["-C", sourceRepo!, "cat-file", "blob", `${bundle.source!.sha}:${path}`], {
         maxBuffer: 64 * 1024 * 1024,
       });
       expect(blob.status, path).toBe(0);
