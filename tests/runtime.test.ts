@@ -96,6 +96,29 @@ describe("managed AKS on a clean machine", () => {
       ...base, role: "researcher", operation: "remember", input: { text: "Researcher write", key: "fact" },
     })).rejects.toThrow(/read-only/i);
   });
+  it("lets strategist write only root STRATEGY.md through strategy_file_write", async () => {
+    const config = await fixture();
+    const workspace = await mkdtemp(join(tmpdir(), "aks-strategist-file-"));
+    dirs.push(workspace);
+    const base = {
+      serverId: "server", externalProjectId: "strategist-file", projectName: "Strategist",
+      threadId: "thr-astra", path: workspace, code: "AST",
+    };
+    const call = (operation: string, input: Record<string, unknown> = {}, role = "strategist") => runKnowledge(config, {
+      ...base, role, operation, input,
+    }) as Promise<Record<string, any>>;
+    const content = "# STRATEGY.md — Мастер-стратегия проекта\n\n**Текущий этап — 1.**\n";
+    expect(await call("strategy_file_write", { content })).toEqual({
+      path: "STRATEGY.md", bytes: Buffer.byteLength(content, "utf8"),
+    });
+    expect(await readFile(join(workspace, "STRATEGY.md"), "utf8")).toBe(content);
+    await expect(call("strategy_file_write", { content, path: join(workspace, "other.md") }))
+      .rejects.toThrow(/Unsupported parameter: path/);
+    await expect(readFile(join(workspace, "other.md"), "utf8")).rejects.toThrow();
+    for (const role of ["orchestrator", "planner", "architect", "test-writer", "implementer", "verifier", "researcher"]) {
+      await expect(call("strategy_file_write", { content }, role)).rejects.toThrow(/not allowed/i);
+    }
+  });
   it("runs strategy, plan and cycle API and blocks tasks by open blocking decisions", async () => {
     const config = await fixture();
     const workspace = await mkdtemp(join(tmpdir(), "aks-strategy-work-"));

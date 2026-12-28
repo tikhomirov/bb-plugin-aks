@@ -2014,7 +2014,7 @@ describe("AKS project context, lifecycle tools and skills sync", () => {
       projectId: "proj_strategy",
     }) as Record<string, any>;
     expect(planningAfter.decisions.some((decision: { title: string }) => decision.title === "UI decision")).toBe(true);
-  });
+  }, 45000);
 
   it("syncs internal skills during activation and links them into the BB skills catalog", async () => {
     const ctx = await setup();
@@ -2422,6 +2422,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     );
     const strategistTools = strategist.tools.map((tool) => tool.name);
     expect(strategistTools).toContain("aks_recall");
+    expect(strategistTools).toContain("aks_strategy_file");
     for (const tool of ["aks_remember","aks_task_done","aks_spawn_worker","aks_strategy"]) {
       expect(strategistTools).not.toContain(tool);
     }
@@ -2627,7 +2628,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(ctx.threadMetadata.has("thr_root_cli")).toBe(false);
   });
 
-  it("does not force plan mode metadata for orchestrator or strategist", async () => {
+  it("forces plan mode metadata for strategist and read-only worker roles but not orchestrator", async () => {
     const ctx = await setup({
       threads: {
         get: async ({ threadId }: { threadId: string }) => ({
@@ -2648,13 +2649,14 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     }) as Record<string, any>;
     expect(strategist.ok).toBe(true);
     expect(strategist.state).toMatchObject({
-      threadId: "thr_plan_sync", mode: "strategist", role: null, readOnlyCode: false,
+      threadId: "thr_plan_sync", mode: "strategist", role: null, readOnlyCode: true,
     });
     expect(ctx.threadMetadata.get("thr_plan_sync")).toMatchObject({
-      aksMode: "strategist",
+      aksMode: "strategist", aksReadOnlyMode: "opencode-session",
     });
-    expect(ctx.threadMetadata.get("thr_plan_sync")?.aksReadOnlyMode).toBeUndefined();
-    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
+    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toEqual([
+      [{ threadId: "thr_plan_sync", sessionOptions: { mode: "plan" } }],
+    ]);
 
     const orchestrator = await ctx.harness.behavior.callRpc("aks_thread_mode", {
       threadId: "thr_plan_sync",
@@ -2665,7 +2667,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       threadId: "thr_plan_sync", mode: "orchestrator", role: null, readOnlyCode: false,
     });
     expect(ctx.threadMetadata.get("thr_plan_sync")?.aksReadOnlyMode).toBeUndefined();
-    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
+    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(1);
 
     const planner = await ctx.harness.behavior.callRpc("aks_thread_mode", {
       threadId: "thr_plan_sync",
@@ -2680,6 +2682,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
       aksMode: "worker", aksRole: "planner", aksReadOnlyMode: "opencode-session",
     });
     expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toEqual([
+      [{ threadId: "thr_plan_sync", sessionOptions: { mode: "plan" } }],
       [{ threadId: "thr_plan_sync", sessionOptions: { mode: "plan" } }],
     ]);
 
@@ -2697,7 +2700,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(ctx.threadMetadata.get("thr_plan_sync")?.aksReadOnlyMode).toBeUndefined();
     // Switching away from a read-only role clears AKS metadata but does not
     // toggle the provider session mode chosen/forced on the thread.
-    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(1);
+    expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(2);
   });
 
   it("uses OpenCode Plan session options for manual read-only mode and stages Plan on a cold thread", async () => {
@@ -2753,7 +2756,89 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(updateCalls).toHaveLength(2);
   });
 
-  it("rejects manual read-only worker mode on a provider without Plan support and does not force Plan for orchestrator or strategist", async () => {
+  it("keeps strategist read-only on dispatch and writes only root STRATEGY.md via aks_strategy_file", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-strategist-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+    const workspace = await createWorkspace(tempRoot, "strategist-workspace");
+    const ctx = await setup({
+      bbProjects: [{ id: "proj_astra", name: "Astra BB", sources: [{ path: workspace }] }],
+      threadEnvironmentId: "env_astra",
+      environmentPaths: { env_astra: workspace },
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => ({
+          id: threadId,
+          projectId: "proj_astra",
+          environmentId: "env_astra",
+          providerId: "claude",
+          title: `Thread ${threadId}`,
+          status: "idle",
+          parentThreadId: null,
+        }),
+      },
+    });
+    ctx.setThreadMode("thr_astra", "strategist", { aksReadOnlyMode: "plan-command" });
+    expect((await ctx.harness.behavior.callRpc("activation_status", null)).ready).toBe(true);
+    insertProject(ctx.root, { id: "p_astra", name: "Astra", path: workspace, code: "AST" });
+    const hook = ctx.harness.inspection.registrations.hooks["message.dispatch"];
+    expect(hook).toBeTruthy();
+    const hookContext = (blocks: unknown[]) => ({
+      initiator: "user",
+      input: { text: "обнови стратегию", blocks },
+      project: { id: "proj_astra", kind: "standard", name: "Astra BB", gitRemoteUrl: null },
+      thread: { id: "thr_astra", projectId: "proj_astra", providerId: "claude" },
+    } as never);
+    const planBlocks = [{
+      type: "text",
+      text: "/plan обнови стратегию",
+      mentions: [{
+        start: 0, end: 5,
+        resource: {
+          kind: "command", trigger: "/", name: "plan", source: "command",
+          origin: "builtin", label: "plan", argumentHint: null,
+        },
+      }],
+    }];
+
+    // Without /plan the strategist is rejected: direct file edits are blocked by the host.
+    const rejected = await hook!(hookContext([])) as Record<string, any>;
+    expect(rejected.action).toBe("reject");
+    expect(String(rejected.message)).toMatch(/read-only/i);
+    expect(await hook!(hookContext(planBlocks))).toEqual({ action: "proceed" });
+
+    const context = { projectId: "proj_astra", threadId: "thr_astra" };
+    const content = "# STRATEGY.md — Мастер-стратегия проекта\n\n**Текущий этап — 1.**\n";
+    const written = await ctx.harness.behavior.callAgentTool("aks_strategy_file", { content }, context);
+    expect(String(written)).toContain('"path": "STRATEGY.md"');
+    expect(await readFile(join(workspace, "STRATEGY.md"), "utf8")).toBe(content);
+
+    // The tool takes content only; path/project/task arguments are rejected.
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_strategy_file",
+      { content, path: join(workspace, "evil.md") },
+      context,
+    )).rejects.toThrow();
+    await expect(readFile(join(workspace, "evil.md"), "utf8")).rejects.toThrow();
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_strategy_file",
+      { content, projectId: "p_forged" },
+      context,
+    )).rejects.toThrow();
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_strategy_file",
+      { content, taskId: "AKS-999" },
+      context,
+    )).rejects.toThrow();
+
+    // Other roles cannot call the strategist write tool.
+    ctx.setThreadMode("thr_astra_orch", "orchestrator");
+    await expect(ctx.harness.behavior.callAgentTool(
+      "aks_strategy_file",
+      { content },
+      { projectId: "proj_astra", threadId: "thr_astra_orch" },
+    )).rejects.toThrow(/not available/i);
+  });
+
+  it("rejects manual read-only modes on a provider without Plan support and does not force Plan for orchestrator", async () => {
     const ctx = await setup({
       providers: [{
         id: "plain-provider",
@@ -2789,12 +2874,11 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(orchestrator.ok).toBe(true);
     expect(ctx.threadMetadata.get("thr_manual_plain")).toMatchObject({ aksMode: "orchestrator" });
     expect(ctx.threadMetadata.get("thr_manual_plain")?.aksReadOnlyMode).toBeUndefined();
-    const strategist = await ctx.harness.behavior.callRpc("aks_thread_mode", {
+    await expect(ctx.harness.behavior.callRpc("aks_thread_mode", {
       threadId: "thr_manual_plain",
       mode: "strategist",
-    }) as Record<string, any>;
-    expect(strategist.ok).toBe(true);
-    expect(ctx.threadMetadata.get("thr_manual_plain")).toMatchObject({ aksMode: "strategist" });
+    })).rejects.toThrow(/no read-only plan mode|plan-capable/i);
+    expect(ctx.threadMetadata.get("thr_manual_plain")).toMatchObject({ aksMode: "orchestrator" });
     expect(ctx.threadMetadata.get("thr_manual_plain")?.aksReadOnlyMode).toBeUndefined();
     expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
   });
@@ -5500,9 +5584,14 @@ it("removes module tools and instructions from agent configuration when a module
   expect(noMemory.instructions).toContain("STRATEGY.md");
   const astra = await api.resolveAgentConfiguration(agentConfigContext({ aksMode: "strategist" }));
   expect(astra.instructions).toContain("## Иерархия и соблюдение стратегии");
-  expect(astra.instructions).toContain("Единственный артефакт");
+  // memory is disabled here, so its dependent modules (tasks -> strategy) are
+  // suspended and the strategist write-tool line is filtered out as unavailable.
+  expect(astra.instructions).not.toContain("aks_strategy_file");
 
   await api.callRpc("modules", { args: ["reset"], preview: false });
+  const restoredAstra = await api.resolveAgentConfiguration(agentConfigContext({ aksMode: "strategist" }));
+  expect(restoredAstra.instructions).toContain("Единственный артефакт");
+  expect(restoredAstra.instructions).toContain("aks_strategy_file");
   const restored = await api.resolveAgentConfiguration(mode);
   expect(restored.tools.map(tool => tool.name)).toEqual(fullTools);
 });

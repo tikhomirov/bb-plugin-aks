@@ -3477,7 +3477,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   function toolEnabled(name: string, disabled: Set<string>) {
     const owner = catalog?.owners[name] ?? ({
-      aks_skills: "skills", aks_strategy: "strategy", aks_plan: "strategy", aks_decision: "strategy",
+      aks_skills: "skills", aks_strategy: "strategy", aks_strategy_file: "strategy", aks_plan: "strategy", aks_decision: "strategy",
       aks_cycle: "cycles", aks_task_metrics: "quality", aks_tracker_resolve_conflict: "integrations",
       aks_project_status: "tasks", aks_project_adopt: "tasks", aks_project_reconcile: "tasks",
       aks_mode_enter: "orchestrator",
@@ -5876,6 +5876,25 @@ export default async function plugin(bb: BbPluginApi) {
       const result = await knowledge({
         operation: "strategy_get",
         input: omitUndefined({ id: input.id }),
+      }, ctx);
+      return bounded(JSON.stringify(result, null, 2));
+    },
+  });
+
+  registerAgentTool({
+    name: "aks_strategy_file",
+    description: "Write the project root STRATEGY.md (strategist/Astra only). Direct file edits are blocked by host read-only mode; this tool writes only the root STRATEGY.md and accepts content, never a path.",
+    presentation: {
+      label: { pending: "Writing STRATEGY.md", completed: "Wrote STRATEGY.md" },
+    },
+    parameters: z.object({
+      content: z.string().min(1).max(200000),
+    }).strict(),
+    async execute(input, ctx) {
+      await ensureToolAllowed("aks_strategy_file", ctx);
+      const result = await knowledge({
+        operation: "strategy_file_write",
+        input: { content: input.content },
       }, ctx);
       return bounded(JSON.stringify(result, null, 2));
     },

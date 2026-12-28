@@ -2875,6 +2875,9 @@ try {
       case 'strategy_get':
         result = store.strategyGet(context, input);
         break;
+      case 'strategy_file_write':
+        result = store.strategyFileWrite(context, input);
+        break;
       case 'plan_create':
         result = store.planCreate(context, input);
         break;

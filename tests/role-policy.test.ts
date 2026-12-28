@@ -37,6 +37,12 @@ describe("role-policy separation from prompts", () => {
     expect(policyForState(parseThreadMetadata({ aksMode: "strategist" })).tools).toEqual(STRATEGIST_TOOLS);
     expect(policyForState(parseThreadMetadata({ aksMode: "orchestrator" })).tools).toEqual(ORCHESTRATOR_TOOLS);
 
+    const strategist = policyForState(parseThreadMetadata({ aksMode: "strategist" }));
+    expect(strategist.readOnlyCode).toBe(true);
+    expect(strategist.readOnlyMemory).toBe(true);
+    expect(strategist.tools).toContain("aks_strategy_file");
+    expect(strategist.tools).not.toContain("aks_strategy");
+
     const planner = policyForState(parseThreadMetadata({ aksMode: "worker", aksRole: "planner" }));
     expect(planner.readOnlyCode).toBe(true);
     expect(planner.readOnlyMemory).toBe(false);

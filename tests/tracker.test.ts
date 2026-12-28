@@ -9,7 +9,13 @@ import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import coreBundle from "../vendor/aks-core.json";
-import { prepareKnowledgeRuntime, runKnowledge } from "../lib/runtime";
+import {
+  bundleEntryBytes,
+  prepareKnowledgeRuntime,
+  runKnowledge,
+  verifyCoreBundle,
+  type CoreBundleShape,
+} from "../lib/runtime";
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -250,8 +256,17 @@ describe("vendored AKS tracker runtime", () => {
   });
 
   it("ships a digest-valid core bundle with tracker modules and materializes it", async () => {
-    const bundle = coreBundle as { digest: string; files: Record<string, string> };
-    const actual = createHash("sha256").update(JSON.stringify(bundle.files)).digest("hex");
+    const bundle = coreBundle as CoreBundleShape;
+    const files = verifyCoreBundle(bundle);
+    // Canonical digest: every entry collapses to the base64 of its exact bytes
+    // (utf8 bytes for text, decoded bytes for binary entries).
+    const canonical = Object.fromEntries(Object.entries(files).map(([file, entry]) => [
+      file,
+      typeof entry === "string"
+        ? Buffer.from(entry, "utf8").toString("base64")
+        : Buffer.from(entry.data, "base64").toString("base64"),
+    ]));
+    const actual = createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
     expect(actual).toBe(bundle.digest);
     for (const file of [
       "src/aks/integrations/tracker.mjs",
@@ -261,7 +276,7 @@ describe("vendored AKS tracker runtime", () => {
       "src/aks/integrations/providers/jira.mjs",
       "aks-adapter.mjs",
     ]) {
-      expect(bundle.files[file], file).toBeTruthy();
+      expect(files[file], file).toBeTruthy();
     }
     const config = await fixture();
     expect(await runKnowledge(config, { operation: "status" })).toMatchObject({ apiVersion: 1 });
@@ -272,7 +287,7 @@ describe("vendored AKS tracker runtime", () => {
       "src/aks/integrations/conflicts.mjs",
       "aks-adapter.mjs",
     ]) {
-      expect(await readFile(join(config.runtimeDir, file), "utf8")).toBe(bundle.files[file]);
+      expect(await readFile(join(config.runtimeDir, file))).toEqual(bundleEntryBytes(files[file]!));
     }
   });
 

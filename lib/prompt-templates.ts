@@ -125,9 +125,11 @@ function readTemplateFile(entry: PromptTemplateEntry, root?: string): string {
     throw new PromptTemplateError(`Prompt template path escapes prompts/: ${entry.file}`);
   }
   if (!root) {
-    const engineFiles: Record<string, string> = core.files;
+    const engineFiles: Record<string, unknown> = core.files;
     const canonical = engineFiles["src/aks/modules/assistants/prompts/" + entry.file];
-    if (canonical !== undefined) return canonical;
+    if (typeof canonical === "string") return canonical;
+    // A prompt template matched a binary bundle entry would be a vendoring bug;
+    // fall through so the on-disk prompts root is tried and the error is loud.
     const cached = fileCache.get(entry.file);
     if (cached !== undefined) return cached;
   }

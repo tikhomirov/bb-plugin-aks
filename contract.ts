@@ -11,7 +11,7 @@ const knowledgeRequest = z.object({
     "skills_categories", "skills_list", "skills_search", "skills_get", "skills_draft", "skills_sync", "skills_transition", "skills_router_status", "skills_router_update",
     "project_skills_list", "project_skill_get", "project_skill_draft", "project_skill_transition",
     "project_skills_sync", "project_adopt", "graph", "semantic_status", "semantic_update", "semantic_reindex",
-    "strategy_create", "strategy_list", "strategy_get", "plan_create", "plan_list", "plan_get",
+    "strategy_create", "strategy_list", "strategy_get", "strategy_file_write", "plan_create", "plan_list", "plan_get",
     "cycle_budget_set", "cycle_start", "cycle_close", "cycle_list", "cycle_get", "cycle_status",
     "decision_create", "decision_list", "decision_resolve", "decision_reopen",
     "tracker_status", "tracker_conflicts", "tracker_sync", "tracker_resolve",
