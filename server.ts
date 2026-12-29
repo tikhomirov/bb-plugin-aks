@@ -2747,6 +2747,12 @@ export default async function plugin(bb: BbPluginApi) {
     providerId: string | undefined,
     providerInfo: Record<string, unknown> | null,
   ): ReadOnlyMode | null {
+    // claude-code has no server-side safety check on custom gateways like
+    // ai.codegears.ru: forcing plan-command (prepending `/plan`) + auto-mode
+    // makes the SDK deny Bash with "Classifier unavailable" and end the turn
+    // with is_error=true. Its provider plugin enforces the permission mode
+    // itself, so skip the /plan prefix for this provider.
+    if (providerId === "claude-code") return null;
     if (providerId === "acp-opencode") return "opencode-session";
     if (providerId && PROVIDERS_WITHOUT_ENFORCED_PLAN.has(providerId)) return null;
     const actions = providerInfo && Array.isArray(providerInfo.composerActions)
