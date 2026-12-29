@@ -2845,10 +2845,10 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     )).rejects.toThrow(/not available|no agent tool/i);
   });
 
-  it("rejects manual read-only modes on a provider without Plan support and does not force Plan for orchestrator", async () => {
+  it.each(["plain-provider", "claude-code"])("rejects manual read-only modes on %s without Plan support and does not force Plan for orchestrator", async (providerId) => {
     const ctx = await setup({
       providers: [{
-        id: "plain-provider",
+        id: providerId,
         available: true,
         capabilities: { permissionModes: ["accept-edits", "full"] },
         composerActions: [],
@@ -2858,7 +2858,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
           id: threadId,
           projectId: "proj_manual_plain",
           environmentId: null,
-          providerId: "plain-provider",
+          providerId,
           title: `Thread ${threadId}`,
           status: "idle",
           parentThreadId: null,
@@ -2947,7 +2947,7 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     expect(ctx.threadMetadata.get("thr_codex_orchestrator")).toMatchObject({ aksMode: "orchestrator" });
     expect(ctx.threadMetadata.get("thr_codex_orchestrator")?.aksReadOnlyMode).toBeUndefined();
 
-    // claude-code + strategist: allowed with plan-command.
+    // Strategist uses its separate structured-proposal contract, not Plan.
     const strategist = await ctx.harness.behavior.callRpc("aks_thread_mode", {
       threadId: "thr_claude_strategist",
       mode: "strategist",
@@ -2992,6 +2992,22 @@ describe("AKS modes, roles and BB thread orchestration", () => {
     }
     expect(await dispatch("thr_claude_strategist", planBlocks, "claude-code"))
       .toEqual({ action: "proceed" });
+
+    // Claude Code verifiers must actually enter Plan; ordinary permission
+    // modes (including full/auto) are not a read-only substitute.
+    await expect(ctx.harness.behavior.callRpc("aks_thread_mode", {
+      threadId: "thr_claude_verifier", mode: "worker", role: "verifier",
+    })).resolves.toMatchObject({ ok: true });
+    expect(ctx.threadMetadata.get("thr_claude_verifier")).toMatchObject({
+      aksMode: "worker", aksRole: "verifier", aksReadOnlyMode: "plan-command",
+    });
+    expect(await dispatch("thr_claude_verifier", [], "claude-code"))
+      .toMatchObject({ action: "reject", message: expect.stringContaining("/plan") });
+    expect(await dispatch("thr_claude_verifier", planBlocks, "claude-code"))
+      .toEqual({ action: "proceed" });
+    // A provider switch must not let persisted Plan metadata bypass the gate.
+    expect(await dispatch("thr_claude_verifier", planBlocks, "codex"))
+      .toMatchObject({ action: "reject", message: expect.stringMatching(/no read-only plan mode/i) });
     expect(ctx.harness.inspection.sdk.callsTo("threads.update")).toHaveLength(0);
   });
 
@@ -4722,14 +4738,14 @@ describe("AKS task scope metadata regression", () => {
     expect(String(recalled)).not.toContain("aurorawidget alpha");
   });
 
-  it("spawns a read-only verifier on a plan-command provider with /plan in its first message", async () => {
+  it.each(["plain-provider", "claude-code"])("spawns a read-only verifier on %s with /plan in its first message", async (providerId) => {
     const tempRoot = await mkdtemp(join(tmpdir(), "bb-aks-readonly-"));
     cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
     const workspace = await createWorkspace(tempRoot, "readonly");
     const ctx = await setup({
       bbProjects: [{ id: "proj_ro", name: "Readonly BB", sources: [{ path: workspace }] }],
       providers: [{
-        id: "plain-provider",
+        id: providerId,
         available: true,
         capabilities: { permissionModes: ["full"] },
         composerActions: [{ kind: "plan", command: { trigger: "/", name: "plan", trailingText: " " } }],
@@ -4739,7 +4755,7 @@ describe("AKS task scope metadata regression", () => {
           id: threadId,
           projectId: "proj_ro",
           environmentId: null,
-          providerId: "plain-provider",
+          providerId,
           title: `Thread ${threadId}`,
           status: "idle",
           parentThreadId: null,
